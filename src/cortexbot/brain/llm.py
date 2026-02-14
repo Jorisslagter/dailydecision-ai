@@ -1,9 +1,9 @@
-"""Async httpx client voor OpenAI-compatible chat completions."""
+"""Async httpx client voor OpenAI-compatible chat completions met streaming."""
 
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from loguru import logger
@@ -36,7 +36,14 @@ class LLMClient:
         tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.7,
         max_tokens: int = 4096,
+        on_token: Callable[[str], None] | None = None,
     ) -> LLMResponse:
+        """Chat completion met optionele streaming.
+
+        Als on_token is meegegeven, wordt streaming gebruikt en wordt on_token
+        aangeroepen voor elke tekst-chunk. Tool calls worden gebufferd en pas
+        na afloop als geheel geretourneerd.
+        """
         client = await self._get_client()
 
         payload: dict[str, Any] = {
@@ -44,18 +51,116 @@ class LLMClient:
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
+            "stream": on_token is not None,
         }
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
 
-        logger.debug("LLM request: model={}, messages={}", model, len(messages))
+        logger.debug("LLM request: model={}, messages={}, stream={}", model, len(messages), payload["stream"])
 
+        if on_token is not None:
+            return await self._stream_chat(client, payload, on_token)
+        else:
+            return await self._batch_chat(client, payload)
+
+    async def _batch_chat(
+        self, client: httpx.AsyncClient, payload: dict[str, Any]
+    ) -> LLMResponse:
+        """Niet-streaming chat completion (voor tool call loops)."""
         response = await client.post("/chat/completions", json=payload)
+        if response.status_code >= 400:
+            logger.error("LLM API error {}: {}", response.status_code, response.text[:500])
         response.raise_for_status()
-        data = response.json()
+        return self._parse_response(response.json())
 
-        return self._parse_response(data)
+    async def _stream_chat(
+        self,
+        client: httpx.AsyncClient,
+        payload: dict[str, Any],
+        on_token: Callable[[str], None],
+    ) -> LLMResponse:
+        """Streaming chat completion. Roept on_token aan per tekst-chunk."""
+        content_parts: list[str] = []
+        tool_call_buffers: dict[int, dict[str, str]] = {}  # index -> {id, name, arguments}
+        finish_reason = ""
+        model = ""
+        tokens_used = 0
+        cost_usd = 0.0
+
+        async with client.stream("POST", "/chat/completions", json=payload) as response:
+            if response.status_code >= 400:
+                body = await response.aread()
+                logger.error("LLM API error {}: {}", response.status_code, body[:500])
+                response.raise_for_status()
+
+            async for line in response.aiter_lines():
+                if not line.startswith("data: "):
+                    continue
+                data_str = line[6:]
+                if data_str.strip() == "[DONE]":
+                    break
+
+                try:
+                    chunk = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+
+                if not model:
+                    model = chunk.get("model", "")
+
+                # Usage komt soms in de laatste chunk
+                if usage := chunk.get("usage"):
+                    tokens_used = usage.get("total_tokens", 0)
+                    cost_usd = usage.get("cost", 0.0) or 0.0
+
+                choices = chunk.get("choices", [])
+                if not choices:
+                    continue
+
+                delta = choices[0].get("delta", {})
+                fr = choices[0].get("finish_reason")
+                if fr:
+                    finish_reason = fr
+
+                # Tekst content streamen
+                if text := delta.get("content"):
+                    content_parts.append(text)
+                    on_token(text)
+
+                # Tool calls bufferen (komen als deltas)
+                if tc_deltas := delta.get("tool_calls"):
+                    for tc_delta in tc_deltas:
+                        idx = tc_delta.get("index", 0)
+                        if idx not in tool_call_buffers:
+                            tool_call_buffers[idx] = {"id": "", "name": "", "arguments": ""}
+                        buf = tool_call_buffers[idx]
+                        if tc_id := tc_delta.get("id"):
+                            buf["id"] = tc_id
+                        if func := tc_delta.get("function"):
+                            if name := func.get("name"):
+                                buf["name"] = name
+                            if args := func.get("arguments"):
+                                buf["arguments"] += args
+
+        # Parse gebufferde tool calls
+        tool_calls: list[ToolCall] = []
+        for idx in sorted(tool_call_buffers.keys()):
+            buf = tool_call_buffers[idx]
+            try:
+                args = json.loads(buf["arguments"]) if buf["arguments"] else {}
+            except json.JSONDecodeError:
+                args = {"raw": buf["arguments"]}
+            tool_calls.append(ToolCall(name=buf["name"], arguments=args, id=buf["id"]))
+
+        return LLMResponse(
+            content="".join(content_parts),
+            tool_calls=tool_calls,
+            model=model,
+            tokens_used=tokens_used,
+            cost_usd=cost_usd,
+            finish_reason=finish_reason,
+        )
 
     def _parse_response(self, data: dict[str, Any]) -> LLMResponse:
         choice = data["choices"][0]
@@ -77,14 +182,43 @@ class LLMClient:
 
         usage = data.get("usage", {})
         tokens = usage.get("total_tokens", 0)
+        cost = usage.get("cost", 0.0) or 0.0
 
         return LLMResponse(
             content=message.get("content") or "",
             tool_calls=tool_calls,
             model=data.get("model", ""),
             tokens_used=tokens,
+            cost_usd=cost,
             finish_reason=choice.get("finish_reason", ""),
         )
+
+    async def embed(self, text: str, model: str | None = None) -> list[float] | None:
+        """Genereer een embedding vector voor tekst via het /embeddings endpoint.
+
+        Retourneert None bij fouten (timeout, API down) zodat de caller
+        graceful kan degraden (insight opslaan zonder embedding).
+        """
+        # Beperk input tot ~8000 chars om kosten en errors te voorkomen
+        text = text[:8000].strip()
+        if not text:
+            return None
+
+        model = model or self._settings.model_embedding
+        client = await self._get_client()
+
+        try:
+            response = await client.post(
+                "/embeddings",
+                json={"model": model, "input": text},
+                timeout=15.0,
+            )
+            response.raise_for_status()
+            data = response.json()
+            return data["data"][0]["embedding"]
+        except Exception as e:
+            logger.warning("Embedding call mislukt: {}", e)
+            return None
 
     async def close(self) -> None:
         if self._client:
