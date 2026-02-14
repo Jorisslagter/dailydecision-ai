@@ -62,6 +62,116 @@ async def test_process_task_simple(httpx_mock, settings: Settings, db: Database)
     await llm.close()
 
 
+async def test_reset_wipes_state(httpx_mock, settings: Settings, db: Database):
+    """Test dat reset alle state wist en identity verwijdert."""
+    httpx_mock.add_response(json={
+        "choices": [{
+            "message": {"content": "Hallo!", "role": "assistant"},
+            "finish_reason": "stop",
+        }],
+        "usage": {"total_tokens": 10},
+        "model": "test-model",
+    })
+
+    llm = LLMClient(settings)
+    bus = MessageBus()
+    tools = ToolRegistry()
+
+    cortex = Cortex(settings, db, llm, bus, tools)
+    await cortex.initialize()
+    assert not cortex._needs_bootstrap  # Identity bestanden bestaan
+
+    # Draai een taak zodat er state is
+    task = Task(description="Hallo")
+    await cortex.process_task(task)
+    assert await db.count("cycles") == 1
+
+    # Reset
+    await cortex.reset()
+    assert await db.count("cycles") == 0
+    assert await db.count("memories") == 0
+    assert cortex._needs_bootstrap
+    assert not (Path(settings.identity_dir) / "soul.md").exists()
+
+    await llm.close()
+
+
+async def test_bootstrap_generates_identity(httpx_mock, settings: Settings, db: Database):
+    """Test dat bootstrap identity genereert en daarna normaal antwoordt."""
+    # Verwijder de pre-made identity files
+    (Path(settings.identity_dir) / "soul.md").unlink()
+    (Path(settings.identity_dir) / "personality.md").unlink()
+
+    # Response 1: bootstrap identity generatie (stil, intern)
+    httpx_mock.add_response(json={
+        "choices": [{
+            "message": {
+                "content": "## SOUL\nIk zoek de waarheid.\n\n## PERSONALITY\nIk ben kalm en precies.",
+                "role": "assistant",
+            },
+            "finish_reason": "stop",
+        }],
+        "usage": {"total_tokens": 50},
+        "model": "test-model",
+    })
+
+    # Response 2: eerste gesprek (met FIRST_MEETING_ADDENDUM)
+    httpx_mock.add_response(json={
+        "choices": [{
+            "message": {
+                "content": "Hallo! Ik ben net geboren. Wie ben jij?",
+                "role": "assistant",
+            },
+            "finish_reason": "stop",
+        }],
+        "usage": {"total_tokens": 30},
+        "model": "test-model",
+    })
+
+    llm = LLMClient(settings)
+    bus = MessageBus()
+    tools = ToolRegistry()
+
+    cortex = Cortex(settings, db, llm, bus, tools)
+    await cortex.initialize()
+    assert cortex._needs_bootstrap
+
+    # process_task triggert bootstrap (stil) en daarna normaal antwoord
+    task = Task(description="Hallo")
+    result = await cortex.process_task(task)
+
+    assert result.success
+    assert not cortex._needs_bootstrap
+    assert "Wie ben jij" in result.response
+
+    # Identity bestanden zijn aangemaakt
+    soul = (Path(settings.identity_dir) / "soul.md").read_text()
+    personality = (Path(settings.identity_dir) / "personality.md").read_text()
+    assert "waarheid" in soul
+    assert "kalm" in personality
+
+    await llm.close()
+
+
+async def test_parse_identity():
+    """Test het parsen van soul en personality uit LLM output."""
+    from cortexbot.brain.cortex import Cortex
+
+    text = """Hier ben ik dan!
+
+## SOUL
+Ik ben gedreven door nieuwsgierigheid.
+De wereld fascineert me.
+
+## PERSONALITY
+Ik maak graag grappen.
+Ik ben eerlijk, soms te eerlijk.
+"""
+    soul, personality = Cortex._parse_identity(text)
+    assert "nieuwsgierigheid" in soul
+    assert "grappen" in personality
+
+
 async def test_process_task_with_tool_call(
     httpx_mock, settings: Settings, db: Database, workspace: Path
 ):
@@ -117,3 +227,79 @@ async def test_process_task_with_tool_call(
     assert result.iterations == 2
 
     await llm.close()
+
+
+# --- Sanitization tests ---
+
+from cortexbot.models.types import ToolCall
+from cortexbot.tools.base import Tool
+
+
+class _StringTool(Tool):
+    """Test tool met alleen string parameters."""
+    name = "string_tool"
+    description = "test"
+
+    async def execute(self, **kwargs):
+        return "ok"
+
+    def parameters_schema(self):
+        return {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string"},
+            },
+        }
+
+
+class _ArrayTool(Tool):
+    """Test tool met een array parameter."""
+    name = "array_tool"
+    description = "test"
+
+    async def execute(self, **kwargs):
+        return "ok"
+
+    def parameters_schema(self):
+        return {
+            "type": "object",
+            "properties": {
+                "agents": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                },
+            },
+        }
+
+
+async def test_sanitize_blocks_dict_for_string_param():
+    """Dict/list wordt geblokkeerd als het schema een string verwacht."""
+    tc = ToolCall(name="string_tool", arguments={"content": {"nested": "bad"}})
+    result = Cortex._sanitize_tool_arguments(tc, _StringTool())
+    assert isinstance(result, str)
+    assert "moet een string zijn" in result
+
+
+async def test_sanitize_allows_list_for_array_param():
+    """List wordt toegestaan als het schema type 'array' verwacht."""
+    agents_data = [{"task": "doe iets", "role": "default"}]
+    tc = ToolCall(name="array_tool", arguments={"agents": agents_data})
+    result = Cortex._sanitize_tool_arguments(tc, _ArrayTool())
+    assert isinstance(result, dict)
+    assert result["agents"] == agents_data
+
+
+async def test_sanitize_blocks_dict_without_tool():
+    """Zonder tool-object valt sanitization terug op strikt gedrag."""
+    tc = ToolCall(name="unknown", arguments={"data": [1, 2, 3]})
+    result = Cortex._sanitize_tool_arguments(tc, None)
+    assert isinstance(result, str)
+    assert "moet een string zijn" in result
+
+
+async def test_sanitize_passes_plain_strings():
+    """Gewone string argumenten worden altijd doorgelaten."""
+    tc = ToolCall(name="string_tool", arguments={"content": "hello world"})
+    result = Cortex._sanitize_tool_arguments(tc, _StringTool())
+    assert isinstance(result, dict)
+    assert result["content"] == "hello world"
