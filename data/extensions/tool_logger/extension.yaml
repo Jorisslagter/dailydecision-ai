@@ -1,0 +1,12 @@
+id: tool_logger
+name: Tool Call Logger
+version: 1.0.0
+description: Logs alle tool calls naar een JSONL bestand
+enabled: true
+provides:
+  hooks:
+    - point: post_tool_call
+      function: hooks.log_call
+      priority: 90
+config:
+  log_file: tool_calls.jsonl

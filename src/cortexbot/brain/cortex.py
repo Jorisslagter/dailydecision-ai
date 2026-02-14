@@ -148,6 +148,9 @@ class Cortex:
         # Skill registry -- wordt extern gezet
         self._skill_registry: Any = None
 
+        # Hook registry -- wordt extern gezet door cli.py
+        self._hook_registry: Any = None
+
         # Restart context -- wordt geladen bij initialize
         self._restart_context: str = ""
 
@@ -623,6 +626,13 @@ class Cortex:
             task_errors.append(f"cortex: {type(e).__name__}: {e}")
             await self._error_capture.capture("cortex", e, task.id)
 
+            # ON_ERROR hook
+            if self._hook_registry:
+                from cortexbot.brain.hooks import HookPoint
+                await self._hook_registry.emit(
+                    HookPoint.ON_ERROR, tool_name="cortex", error=e, data=str(e),
+                )
+
         # Budget recovery: sla originele taak op als budget opraakt
         if "Wat wil je doen?" in final_response and "budget is op" in final_response.lower():
             if session_id:
@@ -660,6 +670,13 @@ class Cortex:
 
         await self._save_cycle(result, task)
         await self._strategies.update_score(strategy.name.value, success)
+
+        # POST_TASK hook (fire-and-forget)
+        if self._hook_registry:
+            from cortexbot.brain.hooks import HookPoint
+            await self._hook_registry.emit(
+                HookPoint.POST_TASK, cycle_result=result, task=task, data=result,
+            )
 
         # Short-term memory opslaan
         if success and final_response:
@@ -830,9 +847,36 @@ class Cortex:
                     return "Taak onderbroken.", total_tokens, iteration + 1, total_cost
 
                 self._debug("Tools", f"Uitvoeren: {tc.name}({', '.join(f'{k}={repr(v)[:40]}' for k, v in tc.arguments.items())})")
-                self._thinking(f"{tc.name}...")
-                result = await self._execute_tool_call(tc, task, agent_profile=agent_profile, loop_tools=loop_tools)
-                self._thinking(None)
+
+                # PRE_TOOL_CALL hook
+                hook_blocked = False
+                if self._hook_registry:
+                    from cortexbot.brain.hooks import HookPoint
+                    hr = await self._hook_registry.emit(
+                        HookPoint.PRE_TOOL_CALL,
+                        tool_name=tc.name, arguments=tc.arguments, data=tc.arguments, task=task,
+                    )
+                    if hr.block:
+                        result = f"GEBLOKKEERD door hook: {hr.reason}"
+                        hook_blocked = True
+                    elif hr.modified:
+                        tc = ToolCall(name=tc.name, arguments=hr.data, id=tc.id)
+
+                if not hook_blocked:
+                    self._thinking(f"{tc.name}...")
+                    result = await self._execute_tool_call(tc, task, agent_profile=agent_profile, loop_tools=loop_tools)
+                    self._thinking(None)
+
+                # POST_TOOL_CALL hook
+                if self._hook_registry:
+                    from cortexbot.brain.hooks import HookPoint
+                    hr = await self._hook_registry.emit(
+                        HookPoint.POST_TOOL_CALL,
+                        tool_name=tc.name, arguments=tc.arguments, result=result, data=result, task=task,
+                    )
+                    if hr.modified:
+                        result = hr.data
+
                 progress.record(tc.name, tc.arguments)
                 # Track tool errors voor CycleResult (exceptions + tool-return-errors)
                 is_tool_error = (
@@ -1212,6 +1256,15 @@ class Cortex:
 
         # Redact outbound (review feedback: outbound filter)
         safe_response = redact_text(result.response)
+
+        # PRE_RESPONSE hook
+        if self._hook_registry:
+            from cortexbot.brain.hooks import HookPoint
+            hr = await self._hook_registry.emit(
+                HookPoint.PRE_RESPONSE, content=safe_response, data=safe_response, source=message.source,
+            )
+            if hr.modified:
+                safe_response = hr.data
 
         # Log outbound voor serve mode
         if message.source and message.source != "cli":
