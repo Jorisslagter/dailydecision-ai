@@ -1,0 +1,33 @@
+id: vault
+name: Vault Secret Storage
+version: 1.0.0
+description: Encrypted opslag voor secrets met optionele 1Password sync
+enabled: true
+
+requires:
+  permissions:
+    - execute
+  settings: []
+
+provides:
+  hooks:
+    - point: post_tool_call
+      function: hooks.audit_vault_access
+      priority: 10
+    - point: pre_response
+      function: hooks.redact_vault_secrets
+      priority: 5
+  tools:
+    - function: tools.VaultGet
+      name: vault_get
+    - function: tools.VaultSet
+      name: vault_set
+    - function: tools.VaultDelete
+      name: vault_delete
+    - function: tools.VaultList
+      name: vault_list
+
+config:
+  backend: local
+  onepassword_vault: CortexBot
+  master_key_source: env

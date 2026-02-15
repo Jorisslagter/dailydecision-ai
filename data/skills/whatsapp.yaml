@@ -1,0 +1,49 @@
+id: whatsapp
+name: WhatsApp Connectie
+description: Informatie en beheer van de WhatsApp connectie via Baileys bridge
+trigger:
+  command: "/whatsapp"
+  pattern: "whatsapp.*(verbind|connect|qr|scan|status|koppel)|qr.*code.*whatsapp"
+prompt_template: |
+  De gebruiker vraagt iets over de WhatsApp connectie. Hier is hoe het systeem werkt:
+
+  ## Architectuur
+  WhatsApp wordt verbonden via een Baileys bridge (Node.js subprocess).
+  De bridge wordt AUTOMATISCH gestart door de WhatsApp adapter bij `cortex serve`.
+  Je hoeft NIETS handmatig te starten -- geen shell_exec, geen scripts draaien.
+
+  ## Hoe het werkt
+  1. Bij `cortex serve` start de WhatsApp adapter automatisch de bridge
+  2. De bridge verbindt met WhatsApp Web en toont een QR code in de terminal
+  3. De gebruiker scant de QR code met WhatsApp op de telefoon
+  4. Daarna worden berichten automatisch ontvangen en beantwoord
+  5. De sessie wordt opgeslagen in bridges/whatsapp-baileys/auth/ (geen QR meer nodig bij herstart)
+
+  ## Configuratie
+  De WhatsApp connectie staat in data/connections.json onder id "whatsapp".
+  Settings: bridge_port, bridge_dir, allowed_jids, blocked_jids, allowed_group_jids, blocked_group_jids, ignore_jids.
+  Scope: "dm" (alleen directe berichten), "all" (DMs + groepen), "channel" (alleen specifieke groepen), "mention" (alleen bij vermelding).
+
+  ## Wat je WEL kunt doen
+  - Lees data/connections.json om de huidige configuratie te tonen
+  - Pas settings aan (JID filters, scope) via write_file op connections.json
+  - Leg uit hoe de QR code werkt
+  - Vertel dat de bridge automatisch draait
+
+  ## Wat je NIET moet doen
+  - NIET zelf de bridge starten via shell_exec
+  - NIET bestanden schrijven in bridges/whatsapp-baileys/src/
+  - NIET proberen npx/node/tsx commando's te draaien
+  - De adapter regelt alles automatisch
+
+  ## Problemen oplossen
+  - Geen QR code? Check of "enabled": true staat in connections.json en herstart cortex serve
+  - Uitgelogd? Verwijder bridges/whatsapp-baileys/auth/ en herstart voor een nieuwe QR scan
+  - Bridge crasht? De adapter herstart automatisch met exponential backoff
+
+  Beantwoord de vraag van de gebruiker op basis van bovenstaande informatie.
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: read

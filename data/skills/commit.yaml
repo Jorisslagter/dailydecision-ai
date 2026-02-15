@@ -1,0 +1,24 @@
+id: commit
+name: Git Commit
+description: Analyseer staged changes en maak een conventionele commit
+trigger:
+  command: "/commit"
+  pattern: "maak.*commit|commit.*changes"
+prompt_template: |
+  Analyseer de huidige git staged changes (gebruik shell_exec met 'git diff --cached').
+  Bekijk ook recente commits (git log --oneline -5) voor de commit message stijl.
+
+  Maak een conventionele commit message:
+  - feat: voor nieuwe features
+  - fix: voor bugfixes
+  - refactor: voor refactoring
+  - chore: voor onderhoud
+  - docs: voor documentatie
+
+  Houd de message kort (max 72 tekens eerste regel).
+  Commit NIET als er geen staged changes zijn.
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: execute

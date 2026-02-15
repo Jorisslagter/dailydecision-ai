@@ -1,0 +1,22 @@
+id: explain
+name: Code Uitleg
+description: Leg uit hoe een bestand of module werkt
+trigger:
+  command: "/explain"
+  pattern: "leg.*uit|uitleg.*over|hoe werkt"
+prompt_template: |
+  Geef een duidelijke uitleg over de gevraagde code.
+
+  Stappen:
+  1. Lees het bestand of de module
+  2. Identificeer het doel en de verantwoordelijkheid
+  3. Loop door de belangrijkste functies/classes
+  4. Beschrijf hoe het samenwerkt met andere modules
+
+  Houd het beknopt maar informatief. Gebruik geen bullet points voor casual uitleg,
+  maar structureer wel met kopjes als het om een complex bestand gaat.
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: read

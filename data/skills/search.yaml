@@ -1,0 +1,17 @@
+id: search
+name: Codebase Zoeken
+description: Zoek door de codebase naar een begrip, functie of patroon
+trigger:
+  command: "/search"
+  pattern: "zoek.*in.*code|vind.*functie|waar.*staat"
+prompt_template: |
+  Doorzoek de codebase naar wat de gebruiker vraagt.
+
+  Gebruik grep_search voor inhoud en glob_find voor bestandsnamen.
+  Geef voor elke match het bestand en regelnummer.
+  Als er veel resultaten zijn, groepeer ze per bestand.
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: read

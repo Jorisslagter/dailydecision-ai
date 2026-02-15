@@ -1,0 +1,21 @@
+id: research
+name: Onderzoek
+description: Zoek informatie op het internet over een onderwerp
+trigger:
+  command: "/research"
+  pattern: "onderzoek.*naar|zoek.*op.*internet|wat.*is.*nieuwste"
+prompt_template: |
+  Doe onderzoek naar het opgegeven onderwerp.
+
+  Stappen:
+  1. Gebruik web_search om relevante bronnen te vinden
+  2. Gebruik web_fetch om de beste 2-3 resultaten te lezen
+  3. Vat de bevindingen samen met bronvermelding
+
+  Focus op actuele en betrouwbare bronnen.
+  Geef duidelijk aan als informatie mogelijk verouderd is.
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: read

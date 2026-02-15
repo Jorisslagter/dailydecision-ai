@@ -1,0 +1,31 @@
+id: gog_oauth
+name: GOG Google Workspace
+version: 2.0.0
+description: Google Workspace integratie via GOG CLI
+enabled: true
+
+requires:
+  permissions:
+    - execute
+  settings: []
+
+provides:
+  hooks: []
+  tools:
+    - function: tools.GogExec
+      name: gog_exec
+
+config:
+  services:
+    - auth
+    - gmail
+    - cal
+    - drive
+    - contacts
+    - tasks
+    - sheets
+    - docs
+    - slides
+    - people
+  default_timeout: 30
+  gog_binary: null  # null = autodetect via shutil.which("gog")

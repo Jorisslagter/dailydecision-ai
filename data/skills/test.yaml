@@ -1,0 +1,20 @@
+id: test
+name: Tests Draaien
+description: Draai tests en analyseer de resultaten
+trigger:
+  command: "/test"
+  pattern: "draai.*tests|run.*tests|test.*draaien"
+prompt_template: |
+  Draai de tests voor dit project.
+
+  Stappen:
+  1. Draai pytest via shell_exec: pytest tests/ -x --tb=short -q
+  2. Als tests falen: lees de falende test en de bijbehorende broncode
+  3. Geef een korte samenvatting: hoeveel passed/failed, en wat er mis is
+
+  Bij specifieke tests: draai alleen die test(s).
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: execute

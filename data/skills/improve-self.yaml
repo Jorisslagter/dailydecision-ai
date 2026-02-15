@@ -1,0 +1,21 @@
+id: improve-self
+name: Zelfverbetering
+description: Analyseer je eigen code en stel verbeteringen voor
+trigger:
+  command: "/improve"
+  pattern: "verbeter.*jezelf|improve.*yourself|zelfverbetering"
+prompt_template: |
+  Analyseer je eigen broncode (src/cortexbot/) en identificeer verbeterpunten.
+
+  Focus op:
+  1. Lees de module die het meest relevant is voor de vraag
+  2. Identificeer concrete verbeteringen (niet hypothetisch)
+  3. Stel een plan voor met prioriteiten
+
+  Voer GEEN wijzigingen uit zonder bevestiging -- gebruik ask_user om toestemming te vragen
+  voordat je code aanpast.
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: write

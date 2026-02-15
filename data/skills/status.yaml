@@ -1,0 +1,21 @@
+id: status
+name: Project Status
+description: Geef een overzicht van de huidige staat van het project
+trigger:
+  command: "/status"
+  pattern: "project.*status|wat.*staat.*er|overzicht.*project"
+prompt_template: |
+  Geef een beknopt overzicht van de huidige projectstaat.
+
+  Verzamel informatie via:
+  1. git status (uncommitted changes)
+  2. git log --oneline -5 (recente commits)
+  3. list_dir op de root (projectstructuur)
+  4. Aantal bestanden per type (glob_find *.py, *.ts, etc.)
+
+  Presenteer het als een kort dashboard.
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: read

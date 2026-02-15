@@ -1,0 +1,25 @@
+id: review
+name: Code Review
+description: Review gewijzigde bestanden op bugs, security issues en verbeterpunten
+trigger:
+  command: "/review"
+  pattern: "review.*code|bekijk.*wijzigingen"
+prompt_template: |
+  Voer een code review uit op de recente wijzigingen.
+
+  Stappen:
+  1. Bekijk welke bestanden gewijzigd zijn (git diff --name-only, of git diff --cached --name-only als er staged changes zijn)
+  2. Lees de gewijzigde bestanden
+  3. Beoordeel op:
+     - Bugs en logische fouten
+     - Security issues (injection, hardcoded secrets, unsanitized input)
+     - Performance problemen
+     - Code stijl en leesbaarheid
+
+  Geef concrete feedback per bestand, met regelnummers waar relevant.
+  Sluit af met een overall verdict: goed / aandachtspunten / problemen gevonden.
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: read

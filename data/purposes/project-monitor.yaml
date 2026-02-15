@@ -1,0 +1,18 @@
+id: project-monitor
+name: Project status check
+description: Check actieve projecten op wijzigingen
+prompt_template: >
+  Bekijk projects/ met list_dir. Check voor elk project of er
+  recente wijzigingen zijn. Rapporteer alleen als er iets opvalt.
+conditions:
+  - type: time_window
+    value: "08:00-20:00"
+  - type: interval
+    value: "every 6h"
+  - type: day_of_week
+    value: "mon,tue,wed,thu,fri,sat"
+priority: 2
+max_daily_runs: 3
+max_tokens_per_run: 20000
+cooldown_minutes: 300
+notify: []

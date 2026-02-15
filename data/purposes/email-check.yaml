@@ -1,0 +1,14 @@
+id: email-check
+name: Email Check
+prompt_template: Check de inbox van alle beschikbare Gmail accounts (family.slagter@gmail.com
+  en info@triveholding.nl als geauthenticeerd). Gebruik gog_exec om recente ongelezen
+  emails te zoeken (laatste 5 minuten). Rapporteer belangrijke emails (niet newsletters/promoties)
+  en sla een memo op als actie vereist is.
+description: Check voor nieuwe emails op alle accounts en notificeer bij belangrijke
+  berichten
+conditions:
+- type: interval
+  value: 5 minutes
+priority: 5
+max_daily_runs: 288
+cooldown_minutes: 5

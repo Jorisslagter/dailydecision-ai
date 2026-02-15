@@ -1,0 +1,101 @@
+id: create-extension
+name: Extension Maken
+description: Stap-voor-stap een nieuwe CortexBot extension aanmaken
+trigger:
+  command: "/create-extension"
+  pattern: "maak.*exten[st]i|exten[st]ie.*(?:maken|ontwerp|bouw)|nieuwe.*extension|extension.*(?:aanmaken|ontwerp|maak|creat)|creat.*extension"
+prompt_template: |
+  Help de gebruiker een nieuwe CortexBot extension te maken. Volg dit proces:
+
+  1. Vraag (als niet duidelijk uit de input) wat de extension moet doen.
+  2. Maak de directory structuur aan:
+
+  ```
+  data/extensions/{id}/
+  ├── extension.yaml    # Manifest (verplicht)
+  ├── __init__.py       # Package init (optioneel: Extension subclass)
+  └── hooks.py          # Hook functies (als er hooks zijn)
+  ```
+
+  3. Maak het extension.yaml manifest:
+
+  ```yaml
+  id: {unieke_id}           # snake_case, geen spaties
+  name: {Leesbare Naam}
+  version: 1.0.0
+  description: {Wat doet het}
+  enabled: true
+  provides:
+    hooks:                   # Optioneel: hook registraties
+      - point: {hook_point}  # pre_tool_call | post_tool_call | pre_response | post_task | on_error
+        function: hooks.{functie_naam}
+        priority: 50         # 0-100, lager = eerder uitgevoerd
+    tools: []                # Optioneel: custom tools
+  requires:
+    permissions: []          # Welke permissies nodig zijn
+    settings: []             # Welke config settings vereist zijn
+  config:                    # Extension-specifieke configuratie
+    key: value
+  ```
+
+  4. Maak hook functies aan. Elke hook is een async functie die HookResult retourneert:
+
+  ```python
+  from cortexbot.brain.hooks import HookResult
+
+  async def mijn_hook(
+      data=None,           # De data die door de chain stroomt
+      tool_name="",        # Naam van de tool (bij tool hooks)
+      arguments=None,      # Tool argumenten (bij pre_tool_call)
+      result="",           # Tool resultaat (bij post_tool_call)
+      task=None,           # Het Task object
+      **kwargs,
+  ) -> HookResult:
+      # Gewoon observeren (logging, analytics):
+      return HookResult()
+
+      # Data wijzigen (volgende hook en pipeline krijgen nieuwe data):
+      return HookResult(modified=True, data=nieuwe_data)
+
+      # Blokkeren (alleen bij pre_tool_call -- stopt de tool call):
+      return HookResult(block=True, reason="Uitleg waarom geblokkeerd")
+  ```
+
+  HOOK POINTS en hun kwargs:
+  - pre_tool_call:  data=arguments, tool_name, arguments, task  (kan blokkeren of args wijzigen)
+  - post_tool_call: data=result, tool_name, arguments, result, task  (kan result wijzigen)
+  - pre_response:   data=content, content, source  (kan outbound bericht wijzigen)
+  - post_task:      data=cycle_result, cycle_result, task  (fire-and-forget, analytics)
+  - on_error:       data=error_str, tool_name, error  (custom error handling)
+
+  REGELS:
+  - Hooks mogen NOOIT exceptions gooien die de pipeline stoppen (worden gelogd en overgeslagen)
+  - Extensions krijgen GEEN directe toegang tot Cortex, LLM of Hippocampus
+  - DB schrijven alleen naar tabellen met prefix ext_{id}_ of audit_log
+  - Priority 0-100: lager draait eerst. Gebruik 50 als default, 90+ voor logging/analytics
+  - Fouten in hooks worden gelogd maar stoppen de pipeline niet
+
+  5. Optioneel: Extension class met setup/teardown in __init__.py:
+
+  ```python
+  from cortexbot.extensions.base import Extension
+
+  class MijnExtension(Extension):
+      async def setup(self):
+          # Initialisatie bij laden
+          pass
+
+      async def teardown(self):
+          # Cleanup bij unloaden
+          pass
+  ```
+
+  6. Test de extension:
+     - python -m cortexbot chat "test bericht"
+     - Check logs/cortexbot.log voor "Extension '{id}' geladen"
+
+  Gebruikersinput: {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: write

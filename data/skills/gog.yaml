@@ -1,0 +1,78 @@
+id: gog
+name: Google Workspace (GOG CLI)
+description: Beheer Gmail, Calendar, Drive, Contacts, Tasks, Sheets, Docs en Slides via GOG CLI
+trigger:
+  command: "/gog"
+  pattern: "stuur.*mail|lees.*mail|zoek.*mail|mail.*zoek|inbox|e-?mail|gmail|agenda|calendar|afspraak|evenement|drive|upload.*drive|download.*drive|contacten|taken|takenlijst|spreadsheet|sheet|slides|presentatie|google docs"
+prompt_template: |
+  Voer Google Workspace acties uit via de gog_exec tool (ext_gog_oauth_gog_exec).
+  Gebruik ALTIJD gog_exec in plaats van shell_exec voor gog commando's.
+
+  De tool heeft 3 parameters:
+  - service: de Google service (gmail, cal, drive, contacts, tasks, sheets, docs, slides, people, auth)
+  - command: het subcommando met argumenten
+  - json_output: true/false (default: true)
+
+  BELANGRIJK: Alle accounts vereisen --account <email>. Vraag de gebruiker welk account als het niet duidelijk is.
+
+  Beschikbare services en voorbeeldcommando's:
+
+  Auth (accountbeheer):
+  - service=auth, command="list"                              # Alle accounts tonen
+  - service=auth, command="status"                            # Auth status checken
+
+  Gmail:
+  - service=gmail, command="messages list --account x"        # Inbox bekijken
+  - service=gmail, command="search 'query' --account x"       # Zoeken (thread-niveau)
+  - service=gmail, command="messages search 'query' --account x"  # Zoeken (bericht-niveau, vindt reacties in threads)
+  - service=gmail, command="send --to y --subject z --body w --account x"  # Mail sturen
+  - service=gmail, command="get <messageId> --account x"      # Specifiek bericht lezen (full body)
+  - service=gmail, command="messages get <id> --account x"    # Bericht ophalen
+  - service=gmail, command="labels list --account x"          # Labels tonen
+
+  BELANGRIJK Gmail threading:
+  - "search" zoekt op THREAD-niveau (geeft threads, niet individuele berichten)
+  - "messages search" zoekt op BERICHT-niveau (vindt reacties binnen threads)
+  - Om reacties in een thread te lezen: gebruik "messages search" of haal individuele berichten op met "get <messageId>"
+
+  Calendar:
+  - service=cal, command="events list --account x"            # Komende events
+  - service=cal, command="events list --from today --to tomorrow --account x"
+  - service=cal, command="events create --title y --start z --account x"
+
+  Drive:
+  - service=drive, command="files list --account x"           # Bestanden tonen
+  - service=drive, command="files search 'query' --account x" # Zoeken
+  - service=drive, command="files upload <path> --account x"  # Uploaden
+  - service=drive, command="files download <id> --account x"  # Downloaden
+
+  Contacts:
+  - service=contacts, command="list --account x"              # Contacten tonen
+  - service=contacts, command="search 'naam' --account x"     # Zoeken
+
+  Tasks:
+  - service=tasks, command="list --account x"                 # Taken tonen
+  - service=tasks, command="add 'taak' --account x"           # Taak toevoegen
+
+  Sheets:
+  - service=sheets, command="get <id> --account x"            # Sheet lezen
+
+  Docs & Slides:
+  - service=docs, command="get <id> --account x"              # Document lezen
+  - service=slides, command="list --account x"                # Presentaties tonen
+
+  Re-authenticatie (bij verlopen tokens):
+  Als een account een auth error geeft ("invalid_grant", "token expired"), instrueer de gebruiker:
+    gog auth add <email> --force-consent --services all --manual
+  De --manual flag laat de gebruiker de redirect URL handmatig plakken (werkt zonder lokale callback server).
+
+  Richtlijnen:
+  - Gebruik ALTIJD --account <email> bij elk commando
+  - json_output=true is standaard, gebruik false voor menselijk leesbare output
+  - Bij fouten, check eerst: service=auth, command="list" om te zien welke accounts beschikbaar zijn
+  - Combineer meerdere gog_exec calls als de vraag dat vereist
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: execute

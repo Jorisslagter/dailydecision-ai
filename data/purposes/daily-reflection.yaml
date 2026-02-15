@@ -1,0 +1,20 @@
+id: daily-reflection
+name: Dagelijkse zelfreflectie
+description: Reflecteer op de dag en bouw inzichten op
+prompt_template: >
+  Doe een korte zelfreflectie. Bekijk je recente insights en feedback.
+  Vat samen: wat ging goed, wat kan beter, een voornemen voor morgen.
+  Sla je reflectie op als memory.
+conditions:
+  - type: time_window
+    value: "21:00-22:00"
+  - type: day_of_week
+    value: "mon,tue,wed,thu,fri"
+  - type: interval
+    value: "every 23h"
+priority: 3
+max_daily_runs: 1
+max_tokens_per_run: 30000
+cooldown_minutes: 720
+notify:
+  - target: discord-main

@@ -1,0 +1,22 @@
+id: refactor
+name: Refactor
+description: Refactor een bestand of functie met uitleg over de verbeteringen
+trigger:
+  command: "/refactor"
+  pattern: "refactor.*dit|verbeter.*code|opschonen"
+prompt_template: |
+  Refactor de opgegeven code.
+
+  Aanpak:
+  1. Lees het bestand/de functie
+  2. Identificeer verbeterpunten (duplicatie, complexiteit, naamgeving, structuur)
+  3. Voer de refactoring uit via edit_file (niet write_file, tenzij het hele bestand herschreven moet worden)
+  4. Leg kort uit wat je veranderd hebt en waarom
+
+  Behoud bestaand gedrag -- geen functionele wijzigingen tenzij gevraagd.
+  Gebruik edit_file voor gerichte wijzigingen.
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: write
