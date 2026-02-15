@@ -1,0 +1,11 @@
+{
+  "servers": [
+    {
+      "id": "playwright",
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@latest"],
+      "enabled": true,
+      "timeout": 300
+    }
+  ]
+}
