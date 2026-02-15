@@ -32,14 +32,17 @@ async def test_process_task_blocked(httpx_mock, settings: Settings, db: Database
 
 async def test_process_task_simple(httpx_mock, settings: Settings, db: Database):
     """Test een simpele taak met gemockte LLM response."""
-    httpx_mock.add_response(json={
-        "choices": [{
-            "message": {"content": "Hallo! Ik ben CortexBot.", "role": "assistant"},
-            "finish_reason": "stop",
-        }],
-        "usage": {"total_tokens": 30},
-        "model": "test-model",
-    })
+    httpx_mock.add_response(
+        json={
+            "choices": [{
+                "message": {"content": "Hallo! Ik ben CortexBot.", "role": "assistant"},
+                "finish_reason": "stop",
+            }],
+            "usage": {"total_tokens": 30},
+            "model": "test-model",
+        },
+        is_reusable=True,
+    )
 
     llm = LLMClient(settings)
     bus = MessageBus()
@@ -64,14 +67,17 @@ async def test_process_task_simple(httpx_mock, settings: Settings, db: Database)
 
 async def test_reset_wipes_state(httpx_mock, settings: Settings, db: Database):
     """Test dat reset alle state wist en identity verwijdert."""
-    httpx_mock.add_response(json={
-        "choices": [{
-            "message": {"content": "Hallo!", "role": "assistant"},
-            "finish_reason": "stop",
-        }],
-        "usage": {"total_tokens": 10},
-        "model": "test-model",
-    })
+    httpx_mock.add_response(
+        json={
+            "choices": [{
+                "message": {"content": "Hallo!", "role": "assistant"},
+                "finish_reason": "stop",
+            }],
+            "usage": {"total_tokens": 10},
+            "model": "test-model",
+        },
+        is_reusable=True,
+    )
 
     llm = LLMClient(settings)
     bus = MessageBus()
@@ -115,18 +121,21 @@ async def test_bootstrap_generates_identity(httpx_mock, settings: Settings, db: 
         "model": "test-model",
     })
 
-    # Response 2: eerste gesprek (met FIRST_MEETING_ADDENDUM)
-    httpx_mock.add_response(json={
-        "choices": [{
-            "message": {
-                "content": "Hallo! Ik ben net geboren. Wie ben jij?",
-                "role": "assistant",
-            },
-            "finish_reason": "stop",
-        }],
-        "usage": {"total_tokens": 30},
-        "model": "test-model",
-    })
+    # Response 2+: eerste gesprek en eventuele embedding/insight calls
+    httpx_mock.add_response(
+        json={
+            "choices": [{
+                "message": {
+                    "content": "Hallo! Ik ben net geboren. Wie ben jij?",
+                    "role": "assistant",
+                },
+                "finish_reason": "stop",
+            }],
+            "usage": {"total_tokens": 30},
+            "model": "test-model",
+        },
+        is_reusable=True,
+    )
 
     llm = LLMClient(settings)
     bus = MessageBus()
@@ -179,26 +188,41 @@ async def test_process_task_with_tool_call(
     (workspace / "hello.txt").write_text("Hello World")
     settings.workspace_dir = workspace
 
-    # Eerste response: tool call
-    httpx_mock.add_response(json={
-        "choices": [{
-            "message": {
-                "content": "",
-                "role": "assistant",
-                "tool_calls": [{
-                    "id": "call_1",
-                    "type": "function",
-                    "function": {
-                        "name": "read_file",
-                        "arguments": json.dumps({"path": str(workspace / "hello.txt")}),
-                    },
-                }],
-            },
-            "finish_reason": "tool_calls",
-        }],
-        "usage": {"total_tokens": 40},
-        "model": "test-model",
-    })
+    # Embedding/insight calls (reusable fallback)
+    httpx_mock.add_response(
+        json={
+            "choices": [{
+                "message": {"content": "", "role": "assistant"},
+                "finish_reason": "stop",
+            }],
+            "usage": {"total_tokens": 5},
+            "model": "test-model",
+        },
+        is_reusable=True,
+    )
+
+    # Eerste response: tool call (matcht op url voor chat completions)
+    httpx_mock.add_response(
+        json={
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": json.dumps({"path": str(workspace / "hello.txt")}),
+                        },
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+            "usage": {"total_tokens": 40},
+            "model": "test-model",
+        },
+    )
 
     # Tweede response: final answer
     httpx_mock.add_response(json={

@@ -332,3 +332,110 @@ async def test_store_insight_embed_failure_fallback(cerebellum: Cerebellum, mock
     rows = await db.query("insights")
     assert len(rows) == 1
     assert rows[0]["embedding"] is None  # Geen embedding opgeslagen
+
+
+# --- Semantic retrieval tests ---
+
+
+async def test_get_insights_semantic_retrieval(cerebellum: Cerebellum, mock_llm: AsyncMock, db: Database):
+    """Embedding-based retrieval vindt semantisch relevante insights."""
+    api_emb = [0.9, 0.1, 0.0, 0.0, 0.0]
+    await db.insert("insights", {
+        "id": "api1", "content": "REST APIs werken beter met duidelijke resource naming",
+        "category": "quality", "importance": 0.7, "access_count": 0, "applied_count": 0,
+        "embedding": _pack_embedding(api_emb),
+    })
+    test_emb = [0.0, 0.0, 0.0, 0.9, 0.1]
+    await db.insert("insights", {
+        "id": "test1", "content": "Unit tests moeten geisoleerd zijn",
+        "category": "strategy", "importance": 0.8, "access_count": 0, "applied_count": 0,
+        "embedding": _pack_embedding(test_emb),
+    })
+
+    mock_llm.embed.return_value = [0.85, 0.15, 0.0, 0.0, 0.0]
+    insights = await cerebellum.get_relevant_insights("bouw een REST API")
+    assert len(insights) >= 1
+    assert insights[0].id == "api1"
+
+
+async def test_get_insights_falls_back_to_keywords(cerebellum: Cerebellum, mock_llm: AsyncMock, db: Database):
+    """Als embed() None retourneert, valt terug op keyword matching."""
+    await db.insert("insights", {
+        "id": "kw1", "content": "Python list comprehensions zijn sneller",
+        "category": "efficiency", "importance": 0.6, "access_count": 0, "applied_count": 0,
+    })
+    mock_llm.embed.return_value = None
+    insights = await cerebellum.get_relevant_insights("Python script optimaliseren")
+    assert len(insights) >= 1
+    assert any("Python" in i.content for i in insights)
+
+
+async def test_get_insights_filters_low_similarity(cerebellum: Cerebellum, mock_llm: AsyncMock, db: Database):
+    """Insights met lage similarity (< 0.3) worden uitgefilterd door embedding retrieval."""
+    await db.insert("insights", {
+        "id": "orth1", "content": "Compleet ongerelateerd onderwerp hier",
+        "category": "general", "importance": 0.9, "access_count": 0, "applied_count": 0,
+        "embedding": _pack_embedding([0.0, 0.0, 1.0, 0.0, 0.0]),
+    })
+    mock_llm.embed.return_value = [1.0, 0.0, 0.0, 0.0, 0.0]
+    # Embedding retrieval geeft 0 resultaten (orthogonaal, similarity=0 < 0.3)
+    # Maar keyword fallback kan nog matchen, dus we testen specifiek de embedding path
+    insights = await cerebellum._get_insights_by_embedding(
+        [1.0, 0.0, 0.0, 0.0, 0.0], limit=3
+    )
+    assert len(insights) == 0
+
+
+# --- Applied count / feedback loop tests ---
+
+
+async def test_update_applied_success(cerebellum: Cerebellum, db: Database):
+    """Bij succes: increment applied_count en boost importance."""
+    await db.insert("insights", {
+        "id": "app1", "content": "Test insight",
+        "category": "general", "importance": 0.5, "access_count": 0, "applied_count": 0,
+    })
+    await cerebellum.update_applied(["app1"], success=True)
+
+    rows = await db.query("insights", where="id = 'app1'")
+    assert rows[0]["applied_count"] == 1
+    assert rows[0]["importance"] == pytest.approx(0.52)
+
+
+async def test_update_applied_failure(cerebellum: Cerebellum, db: Database):
+    """Bij falen: decay importance."""
+    await db.insert("insights", {
+        "id": "app2", "content": "Test insight",
+        "category": "general", "importance": 0.5, "access_count": 0, "applied_count": 0,
+    })
+    await cerebellum.update_applied(["app2"], success=False)
+
+    rows = await db.query("insights", where="id = 'app2'")
+    assert rows[0]["applied_count"] == 0
+    assert rows[0]["importance"] == pytest.approx(0.49)
+
+
+async def test_update_applied_clamps_importance(cerebellum: Cerebellum, db: Database):
+    """Importance wordt geclampt op 0.95 (max) en 0.1 (min)."""
+    await db.insert("insights", {
+        "id": "max1", "content": "Bijna max",
+        "category": "general", "importance": 0.94, "access_count": 0, "applied_count": 0,
+    })
+    await db.insert("insights", {
+        "id": "min1", "content": "Bijna min",
+        "category": "general", "importance": 0.1, "access_count": 0, "applied_count": 0,
+    })
+
+    await cerebellum.update_applied(["max1"], success=True)
+    await cerebellum.update_applied(["min1"], success=False)
+
+    max_row = await db.query("insights", where="id = 'max1'")
+    assert max_row[0]["importance"] == pytest.approx(0.95)
+
+    min_row = await db.query("insights", where="id = 'min1'")
+    assert min_row[0]["importance"] == pytest.approx(0.1)
+
+
+async def test_update_applied_empty_list(cerebellum: Cerebellum, db: Database):
+    """Lege lijst doet niets."""
+    await cerebellum.update_applied([], success=True)
