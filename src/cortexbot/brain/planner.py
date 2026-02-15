@@ -142,8 +142,13 @@ class Planner:
         task: str,
         strategy: str,
         available_tools: list[str],
+        context: str = "",
     ) -> Plan:
-        """Genereer een plan voor de gegeven taak."""
+        """Genereer een plan voor de gegeven taak.
+
+        Args:
+            context: Optionele conversatiecontext (summary, herinneringen, recente berichten).
+        """
         tools_str = ", ".join(available_tools[:20])  # Beperk voor prompt-lengte
 
         system_msg = (
@@ -153,14 +158,18 @@ class Planner:
             '"risks":["..."],"estimated_iterations":3}'
         )
 
-        user_msg = (
-            f"Maak een plan voor deze taak: {task[:500]}\n\n"
+        user_msg = f"Maak een plan voor deze taak: {task[:500]}\n\n"
+        if context:
+            user_msg += f"<context>\n{context[:600]}\n</context>\n\n"
+        user_msg += (
             f"Beschikbare tools: {tools_str}\n\n"
             "Eisen:\n"
             "- Minimaal 2, maximaal 6 concrete stappen\n"
+            "- Begin met verkennende stappen (read_file, grep_search, list_dir) als het probleem niet helder is\n"
             "- Elke stap beschrijft WAT er gedaan wordt (niet 'voer uit')\n"
             "- tools: alleen tools uit de lijst hierboven, of leeg\n"
             "- risk: 'medium' voor schrijf/externe acties, anders 'low'\n"
+            "- Bij complexe taken: gebruik spawn_agent voor parallelle verkenning\n"
         )
 
         # Probeer eerst model_heavy, dan model_medium als fallback

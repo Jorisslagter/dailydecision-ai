@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import time
 from typing import Any, Callable, Coroutine
 
 from loguru import logger
@@ -254,15 +253,12 @@ class SessionManager:
             "messages_included": len(rows),
         })
 
-        # Sla ook op als compaction_summary zodat get_latest_summary() het vindt
-        tokens_before = sum(r["token_count"] or 0 for r in rows)
-        await self._db.insert("compaction_summaries", {
-            "session_id": session_id,
-            "summary": summary,
-            "messages_compacted": len(rows),
-            "tokens_before": tokens_before,
-            "tokens_after": self._estimate_tokens(summary),
-        })
+        # Verwijder compaction summaries zodat get_latest_summary() None retourneert
+        # na een reset (clean slate). De session_summaries hierboven blijven voor audit.
+        await self._db.execute(
+            "DELETE FROM compaction_summaries WHERE session_id = ?",
+            (session_id,),
+        )
 
         logger.info(
             "Context reset voor sessie {}: {} berichten gecompacteerd, reden: {}",
@@ -338,6 +334,9 @@ class SessionManager:
 
         # Chronologische volgorde
         messages.reverse()
+
+        # Sanitize: verwijder orphaned tool results/calls na truncatie
+        messages = self._sanitize_tool_pairs(messages)
 
         needs_compaction = (
             total_active_tokens > self._settings.compaction_token_threshold
@@ -516,6 +515,62 @@ class SessionManager:
                 logger.warning("Achtergrondnotificatie mislukt: {}", e)
 
     # --- Helpers ---
+
+    @staticmethod
+    def _sanitize_tool_pairs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Verwijder orphaned tool results en tool calls zonder bijbehorend paar.
+
+        Na token-truncatie kunnen tool results voorkomen zonder hun tool_call,
+        of tool_calls zonder hun results. Dit veroorzaakt API errors bij
+        providers die volledige paren vereisen.
+        """
+        # Verzamel alle tool_call IDs uit assistant berichten
+        defined_call_ids: set[str] = set()
+        for msg in messages:
+            for tc in msg.get("tool_calls") or []:
+                if tc_id := tc.get("id"):
+                    defined_call_ids.add(tc_id)
+
+        # Verzamel alle tool_call_ids die door tool results worden gerefereerd
+        referenced_call_ids: set[str] = set()
+        for msg in messages:
+            if msg.get("tool_call_id"):
+                referenced_call_ids.add(msg["tool_call_id"])
+
+        # Orphaned results: tool_call_id verwijst naar een call die niet in context zit
+        orphaned_result_ids = referenced_call_ids - defined_call_ids
+        # Orphaned calls: tool_call zonder bijbehorend result
+        orphaned_call_ids = defined_call_ids - referenced_call_ids
+
+        if not orphaned_result_ids and not orphaned_call_ids:
+            return messages
+
+        if orphaned_result_ids:
+            logger.debug("Orphaned tool results verwijderd: {}", orphaned_result_ids)
+        if orphaned_call_ids:
+            logger.debug("Orphaned tool calls gestript: {}", orphaned_call_ids)
+
+        sanitized: list[dict[str, Any]] = []
+        for msg in messages:
+            # Skip orphaned tool results
+            if msg.get("tool_call_id") and msg["tool_call_id"] in orphaned_result_ids:
+                continue
+
+            # Strip orphaned tool_calls uit assistant berichten
+            if msg.get("tool_calls") and orphaned_call_ids:
+                filtered = [
+                    tc for tc in msg["tool_calls"]
+                    if tc.get("id") not in orphaned_call_ids
+                ]
+                if filtered:
+                    msg = {**msg, "tool_calls": filtered}
+                else:
+                    # Alle tool_calls waren orphaned -- verwijder key
+                    msg = {k: v for k, v in msg.items() if k != "tool_calls"}
+
+            sanitized.append(msg)
+
+        return sanitized
 
     @staticmethod
     def _estimate_tokens(text: str) -> int:

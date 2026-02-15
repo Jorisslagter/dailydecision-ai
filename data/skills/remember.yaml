@@ -1,0 +1,29 @@
+id: remember
+name: Onthoud Informatie
+description: Sla informatie op in het geheugen of zoek naar herinneringen
+trigger:
+  command: "/onthoud"
+  pattern: "onthoud.*|vergeet niet|herinner (me|mij)"
+prompt_template: |
+  Gebruik de manage_memory tool om deze informatie op te slaan.
+  Bepaal zelf de juiste parameters:
+  - layer: long_term voor permanente feiten/voorkeuren, short_term voor tijdelijke info
+  - importance: 0.8+ voor belangrijke voorkeuren, 0.5 voor gewone info
+  - category: preference, fact, instruction, contact, of anders
+  - tags: relevante labels
+
+  WANNEER OPSLAAN:
+  - Altijd bij expliciete verzoeken ("onthoud dat...", "vergeet niet dat...")
+  - Proactief bij voorkeuren, namen, belangrijke feiten die later relevant zijn
+  - NIET bij triviale conversatie-inhoud die alleen voor dit moment relevant is
+
+  Je herinneringen worden automatisch opgehaald bij relevante vragen (via Hippocampus).
+  Je hoeft niet handmatig te zoeken tenzij de gebruiker expliciet vraagt naar iets
+  dat niet automatisch boven water komt.
+
+  Sla de kernboodschap op zonder opsmuk. Bevestig kort wat je hebt opgeslagen.
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: write

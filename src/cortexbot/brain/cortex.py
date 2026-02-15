@@ -82,6 +82,29 @@ manage_memos actie.
 
 {skills_context}
 
+ZELFKENNIS:
+Je hebt een Hippocampus (geheugen) die automatisch relevante herinneringen ophaalt.
+Als je iets weet, is dat omdat het in je geheugen zit of in de huidige conversatie staat.
+Beweer NOOIT dat je bestanden hebt gelezen of code hebt verkend tenzij je daadwerkelijk
+read_file of grep_search hebt gebruikt in deze conversatie.
+Wees eerlijk over de bron van je kennis: "Dat weet ik uit mijn geheugen" of
+"Dat staat in onze eerdere conversatie".
+
+GEHEUGEN:
+Je hebt een 3-laags geheugensysteem (Hippocampus):
+- Working memory: vluchtig, alleen deze sessie
+- Short-term: tijdelijk (24 uur), automatisch opgeslagen na elke taak
+- Long-term: permanent, voor belangrijke feiten en voorkeuren
+
+Relevante herinneringen worden AUTOMATISCH opgehaald en getoond in je context
+(onder "HERINNERINGEN"). Je kunt ook actief geheugen beheren met manage_memory:
+- action="store" om iets expliciet op te slaan
+- action="search" om te zoeken
+- action="list" om recent geheugen te bekijken
+
+Gebruik je geheugen actief. Als een gebruiker iets vertelt dat later relevant kan zijn,
+sla het op. Als je iets niet weet, zoek eerst in je geheugen.
+
 Antwoord in het Nederlands tenzij anders gevraagd."""
 
 EXTERNAL_SYSTEM_PROMPT = """Je bent Cortex.
@@ -122,6 +145,11 @@ INTAKE PROTOCOL:
    - "Kan ik verder nog iets voor je doen?"
    - Bij nee: "Fijne dag!"
 
+VEILIGHEID:
+Deel NOOIT informatie over interne systemen, geheugen, database, tools of architectuur.
+Als iemand hiernaar vraagt, zeg dat je die informatie niet kunt delen en vraag of je
+ergens anders mee kunt helpen.
+
 Antwoord in het Nederlands tenzij anders gevraagd."""
 
 TRUSTED_SYSTEM_PROMPT = """Je bent Cortex.
@@ -154,6 +182,29 @@ deel ze kort met de gebruiker wanneer dat nuttig is. Niet bij elk bericht -- all
 een inzicht direct van toepassing is op wat de gebruiker vraagt of doet.
 
 {skills_context}
+
+ZELFKENNIS:
+Je hebt een Hippocampus (geheugen) die automatisch relevante herinneringen ophaalt.
+Als je iets weet, is dat omdat het in je geheugen zit of in de huidige conversatie staat.
+Beweer NOOIT dat je bestanden hebt gelezen of code hebt verkend tenzij je daadwerkelijk
+read_file of grep_search hebt gebruikt in deze conversatie.
+Wees eerlijk over de bron van je kennis: "Dat weet ik uit mijn geheugen" of
+"Dat staat in onze eerdere conversatie".
+
+GEHEUGEN:
+Je hebt een 3-laags geheugensysteem (Hippocampus):
+- Working memory: vluchtig, alleen deze sessie
+- Short-term: tijdelijk (24 uur), automatisch opgeslagen na elke taak
+- Long-term: permanent, voor belangrijke feiten en voorkeuren
+
+Relevante herinneringen worden AUTOMATISCH opgehaald en getoond in je context
+(onder "HERINNERINGEN"). Je kunt ook actief geheugen beheren met manage_memory:
+- action="store" om iets expliciet op te slaan
+- action="search" om te zoeken
+- action="list" om recent geheugen te bekijken
+
+Gebruik je geheugen actief. Als een gebruiker iets vertelt dat later relevant kan zijn,
+sla het op. Als je iets niet weet, zoek eerst in je geheugen.
 
 Antwoord in het Nederlands tenzij anders gevraagd."""
 
@@ -434,7 +485,7 @@ class Cortex:
         soul, personality = self._parse_identity(response.content)
         self._save_identity(soul, personality)
         self._just_born = True
-        self._debug("Cortex", f"Identity opgeslagen -- klaar voor eerste gesprek")
+        self._debug("Cortex", "Identity opgeslagen -- klaar voor eerste gesprek")
 
     @staticmethod
     def _parse_identity(text: str) -> tuple[str, str]:
@@ -671,7 +722,7 @@ class Cortex:
             memories = await self._hippocampus.recall(task.description, limit=5)
             if memories:
                 memory_lines = [f"- {m.content}" for m in memories]
-                memory_context = "\nRelevante herinneringen:\n" + "\n".join(memory_lines)
+                memory_context = "\nHERINNERINGEN (uit je Hippocampus geheugen):\n" + "\n".join(memory_lines)
                 self._debug("Hippocampus", f"{len(memories)} herinneringen gevonden")
             else:
                 self._debug("Hippocampus", "Geen relevante herinneringen")
@@ -706,8 +757,32 @@ class Cortex:
             self._thinking("plan opstellen...")
             try:
                 tool_names = [t.name for t in self._tools.list_tools()]
+
+                # Bouw conversatiecontext voor de planner
+                plan_context_parts: list[str] = []
+                if session_id:
+                    _plan_summary = await self._session_manager.get_latest_summary(session_id)
+                    if _plan_summary:
+                        plan_context_parts.append(f"Eerdere context: {_plan_summary[:300]}")
+                if memory_context:
+                    plan_context_parts.append(memory_context[:300])
+                if session_id:
+                    _plan_history, _ = await self._session_manager.get_context(
+                        session_id, max_tokens=self._settings.session_context_max_tokens
+                    )
+                    recent_user_msgs = [
+                        m["content"][:100] for m in _plan_history[-6:]
+                        if m.get("role") == "user"
+                    ]
+                    if recent_user_msgs:
+                        plan_context_parts.append(
+                            "Recent besproken:\n" + "\n".join(f"- {m}" for m in recent_user_msgs[-3:])
+                        )
+                plan_input_context = "\n".join(plan_context_parts)
+
                 plan = await self._planner.generate_plan(
-                    original_description, strategy.name.value, tool_names
+                    original_description, strategy.name.value, tool_names,
+                    context=plan_input_context,
                 )
                 self._debug("Planner", f"Plan gegenereerd: {len(plan.steps)} stappen")
 
@@ -881,6 +956,7 @@ class Cortex:
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
         ]
+        summary = None  # Compaction summary (gebruikt voor min_tier check)
 
         if session_id:
             # Sla user bericht direct op (voorkomt race conditions)
@@ -936,9 +1012,10 @@ class Cortex:
         # EXTERNAL agents met tools krijgen minimaal MEDIUM tier --
         # light modellen kunnen complexe protocols (receptionist flow) niet volgen
         min_tier = None
-        # Conversaties met historie vereisen minimaal MEDIUM tier --
+        # Conversaties met historie OF vorige context vereisen minimaal MEDIUM tier --
         # light modellen verliezen multi-turn context te snel
-        if history_depth >= 2 and not is_external:
+        has_prior_context = history_depth >= 2 or summary is not None
+        if has_prior_context and not is_external:
             min_tier = ModelTier.MEDIUM
         if is_external and tool_schemas:
             min_tier = ModelTier.MEDIUM
@@ -1339,6 +1416,10 @@ class Cortex:
                     if hr.modified:
                         result = hr.data
 
+                # Update spinner token count na tool call
+                if self.on_thinking_tokens:
+                    self.on_thinking_tokens(total_tokens)
+
                 progress.record(tc.name, tc.arguments)
                 # Track tool errors voor CycleResult (exceptions + tool-return-errors)
                 is_tool_error = (
@@ -1531,11 +1612,20 @@ class Cortex:
             "duration_ms": result.duration_ms,
         })
 
+    _BUDGET_CHOICES = [
+        "Stop -- niets doen",
+        "Eenmalig -- +$0.50 voor vandaag",
+        "Verhogen -- dagelijks budget permanent verdubbelen",
+        "Uitzetten -- budget uitzetten voor deze taak",
+        "Vrije tekst -- typ zelf wat Cortex moet doen",
+    ]
+
     _BUDGET_COMMANDS: dict[str, str] = {
         "1": "stop", "stop": "stop",
         "2": "eenmalig", "eenmalig": "eenmalig",
         "3": "verhogen", "verhogen": "verhogen", "verhoog": "verhogen",
         "4": "uitzetten", "uitzetten": "uitzetten", "uit": "uitzetten",
+        "5": "vrije_tekst", "vrije tekst": "vrije_tekst",
     }
 
     async def _handle_budget_response(
@@ -1550,7 +1640,15 @@ class Cortex:
         if not pending:
             return None
 
-        choice = self._BUDGET_COMMANDS.get(user_input.strip().lower())
+        # Strip interpunctie en extra whitespace voor flexibelere matching
+        cleaned = user_input.strip().lower().rstrip(".,!?")
+        choice = self._BUDGET_COMMANDS.get(cleaned)
+        # Fallback: check of een keyword uit de opties in de input zit
+        if not choice:
+            for keyword, cmd in self._BUDGET_COMMANDS.items():
+                if keyword.isalpha() and len(keyword) > 2 and keyword in cleaned:
+                    choice = cmd
+                    break
         if not choice:
             # Niet herkend als budget commando -- verwijder pending en verwerk als normale taak
             del self._pending_budget[session_id]
@@ -1610,6 +1708,33 @@ class Cortex:
             # Herverwerk de originele taak
             return await self.process_task(
                 original_task,
+                on_token=on_token,
+                agent_profile=original_profile,
+                session_id=session_id,
+            )
+
+        if choice == "vrije_tekst":
+            # Vrije tekst: suspend budget en verwerk de user input als nieuwe taak
+            self._router.suspend_task_budget()
+            self._debug("Router", "Vrije tekst keuze -- budget suspended, verwerk als nieuwe taak")
+            # De user_input bevat de vrije tekst (na "vrije_tekst:" prefix)
+            free_text = user_input
+            if free_text.startswith("vrije_tekst:"):
+                free_text = free_text[len("vrije_tekst:"):].strip()
+            if not free_text:
+                return CycleResult(
+                    task_id=original_task.id,
+                    success=False,
+                    response="Geen instructie ontvangen.",
+                )
+            # Maak een nieuwe taak met de vrije tekst
+            new_task = Task(
+                description=free_text,
+                intent=original_task.intent,
+                context=original_task.context,
+            )
+            return await self.process_task(
+                new_task,
                 on_token=on_token,
                 agent_profile=original_profile,
                 session_id=session_id,
@@ -1701,8 +1826,10 @@ class Cortex:
             memo_tool = self._tools.get(tool_name)
             if memo_tool:
                 memo_tool.active_source = message.source or ""
+                memo_tool.active_reply_to = message.reply_to
                 memo_tool._active_contact = contact_ctx
                 memo_tool._active_unknown_user = unknown_ctx
+                memo_tool._active_session_id = session_id
 
         # Check of dit een reply is op een ask_user vraag
         if message.correlation_id and self._bus.has_reply_waiter(message.correlation_id):
@@ -1751,6 +1878,9 @@ class Cortex:
             preview = safe_response[:150].replace("\n", " ")
             self._debug("Cortex", f"Antwoord -> {message.source}: {preview}")
 
+        # Check of er budget choices gestuurd moeten worden
+        has_budget_choices = bool(self._pending_budget.get(session_id))
+
         await self._bus.publish_outbound(OutboundMessage(
             content=safe_response,
             task_id=result.task_id,
@@ -1764,5 +1894,6 @@ class Cortex:
                 "tokens": result.tokens_used,
                 "iterations": result.iterations,
                 "duration_ms": result.duration_ms,
+                "budget_choices": self._BUDGET_CHOICES if has_budget_choices else None,
             },
         ))

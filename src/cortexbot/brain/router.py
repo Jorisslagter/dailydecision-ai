@@ -27,6 +27,7 @@ _HEAVY_KEYWORDS = {
     "implementeer", "bouw", "maak", "schrijf", "fix", "los op",
     "vergelijk", "evalueer", "plan", "strategie", "migreer",
     "analyse", "design", "implement", "complex", "build", "create",
+    "architectuur", "architecture",
 }
 
 # Simpele interacties: begroetingen, korte vragen, status checks
@@ -74,6 +75,7 @@ class Router:
     def reset_task_budget(self) -> None:
         self._budget.task_used = 0
         self._budget.task_cost_used = 0.0
+        self._budget.suspended = False
 
     async def load_daily_usage(self) -> None:
         """Laad het dagelijks verbruik uit de database."""
@@ -141,6 +143,9 @@ class Router:
 
     def cascade(self, ideal: ModelTier) -> ModelTier:
         """Cascade naar een goedkoper tier als budget krap is."""
+        if self._budget.suspended:
+            return ideal
+
         tiers = [ModelTier.HEAVY, ModelTier.MEDIUM, ModelTier.LIGHT]
         start_idx = tiers.index(ideal)
 
@@ -204,12 +209,9 @@ class Router:
         logger.info("Dagelijks token budget ingesteld op {}", new_limit)
 
     def suspend_task_budget(self) -> None:
-        """Zet het task budget uit voor de huidige taak."""
-        self._budget.task_used = 0
-        self._budget.task_limit = 999_999_999
-        self._budget.task_cost_used = 0.0
-        self._budget.task_cost_limit = 0.0
-        logger.info("Task budget uitgeschakeld voor deze taak")
+        """Zet het volledige budget uit voor de huidige taak."""
+        self._budget.suspended = True
+        logger.info("Budget volledig uitgeschakeld voor deze taak")
 
     async def record_usage(self, tier: ModelTier, tokens: int, cost_usd: float = 0.0) -> None:
         """Registreer token + cost verbruik. Reset budget automatisch bij dagwisseling."""

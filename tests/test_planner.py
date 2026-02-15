@@ -200,6 +200,38 @@ class TestGeneratePlan:
         assert "taak" in plan.steps[0].description.lower()
 
     @pytest.mark.asyncio
+    async def test_generate_plan_with_context(self, planner: Planner, mock_llm: AsyncMock):
+        """Planner moet conversatiecontext meenemen in de prompt."""
+        response = AsyncMock()
+        response.content = '''{
+            "steps": [
+                {"description": "Zoek in geheugen", "tools": ["manage_memory"], "risk": "low"},
+                {"description": "Voer actie uit", "tools": ["write_file"], "risk": "medium"}
+            ],
+            "risks": [],
+            "estimated_iterations": 4
+        }'''
+        response.tokens_used = 200
+        response.cost_usd = 0.02
+        mock_llm.chat = AsyncMock(return_value=response)
+
+        context = "Eerdere context: gebruiker werkt aan API project\nRecent besproken:\n- auth flow"
+        plan = await planner.generate_plan(
+            task="Voeg rate limiting toe",
+            strategy="decompose",
+            available_tools=["manage_memory", "write_file", "read_file"],
+            context=context,
+        )
+
+        assert len(plan.steps) == 2
+        # Verifieer dat context in de prompt is meegenomen
+        call_args = mock_llm.chat.call_args
+        messages = call_args.kwargs.get("messages") or call_args[0][0]
+        user_msg = messages[1]["content"]  # messages[1] = user message
+        assert "<context>" in user_msg
+        assert "API project" in user_msg
+
+    @pytest.mark.asyncio
     async def test_generate_retries_on_empty_response(self, planner: Planner, mock_llm: AsyncMock):
         """Bij lege response van model_heavy, retry met model_medium."""
         empty_response = AsyncMock()

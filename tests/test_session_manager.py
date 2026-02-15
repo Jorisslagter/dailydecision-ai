@@ -272,6 +272,41 @@ async def test_compaction_cumulative_summary(
     assert rows[0]["summary"] == "Cumulatieve samenvatting"
 
 
+# --- Reset context ---
+
+
+@pytest.mark.asyncio
+async def test_reset_context_clears_summary(
+    session_mgr: SessionManager, settings: Settings
+) -> None:
+    """Na reset_context moet get_latest_summary() None retourneren (clean slate)."""
+    sid = await session_mgr.get_or_create("cli", "", "test")
+
+    # Voeg berichten toe
+    for i in range(4):
+        await session_mgr.add_message(sid, "user", f"Bericht {i}")
+
+    # Eerst een compaction om een summary te creeren
+    mock_llm = AsyncMock()
+    mock_llm.chat = AsyncMock(side_effect=[
+        FakeLLMResponse(content="Feit: test data"),
+        FakeLLMResponse(content="Compaction samenvatting"),
+    ])
+    settings.compaction_recent_keep = 2
+    await session_mgr._compact(sid, mock_llm)
+
+    # Verifieer dat er een summary is
+    assert await session_mgr.get_latest_summary(sid) is not None
+
+    # Nu reset_context aanroepen
+    mock_llm.chat = AsyncMock(return_value=FakeLLMResponse(content="Reset samenvatting"))
+    result = await session_mgr.reset_context(sid, "user_clear", mock_llm)
+    assert "gereset" in result.lower() or "samengevat" in result.lower()
+
+    # Na reset moet get_latest_summary() None retourneren
+    assert await session_mgr.get_latest_summary(sid) is None
+
+
 # --- Token estimation ---
 
 
