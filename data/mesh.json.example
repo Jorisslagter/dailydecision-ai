@@ -1,0 +1,25 @@
+{
+  "node": {
+    "id": "home-mac",
+    "name": "Thuis Mac",
+    "role": "general",
+    "api_port": 7200
+  },
+  "peers": [
+    {
+      "id": "vps-amsterdam",
+      "tailscale_hostname": "vps-amsterdam",
+      "api_port": 7200
+    },
+    {
+      "id": "android-pixel",
+      "tailscale_hostname": "android-pixel",
+      "api_port": 7200
+    }
+  ],
+  "capabilities": {
+    "hardware": ["docker"],
+    "services": ["postgres"],
+    "tags": ["dev", "compute"]
+  }
+}

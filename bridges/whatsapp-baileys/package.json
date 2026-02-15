@@ -1,0 +1,22 @@
+{
+  "name": "whatsapp-baileys-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "dev": "tsx watch src/index.ts"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6",
+    "ws": "^8",
+    "qrcode-terminal": "^0.12",
+    "pino": "^8"
+  },
+  "devDependencies": {
+    "@types/ws": "^8",
+    "@types/qrcode-terminal": "^0.12",
+    "tsx": "^4",
+    "typescript": "^5"
+  }
+}

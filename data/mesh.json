@@ -1,0 +1,20 @@
+{
+  "node": {
+    "id": "mac-studio",
+    "name": "Mac Studio",
+    "role": "general",
+    "api_port": 7200
+  },
+  "peers": [
+    {
+      "id": "android-iris",
+      "tailscale_hostname": "iris",
+      "api_port": 7200
+    }
+  ],
+  "capabilities": {
+    "hardware": ["docker"],
+    "services": ["postgres"],
+    "tags": ["dev", "compute"]
+  }
+}
