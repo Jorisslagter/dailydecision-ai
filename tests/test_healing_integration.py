@@ -130,6 +130,22 @@ async def test_self_healing_full_flow(httpx_mock, settings: Settings, db: Databa
         },
     )
 
+    # Response 2b: Evaluator beoordeelt dat de foutmelding niet helpend is
+    httpx_mock.add_response(
+        url="https://openrouter.ai/api/v1/chat/completions",
+        json={
+            "choices": [{
+                "message": {
+                    "content": '{"is_helpful": false, "gap_type": "parse_failure", "reason": "Extensie crashte"}',
+                    "role": "assistant",
+                },
+                "finish_reason": "stop",
+            }],
+            "usage": {"total_tokens": 15},
+            "model": "test-model",
+        },
+    )
+
     # Response 3: Healer subagent voert fix door (FIX_APPLIED prefix)
     httpx_mock.add_response(
         url="https://openrouter.ai/api/v1/chat/completions",
@@ -172,6 +188,7 @@ async def test_self_healing_full_flow(httpx_mock, settings: Settings, db: Databa
     # --- Setup ---
     settings.auto_heal_enabled = True
     settings.auto_heal_min_budget = 100  # Laag voor test
+    settings.response_evaluation_enabled = True
 
     llm = LLMClient(settings)
     bus = MessageBus()

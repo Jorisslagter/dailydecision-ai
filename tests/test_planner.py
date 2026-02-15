@@ -154,6 +154,49 @@ class TestPlan:
         display = plan.to_display()
         assert "Geschatte stappen" not in display
 
+    def test_to_rich_display_basic(self):
+        plan = Plan(
+            task="Verbeter de API",
+            steps=[
+                PlanStep(description="Pas auth aan", tools=["edit_file"], risk="medium"),
+                PlanStep(description="Deploy naar prod", tools=["shell_exec"], risk="high"),
+            ],
+            risks=["Downtime mogelijk"],
+            estimated_iterations=4,
+        )
+        rich = plan.to_rich_display()
+        # Task in bold
+        assert "[bold]" in rich
+        assert "Verbeter de API" in rich
+        # Risk tags
+        assert "[yellow]" in rich  # medium
+        assert "[red]" in rich  # high
+        # Tools in dim
+        assert "[dim]" in rich
+        assert "edit_file" in rich
+        # Footer
+        assert "Geschatte stappen: 4" in rich
+        assert "Downtime mogelijk" in rich
+
+    def test_to_rich_display_escapes_markup(self):
+        """Rich markup in user-provided tekst wordt ge-escaped."""
+        plan = Plan(
+            task="[bold]Gevaarlijk[/bold]",
+            steps=[PlanStep(description="Stap met [red]tags[/red]")],
+        )
+        rich = plan.to_rich_display()
+        # De user-provided tekst mag niet als Rich markup gerenderd worden
+        assert "\\[bold]Gevaarlijk\\[/bold]" in rich or "\\[bold\\]" in rich
+        assert "\\[red]tags\\[/red]" in rich or "\\[red\\]" in rich
+
+    def test_to_rich_display_no_risks(self):
+        plan = Plan(
+            task="Simpel",
+            steps=[PlanStep(description="Doe iets")],
+        )
+        rich = plan.to_rich_display()
+        assert "Risico's: geen" in rich
+
 
 # --- generate_plan ---
 
@@ -253,6 +296,78 @@ class TestGeneratePlan:
         assert mock_llm.chat.call_count == 2
 
 
+# --- improve_plan ---
+
+
+class TestImprovePlan:
+    @pytest.mark.asyncio
+    async def test_improve_sends_feedback_in_prompt(self, planner: Planner, mock_llm: AsyncMock):
+        """improve_plan stuurt origineel plan + feedback mee in de prompt."""
+        response = AsyncMock()
+        response.content = '''{
+            "steps": [
+                {"description": "Valideer input eerst", "tools": ["read_file"], "risk": "low"},
+                {"description": "Schrijf output", "tools": ["write_file"], "risk": "medium"}
+            ],
+            "risks": [],
+            "estimated_iterations": 4
+        }'''
+        response.tokens_used = 200
+        response.cost_usd = 0.02
+        mock_llm.chat = AsyncMock(return_value=response)
+
+        original = Plan(
+            task="Verwerk data",
+            steps=[PlanStep(description="Schrijf output", tools=["write_file"], risk="medium")],
+        )
+        improved = await planner.improve_plan(
+            original, "Voeg validatie stap toe voor schrijven",
+            available_tools=["read_file", "write_file"],
+        )
+
+        assert len(improved.steps) == 2
+        assert improved.steps[0].description == "Valideer input eerst"
+
+        # Verifieer dat feedback en origineel plan in de prompt zitten
+        call_args = mock_llm.chat.call_args
+        messages = call_args.kwargs.get("messages") or call_args[0][0]
+        user_msg = messages[1]["content"]
+        assert "Verbeter dit plan" in user_msg
+        assert "validatie" in user_msg.lower()
+
+    @pytest.mark.asyncio
+    async def test_improve_empty_feedback_returns_original(self, planner: Planner, mock_llm: AsyncMock):
+        """Bij lege feedback wordt het originele plan ongewijzigd teruggegeven."""
+        original = Plan(
+            task="Test",
+            steps=[PlanStep(description="Stap 1")],
+        )
+        result = await planner.improve_plan(original, "", available_tools=[])
+
+        assert result is original
+        mock_llm.chat.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_improve_trims_long_feedback(self, planner: Planner, mock_llm: AsyncMock):
+        """Feedback langer dan 800 chars wordt getrimd."""
+        response = AsyncMock()
+        response.content = '{"steps": [{"description": "Stap 1", "tools": [], "risk": "low"}], "risks": [], "estimated_iterations": 2}'
+        response.tokens_used = 100
+        response.cost_usd = 0.01
+        mock_llm.chat = AsyncMock(return_value=response)
+
+        original = Plan(task="Test", steps=[PlanStep(description="Stap 1")])
+        long_feedback = "x" * 2000
+        await planner.improve_plan(original, long_feedback, available_tools=[])
+
+        call_args = mock_llm.chat.call_args
+        messages = call_args.kwargs.get("messages") or call_args[0][0]
+        user_msg = messages[1]["content"]
+        # Feedback in de prompt mag niet langer zijn dan 800 chars
+        feedback_section = user_msg.split("Feedback:\n")[1].split("\n\n")[0]
+        assert len(feedback_section) <= 800
+
+
 # --- review_plan ---
 
 
@@ -280,7 +395,7 @@ class TestReviewPlan:
 
         plan = Plan(
             task="Test",
-            steps=[PlanStep(description="Stap 1")],
+            steps=[PlanStep(description="Stap 1", risk="high")],
         )
         result = await planner.review_plan(plan)
         assert result.approved is True
@@ -304,7 +419,7 @@ class TestReviewPlan:
         consultation = ConsultationEngine(llm=mock_llm, settings=settings)
         planner = Planner(llm=mock_llm, consultation=consultation, settings=settings)
 
-        plan = Plan(task="Test", steps=[PlanStep(description="Stap 1")])
+        plan = Plan(task="Test", steps=[PlanStep(description="Stap 1", risk="high")])
         result = await planner.review_plan(plan)
         assert result.approved is False
 

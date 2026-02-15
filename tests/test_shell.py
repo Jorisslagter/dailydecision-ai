@@ -92,17 +92,27 @@ async def test_no_host_executor_always_sandbox():
     assert "sandbox-out" in result
 
 
-async def test_no_agent_profile_uses_sandbox():
-    """Geen agent_profile gezet -> veilige default: sandbox."""
+async def test_no_agent_profile_with_host_uses_host():
+    """Geen agent_profile (CLI modus) + host_executor beschikbaar -> host (OWNER by default)."""
     sandbox = _mock_sandbox()
     host = _mock_host_executor()
     tool = ShellExec(sandbox, host_executor=host)
-    # active_agent_profile is None (default)
+    # active_agent_profile is None (default) = CLI modus = OWNER
 
     result = await tool.execute(command="echo hi")
 
+    host.execute.assert_called_once()
+    sandbox.execute.assert_not_called()
+    assert "host-out" in result
+
+
+async def test_no_agent_profile_no_host_uses_sandbox():
+    """Geen agent_profile + geen host_executor -> sandbox (fallback)."""
+    sandbox = _mock_sandbox()
+    tool = ShellExec(sandbox, host_executor=None)
+
+    await tool.execute(command="echo hi")
     sandbox.execute.assert_called_once()
-    host.execute.assert_not_called()
 
 
 async def test_owner_host_disabled_uses_sandbox():

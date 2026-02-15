@@ -27,6 +27,7 @@ def settings(tmp_path: Path) -> Settings:
         daily_token_budget=10_000,
         max_tokens_per_task=5_000,
         max_iterations=5,
+        response_evaluation_enabled=False,
     )
 
 

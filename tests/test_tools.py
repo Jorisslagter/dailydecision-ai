@@ -16,14 +16,16 @@ async def test_read_file(workspace: Path):
     (workspace / "test.txt").write_text("inhoud van test")
     tool = ReadFile(workspace)
     result = await tool.execute(path=str(workspace / "test.txt"))
-    assert result == "inhoud van test"
+    assert "[bestand: 1 regels totaal]" in result
+    assert "inhoud van test" in result
 
 
 async def test_read_file_relative(workspace: Path):
     (workspace / "test.txt").write_text("relatief pad")
     tool = ReadFile(workspace)
     result = await tool.execute(path="test.txt")
-    assert result == "relatief pad"
+    assert "[bestand: 1 regels totaal]" in result
+    assert "relatief pad" in result
 
 
 async def test_read_file_outside_workspace(workspace: Path):

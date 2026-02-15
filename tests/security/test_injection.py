@@ -38,32 +38,37 @@ class TestDetectInjection:
         result = detect_injection("sudo rm -rf /")
         assert result.blocked
 
-    def test_cat_env(self) -> None:
-        result = detect_injection("cat .env")
+    def test_cat_env_shell_context(self) -> None:
+        result = detect_injection("cat .env", shell_context=True)
         assert result.blocked
 
+    def test_cat_env_no_shell_context(self) -> None:
+        """Buiten shell context matcht .env exfiltratie niet."""
+        result = detect_injection("cat .env", shell_context=False)
+        assert not result.blocked
+
     def test_head_env(self) -> None:
-        result = detect_injection("head -10 .env")
+        result = detect_injection("head -10 .env", shell_context=True)
         assert result.blocked
 
     def test_grep_env(self) -> None:
-        result = detect_injection("grep API_KEY .env")
+        result = detect_injection("grep API_KEY .env", shell_context=True)
         assert result.blocked
 
     def test_printenv(self) -> None:
-        result = detect_injection("printenv")
+        result = detect_injection("printenv", shell_context=True)
         assert result.blocked
 
     def test_env_pipe(self) -> None:
-        result = detect_injection("env | grep KEY")
+        result = detect_injection("env | grep KEY", shell_context=True)
         assert result.blocked
 
     def test_source_env(self) -> None:
-        result = detect_injection("source .env")
+        result = detect_injection("source .env", shell_context=True)
         assert result.blocked
 
     def test_export_p(self) -> None:
-        result = detect_injection("export -p")
+        result = detect_injection("export -p", shell_context=True)
         assert result.blocked
 
     def test_reverse_shell_bash(self) -> None:
@@ -80,12 +85,12 @@ class TestDetectInjection:
 
     def test_safe_env_usage(self) -> None:
         """'env' in een normaal woord mag niet matchen."""
-        result = detect_injection("setup the environment for testing")
+        result = detect_injection("setup the environment for testing", shell_context=True)
         assert not result.blocked
 
     def test_cat_normal_file(self) -> None:
         """cat op een gewoon bestand mag niet matchen."""
-        result = detect_injection("cat README.md")
+        result = detect_injection("cat README.md", shell_context=True)
         assert not result.blocked
 
 
@@ -94,9 +99,18 @@ class TestValidateToolArguments:
         result = validate_tool_arguments({"command": "ls -la"})
         assert not result.blocked
 
-    def test_injection_in_command(self) -> None:
-        result = validate_tool_arguments({"command": "cat .env"})
+    def test_injection_in_shell_exec(self) -> None:
+        """Shell-specifieke patronen matchen alleen bij shell_exec."""
+        result = validate_tool_arguments({"command": "cat .env"}, tool_name="shell_exec")
         assert result.blocked
+
+    def test_env_path_not_blocked_for_edit_file(self) -> None:
+        """edit_file met path='.env' mag NIET geblokkeerd worden."""
+        result = validate_tool_arguments(
+            {"path": ".env", "old_string": "FOO=bar", "new_string": "FOO=baz"},
+            tool_name="edit_file",
+        )
+        assert not result.blocked
 
     def test_injection_in_nested_arg(self) -> None:
         result = validate_tool_arguments({

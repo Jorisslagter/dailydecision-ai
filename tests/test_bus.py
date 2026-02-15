@@ -155,7 +155,7 @@ async def test_debounce_combines_rapid_messages():
 
 
 async def test_reply_waiter_bypasses_debounce():
-    """ask_user reply berichten moeten direct door, niet gebatcht."""
+    """ask_user reply berichten worden direct resolved in de feeder, niet gebatcht."""
     bus = MessageBus()
     bus.configure_debounce(default_seconds=0.5, max_wait_seconds=5.0)
 
@@ -180,13 +180,15 @@ async def test_reply_waiter_bypasses_debounce():
     await bus.publish_inbound(msg)
 
     dispatch = asyncio.create_task(bus.dispatch_inbound())
-    # Korter dan debounce delay -- moet toch direct doorgestuurd zijn
+    # Korter dan debounce delay -- moet toch direct resolved zijn
     await asyncio.sleep(0.05)
     dispatch.cancel()
     await bus.shutdown()
 
-    assert len(results) == 1
-    assert results[0] == "mijn antwoord"
+    # Reply wordt direct resolved in de feeder, niet via handler
+    assert len(results) == 0  # Handler wordt NIET aangeroepen
+    assert future.done()
+    assert future.result() == "mijn antwoord"
 
 
 async def test_hypothalamus_bypasses_debounce():
@@ -448,6 +450,86 @@ async def test_message_after_flush_goes_to_busy_buffer():
     # batch2-a en batch2-b moeten samengevoegd zijn
     assert "batch2-a" in results[1]
     assert "batch2-b" in results[1]
+
+
+async def test_reply_waiter_no_deadlock_with_debounce():
+    """Deadlock regressietest: handler die wacht op reply moet reply ontvangen.
+
+    Scenario: handler roept ask_user aan (wacht op future), reply bericht
+    komt binnen via publish_inbound. Zonder de fix zou _batch_processor
+    blokkeren omdat de handler nog draait.
+    """
+    bus = MessageBus()
+    bus.configure_debounce(default_seconds=0.05, max_wait_seconds=5.0)
+
+    handler_result: list[str] = []
+
+    async def handler(msg: InboundMessage) -> None:
+        # Simuleer ask_user: registreer waiter, publiceer outbound, wacht op reply
+        cid, future = bus.register_reply_waiter()
+
+        # Stuur de reply van een "andere context" (simuleert CLI adapter)
+        async def send_reply() -> None:
+            await asyncio.sleep(0.02)
+            reply_msg = InboundMessage(
+                task=Task(description="gebruiker kiest optie 1"),
+                source=msg.source,
+                reply_to=msg.reply_to,
+                session_id=msg.session_id,
+                correlation_id=cid,
+            )
+            await bus.publish_inbound(reply_msg)
+
+        asyncio.create_task(send_reply())
+
+        # Wacht op de reply (dit zou deadlocken zonder de fix)
+        reply = await asyncio.wait_for(future, timeout=2.0)
+        handler_result.append(reply)
+
+    bus.on_inbound(handler)
+    await bus.publish_inbound(_make_msg("taak die ask_user nodig heeft"))
+
+    dispatch = asyncio.create_task(bus.dispatch_inbound())
+    await asyncio.sleep(0.3)
+    dispatch.cancel()
+    await bus.shutdown()
+
+    assert len(handler_result) == 1
+    assert handler_result[0] == "gebruiker kiest optie 1"
+
+
+async def test_reply_waiter_no_deadlock_without_debounce():
+    """Zelfde deadlock test maar zonder debounce (dispatch_direct pad)."""
+    bus = MessageBus()
+    # Geen configure_debounce -> gebruikt _dispatch_direct
+
+    handler_result: list[str] = []
+
+    async def handler(msg: InboundMessage) -> None:
+        cid, future = bus.register_reply_waiter()
+
+        async def send_reply() -> None:
+            await asyncio.sleep(0.02)
+            reply_msg = InboundMessage(
+                task=Task(description="directe reply"),
+                source="cli",
+                correlation_id=cid,
+            )
+            await bus.publish_inbound(reply_msg)
+
+        asyncio.create_task(send_reply())
+        reply = await asyncio.wait_for(future, timeout=2.0)
+        handler_result.append(reply)
+
+    bus.on_inbound(handler)
+    await bus.publish_inbound(InboundMessage(task=Task(description="taak"), source="cli"))
+
+    dispatch = asyncio.create_task(bus.dispatch_inbound())
+    await asyncio.sleep(0.3)
+    dispatch.cancel()
+
+    assert len(handler_result) == 1
+    assert handler_result[0] == "directe reply"
 
 
 async def test_shutdown_cleans_up_timers():

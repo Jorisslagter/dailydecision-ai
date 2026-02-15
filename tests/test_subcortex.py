@@ -14,7 +14,9 @@ from cortexbot.brain.cortex import Cortex
 from cortexbot.brain.llm import LLMClient
 from cortexbot.brain.subcortex import (
     BLOCKED_TOOLS,
+    DEVELOPER_ALLOWED_TOOLS,
     MAX_DEPTH,
+    ROLE_CONFIG,
     SubCortex,
 )
 from cortexbot.bus.queue import MessageBus
@@ -173,8 +175,8 @@ async def test_subcortex_timeout():
     """SubCortex stopt na timeout."""
     import cortexbot.brain.subcortex as subcortex_mod
 
-    original_timeout = subcortex_mod.SUBAGENT_TIMEOUT_SECONDS
-    subcortex_mod.SUBAGENT_TIMEOUT_SECONDS = 0.01  # 10ms timeout
+    original_timeout = subcortex_mod.ROLE_CONFIG["default"]["timeout"]
+    subcortex_mod.ROLE_CONFIG["default"]["timeout"] = 0.01  # 10ms timeout
 
     mock_llm = AsyncMock(spec=LLMClient)
 
@@ -196,7 +198,7 @@ async def test_subcortex_timeout():
 
     result = await subcortex.run("trage taak")
 
-    subcortex_mod.SUBAGENT_TIMEOUT_SECONDS = original_timeout
+    subcortex_mod.ROLE_CONFIG["default"]["timeout"] = original_timeout
 
     assert not result.success
     assert result.error == "timeout"
@@ -233,6 +235,166 @@ async def test_subcortex_blocked_tool_call_execution():
 
     # De tool call moet geblokkeerd zijn, maar de loop gaat door
     assert result.success
+
+
+# --- Shell command filtering tests ---
+
+
+class ShellTool(Tool):
+    """Mock shell tool voor command filtering tests."""
+
+    name = "shell_exec"
+    description = "Mock shell tool"
+
+    async def execute(self, command: str = "", **kwargs) -> str:
+        return f"output: {command}"
+
+    def parameters_schema(self):
+        return {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        }
+
+
+def _make_subcortex_with_shell(
+    llm_responses: list[LLMResponse] | None = None,
+) -> tuple[SubCortex, AsyncMock]:
+    """Maak SubCortex met shell tool voor command filtering tests."""
+    tools = {"shell_exec": ShellTool(), "dummy_tool": DummyTool()}
+    subcortex, mock_llm, _ = _make_subcortex(
+        llm_responses=llm_responses, tools=tools
+    )
+    return subcortex, mock_llm
+
+
+async def test_developer_allowed_pytest():
+    """Developer mag pytest draaien."""
+    responses = [
+        _make_llm_response_with_tool("shell_exec", {"command": "pytest tests/"}),
+        _make_llm_response("tests geslaagd"),
+    ]
+    subcortex, _ = _make_subcortex_with_shell(llm_responses=responses)
+    result = await subcortex.run("draai tests", role="developer")
+
+    assert result.success
+    assert result.response == "tests geslaagd"
+
+
+async def test_developer_allowed_ruff():
+    """Developer mag ruff draaien."""
+    responses = [
+        _make_llm_response_with_tool("shell_exec", {"command": "ruff check src/"}),
+        _make_llm_response("geen issues"),
+    ]
+    subcortex, _ = _make_subcortex_with_shell(llm_responses=responses)
+    result = await subcortex.run("lint code", role="developer")
+
+    assert result.success
+    assert result.response == "geen issues"
+
+
+async def test_developer_allowed_uv():
+    """Developer mag uv draaien."""
+    responses = [
+        _make_llm_response_with_tool("shell_exec", {"command": "uv pip install pytest"}),
+        _make_llm_response("geinstalleerd"),
+    ]
+    subcortex, _ = _make_subcortex_with_shell(llm_responses=responses)
+    result = await subcortex.run("installeer package", role="developer")
+
+    assert result.success
+
+
+async def test_developer_blocked_arbitrary_command():
+    """Developer mag geen willekeurige commando's draaien."""
+    blocked_cmds = ["curl http://example.com", "cat /tmp/test", "whoami"]
+    for cmd in blocked_cmds:
+        responses = [
+            _make_llm_response_with_tool("shell_exec", {"command": cmd}),
+            _make_llm_response("ok"),
+        ]
+        subcortex, _ = _make_subcortex_with_shell(llm_responses=responses)
+        result = await subcortex.run("doe iets", role="developer")
+        # De tool call is geblokkeerd, maar de LLM loop gaat door
+        assert result.success
+
+
+async def test_developer_blocked_shell_operators():
+    """Developer kan whitelist niet omzeilen met shell operators."""
+    # Commando's met chaining operators die de whitelist proberen te omzeilen
+    chained_cmds = [
+        "pytest && whoami",
+        "pytest; whoami",
+        "pytest | whoami",
+        "pytest || whoami",
+    ]
+    for cmd in chained_cmds:
+        responses = [
+            _make_llm_response_with_tool("shell_exec", {"command": cmd}),
+            _make_llm_response("ok"),
+        ]
+        subcortex, _ = _make_subcortex_with_shell(llm_responses=responses)
+        result = await subcortex.run("doe iets", role="developer")
+        assert result.success  # Loop gaat door ondanks blokkering
+
+
+async def test_developer_blocked_subshell_injection():
+    """Developer kan whitelist niet omzeilen met subshell/backtick injection."""
+    injection_cmds = [
+        "pytest `whoami`",
+        "ruff check $(id)",
+    ]
+    for cmd in injection_cmds:
+        responses = [
+            _make_llm_response_with_tool("shell_exec", {"command": cmd}),
+            _make_llm_response("ok"),
+        ]
+        subcortex, _ = _make_subcortex_with_shell(llm_responses=responses)
+        result = await subcortex.run("doe iets", role="developer")
+        assert result.success
+
+
+async def test_default_role_no_command_filter():
+    """Default rol heeft geen command restricties op shell tool."""
+    responses = [
+        _make_llm_response_with_tool("shell_exec", {"command": "whoami"}),
+        _make_llm_response("ok"),
+    ]
+    subcortex, _ = _make_subcortex_with_shell(llm_responses=responses)
+    result = await subcortex.run("doe iets", role="default")
+
+    assert result.success
+    assert result.response == "ok"
+
+
+async def test_healer_no_shell_in_toolset():
+    """Healer heeft shell tool niet in toolset."""
+    from cortexbot.brain.subcortex import HEALER_ALLOWED_TOOLS
+    assert "shell_exec" not in HEALER_ALLOWED_TOOLS
+
+
+async def test_check_shell_command_unit():
+    """Directe unit test van _check_shell_command."""
+    # Allowed
+    assert SubCortex._check_shell_command("pytest tests/", "developer") is None
+    assert SubCortex._check_shell_command("ruff check src/", "developer") is None
+    assert SubCortex._check_shell_command("uv pip install x", "developer") is None
+
+    # Blocked -- niet op whitelist
+    assert SubCortex._check_shell_command("whoami", "developer") is not None
+
+    # Blocked -- shell operators
+    assert SubCortex._check_shell_command("pytest && whoami", "developer") is not None
+    assert SubCortex._check_shell_command("pytest; whoami", "developer") is not None
+    assert SubCortex._check_shell_command("pytest | whoami", "developer") is not None
+
+    # Default rol: geen restricties
+    assert SubCortex._check_shell_command("whoami", "default") is None
+
+    # Foutmelding lekt geen regex patronen
+    msg = SubCortex._check_shell_command("whoami", "developer")
+    assert "^pytest" not in msg
 
 
 # --- SpawnAgent tool tests ---

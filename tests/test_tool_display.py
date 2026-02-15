@@ -113,7 +113,7 @@ def test_render_list_dir():
 
 
 def test_render_generic():
-    """Onbekende tools krijgen generieke weergave."""
+    """Onbekende tools krijgen generieke weergave met label uit _TOOL_LABELS."""
     renderer, buf = _make_renderer()
     renderer.render(
         "web_search",
@@ -121,7 +121,7 @@ def test_render_generic():
         "Resultaat: 5 hits gevonden...",
     )
     output = buf.getvalue()
-    assert "web_search" in output
+    assert "WebSearch" in output
     assert "query=python asyncio tutorial" in output
 
 
@@ -147,6 +147,88 @@ def test_render_in_task_group():
         "content here",
         in_task_group=True,
     )
-    # Moet het dim pipe-character bevatten (│)
     output = buf.getvalue()
     assert "Read" in output
+
+
+def test_singular_plural():
+    """Enkelvoud 'regel' bij count=1, meervoud 'regels' bij count>1."""
+    renderer, buf = _make_renderer()
+    # 1 regel
+    renderer.render(
+        "write_file",
+        {"path": "/workspace/one.txt", "content": "single line"},
+        "OK",
+    )
+    output = buf.getvalue()
+    assert "1 regel" in output
+    assert "1 regels" not in output
+
+    # Reset buffer
+    buf.truncate(0)
+    buf.seek(0)
+
+    # Meerdere regels
+    renderer.render(
+        "write_file",
+        {"path": "/workspace/multi.txt", "content": "a\nb\nc"},
+        "OK",
+    )
+    output = buf.getvalue()
+    assert "3 regels" in output
+
+
+def test_display_path_shows_relative():
+    """Paden worden als relatief pad getoond, niet alleen de bestandsnaam."""
+    renderer, buf = _make_renderer()
+    renderer.render(
+        "read_file",
+        {"path": "/Users/joris/Dev/CortexBot/src/cortexbot/brain/io.py"},
+        "content\nhere",
+    )
+    output = buf.getvalue()
+    # Moet het relatieve pad tonen, niet alleen 'io.py'
+    assert "src/cortexbot/brain/io.py" in output
+
+
+def test_display_path_fallback_short():
+    """Paden zonder bekende anchor tonen de laatste delen."""
+    renderer, buf = _make_renderer()
+    renderer.render(
+        "read_file",
+        {"path": "/some/deep/nested/path/to/file.txt"},
+        "content",
+    )
+    output = buf.getvalue()
+    # Moet minstens 'file.txt' bevatten
+    assert "file.txt" in output
+
+
+def test_display_path_already_relative():
+    """Relatieve paden blijven ongewijzigd."""
+    renderer, buf = _make_renderer()
+    renderer.render(
+        "read_file",
+        {"path": "src/cortexbot/brain/io.py"},
+        "content",
+    )
+    output = buf.getvalue()
+    assert "src/cortexbot/brain/io.py" in output
+
+
+def test_escape_sequences_in_diff():
+    """Escape sequences in diff content worden leesbaar gerendered."""
+    renderer, buf = _make_renderer()
+    renderer.render(
+        "edit_file",
+        {
+            "path": "/workspace/io.py",
+            "old_string": 'print(f"\\n\\033[K", end="")',
+            "new_string": 'print("\\n\\033[K", end="")',
+        },
+        "OK",
+    )
+    output = buf.getvalue()
+    assert "Update" in output
+    # Moet GEEN echte ANSI escape sequences bevatten in de diff
+    assert "\033[K" not in output or "\\033" in output
