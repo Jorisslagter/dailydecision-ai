@@ -36,9 +36,9 @@ class Settings(BaseSettings):
     # Limieten
     daily_token_budget: int = 0  # 0 = uitgeschakeld (cost is primair)
     max_iterations: int = 25
-    max_tokens_per_task: int = 0  # 0 = uitgeschakeld (cost is primair)
-    daily_budget_usd: float = 10.00  # Dagelijks cost limiet in USD
-    max_cost_per_task: float = 0.25  # Max cost per taak in USD (0 = geen limiet)
+    max_tokens_per_task: int = 500_000  # Max tokens per taak (0 = uitgeschakeld)
+    daily_budget_usd: float = 25.00  # Dagelijks cost limiet in USD
+    max_cost_per_task: float = 2.00  # Max cost per taak in USD (0 = geen limiet)
 
     # Platform tokens (optioneel -- worden gelezen door connection adapters)
     discord_bot_token: SecretStr = SecretStr("")
@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     # Host execution (OWNER trust level draait direct op host i.p.v. Docker)
     host_execution_enabled: bool = True
     host_execution_timeout: int = 60
+    host_env_passthrough: list[str] = []  # Extra env vars voor HostExecutor (bijv. ELEVENLABS_API_KEY)
 
     # Paden
     workspace_dir: Path = Path(".")
@@ -98,6 +99,10 @@ class Settings(BaseSettings):
     search_api_url: str = ""  # SearXNG instance URL (bijv. https://search.example.com)
     search_api_key: str = ""
     web_fetch_max_size_kb: int = 500
+
+    # Attachments
+    attachments_dir: Path = Path("data/attachments")
+    attachments_max_age_days: int = 7
 
     # Skills
     skills_dir: Path = Path("data/skills")
@@ -162,8 +167,12 @@ class Settings(BaseSettings):
 
     # Self-healing
     auto_heal_enabled: bool = True
-    auto_heal_min_budget: int = 5000  # Minimum tokens over voor healing
+    auto_heal_min_budget: int = 0  # Minimum tokens over voor healing
     auto_heal_model: str = ""  # Leeg = gebruikt model_light
+
+    # Response evaluatie
+    response_evaluation_enabled: bool = True
+    response_evaluation_min_budget: int = 500  # Minimum tokens over voor evaluatie
 
     # Runtime settings (kunnen on-the-fly veranderen)
     streaming: bool = True

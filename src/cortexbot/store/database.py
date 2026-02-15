@@ -318,7 +318,7 @@ class Database:
         self._db = await aiosqlite.connect(self.db_path)
         self._db.row_factory = aiosqlite.Row
         await self._db.execute("PRAGMA journal_mode=WAL")
-        await self._db.execute("PRAGMA busy_timeout=5000")
+        await self._db.execute("PRAGMA busy_timeout=10000")
         await self._db.executescript(SCHEMA_DDL)
         await self._db.commit()
         await self._run_migrations()

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from cortexbot.models.types import Task
+from cortexbot.models.types import Attachment, Task
 
 if TYPE_CHECKING:
     from cortexbot.models.agents import AgentProfile
@@ -38,4 +38,5 @@ class OutboundMessage:
     success: bool = True
     notification_type: str = ""  # "", "background_complete", "system_info"
     metadata: dict = field(default_factory=dict)
+    attachments: list[Attachment] = field(default_factory=list)
     timestamp: datetime = field(default_factory=datetime.now)

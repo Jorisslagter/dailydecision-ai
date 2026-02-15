@@ -67,6 +67,7 @@ class Attachment:
     height: int = 0  # Voor afbeeldingen
     duration_seconds: float = 0.0  # Voor audio/video
     extracted_text: str = ""  # OCR/transcriptie resultaat
+    file_path: str = ""  # Pad naar opgeslagen bestand op disk
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -137,6 +138,7 @@ class CycleResult:
     tier: str = ""
     risk_level: str = ""
     tokens_used: int = 0
+    consultation_tokens: int = 0
     cost_usd: float = 0.0
     iterations: int = 0
     duration_ms: int = 0

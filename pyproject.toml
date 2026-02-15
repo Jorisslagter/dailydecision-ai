@@ -26,6 +26,13 @@ dependencies = [
     "aiohttp>=3.11",
 ]
 
+[project.optional-dependencies]
+extractors = [
+    "python-docx>=1.1",
+    "pdfplumber>=0.11",
+    "openpyxl>=3.1",
+]
+
 [project.scripts]
 cortex = "cortexbot.cli:app"
 

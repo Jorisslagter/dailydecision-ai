@@ -59,6 +59,12 @@ class MessageBus:
             self._adapter_queues[adapter_id] = asyncio.Queue()
 
     async def publish_inbound(self, message: InboundMessage) -> None:
+        # Short-circuit: resolve reply waiters direct bij publicatie.
+        # Dit voorkomt deadlocks: de handler die op de reply wacht blokkeert
+        # de dispatcher, waardoor de reply nooit verwerkt zou worden.
+        if message.correlation_id and self.has_reply_waiter(message.correlation_id):
+            self.resolve_reply(message.correlation_id, message.task.description)
+            return
         await self._inbound.put(message)
 
     async def publish_outbound(self, message: OutboundMessage) -> None:
@@ -113,6 +119,12 @@ class MessageBus:
         """Legacy dispatch: elk bericht direct naar handlers."""
         while True:
             message = await self._inbound.get()
+            # Reply waiters direct resolven om deadlock te voorkomen:
+            # handler wacht op reply future, maar reply kan pas verwerkt
+            # worden als handler klaar is → deadlock.
+            if message.correlation_id and self.has_reply_waiter(message.correlation_id):
+                self.resolve_reply(message.correlation_id, message.task.description)
+                continue
             for handler in self._handlers:
                 await handler(message)
 
@@ -131,8 +143,15 @@ class MessageBus:
         while True:
             message = await self._inbound.get()
 
-            # Bypass: reply waiters en bypass sources gaan direct door
-            if self._should_bypass(message):
+            # Reply waiters direct resolven om deadlock te voorkomen:
+            # _batch_processor wacht op handler, handler wacht op reply future,
+            # reply zit op _ready_batches maar wordt niet gelezen → deadlock.
+            if message.correlation_id and self.has_reply_waiter(message.correlation_id):
+                self.resolve_reply(message.correlation_id, message.task.description)
+                continue
+
+            # Bypass sources (bijv. hypothalamus) gaan direct door
+            if message.source in self._bypass_sources:
                 await self._ready_batches.put([message])
                 continue
 
