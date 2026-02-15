@@ -72,6 +72,12 @@ om een visuele checklist bij te houden. Maak taken aan met 'create', markeer ze 
 'in_progress' wanneer je begint, en 'completed' wanneer ze klaar zijn.
 Gebruik dit NIET voor simpele vragen -- alleen bij taken met 3+ stappen.
 
+ACHTERGRONDPROCESSEN:
+Bij langlopende commando's (builds, servers, watch-modes) gebruik je shell_exec met
+background=True. Het proces draait dan op de achtergrond terwijl je andere taken doet.
+Gebruik manage_processes om output te bekijken (action='output'), te wachten (action='wait'),
+of te stoppen (action='kill'). Je krijgt automatisch een melding als een achtergrondproces klaar is.
+
 SESSIEBEHEER:
 Je hebt de tool 'manage_session' beschikbaar. Gebruik deze actief:
 - 'reset_context' wanneer het gesprek duidelijk van onderwerp wisselt of de context vervuild raakt.
@@ -373,6 +379,31 @@ class Cortex:
             parts.insert(0, {"type": "text", "text": combined_text})
 
         return parts if parts else task.description
+
+    @staticmethod
+    def _strip_images_from_messages(messages: list[dict[str, Any]]) -> None:
+        """Strip image_url blokken uit messages en vervang door tekst.
+
+        Nodig als het gekozen model geen vision ondersteunt.
+        """
+        for msg in messages:
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            new_parts = []
+            for part in content:
+                if part.get("type") == "image_url":
+                    new_parts.append({
+                        "type": "text",
+                        "text": "[Afbeelding bijgevoegd -- model ondersteunt geen images]",
+                    })
+                else:
+                    new_parts.append(part)
+            text_parts = [p for p in new_parts if p.get("type") == "text"]
+            if len(new_parts) == len(text_parts):
+                msg["content"] = "\n".join(p["text"] for p in text_parts)
+            else:
+                msg["content"] = new_parts
 
     def _debug(self, module: str, message: str) -> None:
         """Stuur debug bericht naar de CLI als callback beschikbaar is."""
@@ -761,6 +792,14 @@ class Cortex:
         mode_str = f" [{cli_mode_label.value}]" if isinstance(cli_mode_label, ExecutionMode) else ""
         self._debug("Cortex", f"Taak ontvangen{mode_str}: {task.description[:80]}")
 
+        # Attachment debug info
+        if task.attachments:
+            att_summary = ", ".join(
+                f"{a.content_type or 'unknown'} ({a.size_bytes // 1024}KB)"
+                for a in task.attachments
+            )
+            self._debug("Cortex", f"Bijlagen: {att_summary}")
+
         # Agent context tonen
         if self.on_agent_context:
             if agent_profile:
@@ -942,6 +981,7 @@ class Cortex:
 
                 # Review door externe modellen
                 review_feedback = ""
+                user_approved_override = False
                 if self._settings.consultation_enabled:
                     self._debug("Planner", "Plan review starten...")
                     review = await self._planner.review_plan(plan)
@@ -950,7 +990,6 @@ class Cortex:
 
                     if not review.approved:
                         self._thinking(None)
-                        # Gebruik ask_user zodat het antwoord in dezelfde context blijft
                         ask_user = self._tools.get("ask_user")
                         if ask_user:
                             rejection_msg = (
@@ -967,7 +1006,8 @@ class Cortex:
                                     ],
                                 )
                                 answer_lower = answer.strip().lower()
-                                if answer_lower in ("stoppen", "nee", "no", "n", "stop"):
+                                _stop_words = ("stoppen", "stop", "nee", "no", "n", "2")
+                                if answer_lower in _stop_words:
                                     return CycleResult(
                                         task_id=task.id,
                                         success=False,
@@ -976,7 +1016,9 @@ class Cortex:
                                         tokens_used=review.total_tokens,
                                         cost_usd=review.total_cost,
                                     )
-                                # Bij "Toch uitvoeren" of andere input: ga door met het plan
+                                # Alles anders (incl. "toch uitvoeren", "1", "ja", vrije tekst): ga door
+                                user_approved_override = True
+                                logger.debug("Plan review override door gebruiker: '{}'", answer)
                             except Exception as e:
                                 logger.warning("Plan rejection ask_user mislukt: {}", e)
                                 return CycleResult(
@@ -1003,15 +1045,14 @@ class Cortex:
                                 cost_usd=review.total_cost,
                             )
 
-                # Gebruikersgoedkeuring als require_approval aan staat
-                if self._settings.plan_mode_require_approval:
+                # Gebruikersgoedkeuring -- sla over als review al door gebruiker is goedgekeurd
+                if self._settings.plan_mode_require_approval and not user_approved_override:
                     self._thinking(None)
                     plan_display = plan.to_display()
                     approval_msg = f"--- Plan ---\n{plan_display}\n---"
                     if review_feedback:
                         approval_msg += f"\n\nReview: {review_feedback[:200]}"
 
-                    # Vraag goedkeuring via ask_user met keuzemenu
                     ask_user = self._tools.get("ask_user")
                     if ask_user:
                         try:
@@ -1019,25 +1060,28 @@ class Cortex:
                             answer = await ask_user.execute(
                                 question=approval_msg,
                                 choices=[
-                                    "Accept plan",
-                                    "Reject plan",
-                                    "Edit instructions",
+                                    "Uitvoeren",
+                                    "Stoppen",
+                                    "Feedback geven",
                                 ],
                             )
                             logger.debug("Plan approval antwoord: '{}'", answer)
                             answer_lower = answer.strip().lower()
-                            if answer_lower in ("reject plan", "nee", "no", "n", "stop"):
+                            _stop_words = ("stoppen", "stop", "nee", "no", "n", "2")
+                            if answer_lower in _stop_words:
                                 return CycleResult(
                                     task_id=task.id,
                                     success=False,
                                     response="Plan niet uitgevoerd.",
                                     strategy=strategy.name.value,
                                 )
-                            if answer_lower == "edit instructions" or (
-                                answer_lower not in ("accept plan", "ja", "yes", "y", "ok")
+                            # "Feedback geven" of vrije tekst die niet "uitvoeren"/"ja" is
+                            _accept_words = ("uitvoeren", "ja", "yes", "y", "ok", "1")
+                            if answer_lower == "feedback geven" or (
+                                answer_lower not in _accept_words
+                                and answer_lower != "3"
                             ):
-                                # Gebruiker wil aanpassen -- feedback meenemen
-                                edit_feedback = answer if answer_lower != "edit instructions" else ""
+                                edit_feedback = answer if answer_lower != "feedback geven" else ""
                                 if edit_feedback:
                                     task.description += f"\n\nGebruikersfeedback op plan: {edit_feedback}"
                             logger.debug("Plan goedgekeurd, ga door met uitvoering")
@@ -1195,6 +1239,16 @@ class Cortex:
             min_tier = ModelTier.MEDIUM
 
         routed = self._router.route(task, messages, tool_schemas, min_tier=min_tier)
+
+        # Vision model override: als er images zijn en een vision model geconfigureerd is
+        if has_images and self._settings.model_vision:
+            routed.model = self._settings.model_vision
+            self._debug("Router", f"Vision model override: {routed.model}")
+        elif has_images:
+            # Geen vision model: strip image_url blokken uit messages naar tekst
+            self._strip_images_from_messages(messages)
+            self._debug("Router", "Geen vision model -- images gestript naar tekst")
+
         self._debug("Router", f"Model: {routed.model} (tier: {routed.tier.value})")
         logger.info("Model gerouted: agent={}, model={}, tier={}", agent_name, routed.model, routed.tier.value)
 
@@ -1215,7 +1269,7 @@ class Cortex:
         warning_capture.start()
 
         try:
-            final_response, total_tokens, iterations, total_cost = await self._run_agent_loop(
+            final_response, total_tokens, iterations, total_cost, consult_tokens = await self._run_agent_loop(
                 messages=routed.messages,
                 model=routed.model,
                 tools=tool_schemas,
@@ -1230,6 +1284,7 @@ class Cortex:
             logger.error("Agent loop fout: {}", e)
             final_response = f"Er is een fout opgetreden: {e}"
             total_cost = 0.0
+            consult_tokens = 0
             success = False
             task_errors.append(f"cortex: {type(e).__name__}: {e}")
             await self._error_capture.capture("cortex", e, task.id)
@@ -1277,6 +1332,7 @@ class Cortex:
             tier=routed.tier.value,
             risk_level=risk.level.value,
             tokens_used=total_tokens,
+            consultation_tokens=consult_tokens,
             cost_usd=total_cost,
             iterations=iterations,
             duration_ms=duration_ms,
@@ -1369,9 +1425,10 @@ class Cortex:
         agent_profile: AgentProfile | None = None,
         session_id: str | None = None,
         task_errors: list[str] | None = None,
-    ) -> tuple[str, int, int, float]:
-        """Draai de agent loop: LLM call -> tool calls -> herhaal. Returns (response, tokens, iterations, cost_usd)."""
+    ) -> tuple[str, int, int, float, int]:
+        """Draai de agent loop: LLM call -> tool calls -> herhaal. Returns (response, tokens, iterations, cost_usd, consultation_tokens)."""
         total_tokens = 0
+        consultation_tokens = 0
         total_cost = 0.0
         max_iter = agent_profile.max_iterations if agent_profile else self._settings.max_iterations
         progress = ProgressTracker()
@@ -1390,7 +1447,7 @@ class Cortex:
             # Cancellation check
             if self._cancel_event.is_set():
                 self._debug("Cortex", "Taak onderbroken door gebruiker")
-                return "Taak onderbroken.", total_tokens, iteration, total_cost
+                return "Taak onderbroken.", total_tokens, iteration, total_cost, consultation_tokens
 
             # Budget check met graceful afbouw
             budget = self._router.budget
@@ -1413,7 +1470,7 @@ class Cortex:
                     "2. **Eenmalig** -- +$0.50 voor vandaag\n"
                     "3. **Verhogen** -- dagelijks budget permanent verdubbelen\n"
                     "4. **Uitzetten** -- budget uitzetten voor deze taak"
-                ), total_tokens, iteration, total_cost
+                ), total_tokens, iteration, total_cost, consultation_tokens
 
             # Activeer graceful afbouw als budget < 15% over is
             budget_pct = budget.cost_budget_pct if budget.daily_cost_limit > 0 else (
@@ -1476,6 +1533,7 @@ class Cortex:
                             models_with_focus=models_with_focus,
                         )
                         total_tokens += result.total_tokens
+                        consultation_tokens += result.total_tokens
                         total_cost += result.total_cost
 
                         if result.recommended_action == "retry":
@@ -1515,7 +1573,7 @@ class Cortex:
                             return (
                                 "Ik zat vast in een herhalend patroon. Na consultatie met externe modellen "
                                 f"is het advies om te stoppen. {result.consensus[:300]}"
-                            ), total_tokens, iteration, total_cost
+                            ), total_tokens, iteration, total_cost, consultation_tokens
 
                     except Exception as e:
                         logger.warning("Stall recovery mislukt: {}", e)
@@ -1525,7 +1583,7 @@ class Cortex:
                 return (
                     "Ik merk dat ik in een herhalend patroon zit en geen vooruitgang maak. "
                     "Ik stop om verdere schade te voorkomen. Kun je me meer context geven?"
-                ), total_tokens, iteration, total_cost
+                ), total_tokens, iteration, total_cost, consultation_tokens
 
             # Check of er achtergrondprocessen klaar zijn
             if self._process_registry:
@@ -1557,7 +1615,7 @@ class Cortex:
             # Geen tool calls -> klaar
             if not response.tool_calls:
                 self._debug("LLM", f"Antwoord ontvangen ({response.tokens_used} tokens)")
-                return response.content, total_tokens, iteration + 1, total_cost
+                return response.content, total_tokens, iteration + 1, total_cost, consultation_tokens
 
             # Voeg assistant message toe met tool calls
             tool_calls_data = [
@@ -1590,7 +1648,7 @@ class Cortex:
                 # Check cancellation tussen tool calls
                 if self._cancel_event.is_set():
                     self._debug("Cortex", "Taak onderbroken door gebruiker (tijdens tool calls)")
-                    return "Taak onderbroken.", total_tokens, iteration + 1, total_cost
+                    return "Taak onderbroken.", total_tokens, iteration + 1, total_cost, consultation_tokens
 
                 if not self.on_tool_display:
                     self._debug("Tools", f"Uitvoeren: {tc.name}({', '.join(f'{k}={repr(v)[:40]}' for k, v in tc.arguments.items())})")
@@ -1654,7 +1712,7 @@ class Cortex:
                         tool_call_id=tc.id,
                     )
 
-        return "Maximaal aantal iteraties bereikt.", total_tokens, max_iter, total_cost
+        return "Maximaal aantal iteraties bereikt.", total_tokens, max_iter, total_cost, consultation_tokens
 
     async def _execute_tool_call(
         self,
@@ -1871,8 +1929,10 @@ class Cortex:
         )
 
         if not decision.should_heal:
-            if decision.severity != HealingSeverity.SKIP:
-                logger.debug("Healing overgeslagen: {}", decision.reason)
+            self._debug(
+                "Healing",
+                f"Overgeslagen ({decision.severity.value}): {decision.reason}",
+            )
             return None
 
         self._debug("Healing", f"Healing getriggerd ({decision.severity.value}): {decision.reason}")
@@ -2201,6 +2261,18 @@ class Cortex:
         # Token streaming alleen voor CLI sources
         on_token = self.on_token if message.source in ("cli", "") else None
 
+        # Attachment info in context voor display
+        if message.task.attachments:
+            message.task.context["_attachments"] = [
+                {
+                    "filename": a.filename,
+                    "content_type": a.content_type,
+                    "size_bytes": a.size_bytes,
+                    "has_data": bool(a.data),
+                }
+                for a in message.task.attachments
+            ]
+
         # Task start callback voor serve mode header
         if self.on_task_start:
             self.on_task_start(
@@ -2254,6 +2326,7 @@ class Cortex:
                 "strategy": result.strategy,
                 "tier": result.tier,
                 "tokens": result.tokens_used,
+                "consultation_tokens": result.consultation_tokens,
                 "iterations": result.iterations,
                 "duration_ms": result.duration_ms,
                 "budget_choices": self._BUDGET_CHOICES if has_budget_choices else None,

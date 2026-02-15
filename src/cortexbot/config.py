@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     model_medium: str = "minimax/minimax-m2.5"
     model_light: str = "minimax/minimax-m2.5"
 
+    # Vision model voor afbeeldingen (leeg = strip images naar tekst)
+    model_vision: str = ""
+
     # Compaction model (samenvatten van context -- vereist goed taalbegrip)
     # Leeg = gebruikt model_medium (aanbevolen: minimaal flash-tier model)
     model_compaction: str = ""

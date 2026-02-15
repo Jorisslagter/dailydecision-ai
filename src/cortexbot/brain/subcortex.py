@@ -299,9 +299,9 @@ class SubCortex:
             return f"GEBLOKKEERD: {', '.join(risk.reasons)}"
 
         # Valideer argumenten
-        warnings = validate_tool_arguments(tool_call.arguments)
-        if warnings:
-            logger.warning("Subagent tool argument waarschuwingen: {}", warnings)
+        arg_check = validate_tool_arguments(tool_call.arguments)
+        if arg_check.blocked or arg_check.warnings:
+            logger.warning("Subagent tool argument waarschuwingen: {}", arg_check)
 
         # Zoek tool (in rol-gefilterde set)
         tool = tools.get(tool_call.name)
