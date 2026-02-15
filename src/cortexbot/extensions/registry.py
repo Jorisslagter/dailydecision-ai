@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import sys
@@ -19,6 +20,34 @@ from cortexbot.tools.base import Tool
 from cortexbot.tools.registry import ToolRegistry
 
 
+def _sha256_file(path: Path) -> str:
+    """Bereken SHA256 hash van een bestand."""
+    h = hashlib.sha256()
+    h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def verify_extension_integrity(ext_dir: Path, manifest: ExtensionManifest) -> list[str]:
+    """Verifieer SHA256 hashes van extension bestanden.
+
+    Retourneert lijst van foutmeldingen (leeg = alles OK).
+    """
+    errors: list[str] = []
+    for filename, expected_hash in manifest.integrity.files.items():
+        file_path = ext_dir / filename
+        if not file_path.exists():
+            errors.append(f"Bestand ontbreekt: {filename}")
+            continue
+        actual = _sha256_file(file_path)
+        if actual != expected_hash:
+            errors.append(
+                f"Hash mismatch: {filename} "
+                f"(verwacht {expected_hash[:16]}..., "
+                f"gevonden {actual[:16]}...)"
+            )
+    return errors
+
+
 class ExtensionRegistry:
     """Laadt extensions uit een directory en registreert hun hooks en tools."""
 
@@ -30,6 +59,7 @@ class ExtensionRegistry:
         db: Any = None,
         bus: Any = None,
         settings: Any = None,
+        require_integrity: bool = False,
     ) -> None:
         self._extensions_dir = Path(extensions_dir)
         self._hook_registry = hook_registry
@@ -37,6 +67,7 @@ class ExtensionRegistry:
         self._db = db
         self._bus = bus
         self._settings = settings
+        self._require_integrity = require_integrity
 
         self._manifests: dict[str, ExtensionManifest] = {}
         self._instances: dict[str, Extension] = {}
@@ -68,7 +99,6 @@ class ExtensionRegistry:
         if extension_id not in self._manifests:
             raise ValueError(f"Extension '{extension_id}' niet geladen")
 
-        manifest = self._manifests[extension_id]
         ext_dir = self._extensions_dir / extension_id
 
         # Teardown bestaande instance
@@ -109,6 +139,27 @@ class ExtensionRegistry:
 
         if not manifest.enabled:
             logger.debug("Extension '{}' is uitgeschakeld, overgeslagen", manifest.id)
+            return False
+
+        # 1b. Integrity verificatie
+        if manifest.integrity.files:
+            errors = verify_extension_integrity(ext_dir, manifest)
+            if errors:
+                for err in errors:
+                    logger.error("Extension '{}' integrity: {}", manifest.id, err)
+                if self._require_integrity:
+                    logger.error("Extension '{}' geskipt (integrity verificatie mislukt)", manifest.id)
+                    return False
+                logger.warning(
+                    "Extension '{}' geladen ondanks integrity fouten "
+                    "(require_integrity=False)",
+                    manifest.id,
+                )
+        elif self._require_integrity:
+            logger.warning(
+                "Extension '{}' heeft geen integrity hashes -- geskipt",
+                manifest.id,
+            )
             return False
 
         # 2. Valideer requires

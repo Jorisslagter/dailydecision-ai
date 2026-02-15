@@ -221,9 +221,24 @@ class HostExecutor:
         if extra_env:
             self._env.update(extra_env)
 
+    @staticmethod
+    def _is_env_access(command: str) -> bool:
+        """Defense-in-depth: blokkeer .env / secrets access op host level."""
+        import re
+        patterns = [
+            r"\bcat\s+.*\.env\b", r"\bless\s+.*\.env\b", r"\bhead\s+.*\.env\b",
+            r"\btail\s+.*\.env\b", r"\bgrep\s+.*\.env\b", r"\bsource\s+.*\.env\b",
+            r"\b(?:printenv|env)\s*[|>]", r"\bexport\s+-p\b",
+        ]
+        return any(re.search(p, command, re.IGNORECASE) for p in patterns)
+
     def execute(self, command: str, timeout: int | None = None) -> SandboxResult:
         """Voer een commando uit op de host met gefilterde environment."""
         timeout = timeout or self.timeout
+
+        if self._is_env_access(command):
+            logger.warning("HostExecutor .env access geblokkeerd: {}", command[:120])
+            return SandboxResult("", "Toegang tot .env bestanden is niet toegestaan", 1)
 
         try:
             result = subprocess.run(

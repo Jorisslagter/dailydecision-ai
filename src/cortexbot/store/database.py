@@ -1,13 +1,19 @@
-"""SQLite opslag met aiosqlite, WAL mode en generieke CRUD."""
+"""SQLite opslag met aiosqlite, WAL mode, generieke CRUD en backup/rollback."""
 
 from __future__ import annotations
 
 import json
+import shutil
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import aiosqlite
 from loguru import logger
+
+# Backup configuratie
+_BACKUP_DIR_NAME = "backups"
+_MAX_BACKUPS = 7  # Bewaar max 7 backups (1 week bij dagelijkse backups)
 
 SCHEMA_DDL = """
 CREATE TABLE IF NOT EXISTS memories (
@@ -272,6 +278,33 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
            WHERE role = 'assistant'
              AND token_count > LENGTH(content) / 2""",
     ]),
+    (13, [
+        # Embedding kolom op memories tabel voor semantic search
+        "ALTER TABLE memories ADD COLUMN embedding BLOB DEFAULT NULL",
+    ]),
+    (14, [
+        """CREATE TABLE IF NOT EXISTS healing_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            trigger_reason TEXT NOT NULL,
+            healing_response TEXT DEFAULT '',
+            success INTEGER DEFAULT 0,
+            tokens_used INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT (datetime('now'))
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_healing_task ON healing_log(task_id, created_at DESC)",
+    ]),
+    (15, [
+        # Uitbreiding audit_log met security-relevante kolommen
+        "ALTER TABLE audit_log ADD COLUMN session_id TEXT DEFAULT ''",
+        "ALTER TABLE audit_log ADD COLUMN agent_profile TEXT DEFAULT ''",
+        "ALTER TABLE audit_log ADD COLUMN connection_id TEXT DEFAULT ''",
+        "ALTER TABLE audit_log ADD COLUMN risk_level TEXT DEFAULT ''",
+        "CREATE INDEX IF NOT EXISTS idx_audit_risk ON audit_log(risk_level, timestamp DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_agent ON audit_log(agent_profile, timestamp DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_log(event_type, timestamp DESC)",
+    ]),
 ]
 
 
@@ -291,30 +324,50 @@ class Database:
         await self._run_migrations()
 
     async def _run_migrations(self) -> None:
-        """Voer migraties uit op basis van schema_version tabel."""
+        """Voer migraties uit op basis van schema_version tabel.
+
+        Maakt automatisch een backup voor de eerste migratie zodat
+        rollback mogelijk is bij fouten.
+        """
         cursor = await self.db.execute(
             "SELECT COALESCE(MAX(version), 0) FROM schema_version"
         )
         row = await cursor.fetchone()
         current_version = row[0] if row else 0
 
-        for version, statements in MIGRATIONS:
-            if version <= current_version:
-                continue
+        pending = [(v, s) for v, s in MIGRATIONS if v > current_version]
+        if not pending:
+            return
+
+        # Backup voor migraties (synchroon, database is al open)
+        backup_path = await self._pre_migration_backup(current_version)
+        if backup_path:
+            logger.info("Pre-migratie backup: {}", backup_path)
+
+        for version, statements in pending:
             logger.info("Database migratie v{} uitvoeren...", version)
-            for sql in statements:
-                try:
-                    await self.db.execute(sql)
-                except Exception as e:
-                    # ALTER TABLE ADD COLUMN faalt als kolom al bestaat
-                    if "duplicate column" in str(e).lower():
-                        continue
-                    raise
-            await self.db.execute(
-                "INSERT INTO schema_version (version) VALUES (?)", (version,)
-            )
-            await self.db.commit()
-            logger.info("Database migratie v{} voltooid", version)
+            try:
+                for sql in statements:
+                    try:
+                        await self.db.execute(sql)
+                    except Exception as e:
+                        # ALTER TABLE ADD COLUMN faalt als kolom al bestaat
+                        if "duplicate column" in str(e).lower():
+                            continue
+                        raise
+                await self.db.execute(
+                    "INSERT INTO schema_version (version) VALUES (?)", (version,)
+                )
+                await self.db.commit()
+                logger.info("Database migratie v{} voltooid", version)
+            except Exception as e:
+                logger.error("Migratie v{} mislukt: {}", version, e)
+                logger.error(
+                    "Database is mogelijk inconsistent. "
+                    "Herstel vanuit backup: {}",
+                    backup_path or "(geen backup beschikbaar)",
+                )
+                raise
 
     async def close(self) -> None:
         if self._db:
@@ -374,3 +427,123 @@ class Database:
         cursor = await self.db.execute(sql, params)
         row = await cursor.fetchone()
         return row[0] if row else 0
+
+    # --- Backup & Restore ---
+
+    async def backup(self, label: str = "") -> Path | None:
+        """Maak een consistente backup van de database via VACUUM INTO.
+
+        Retourneert het pad naar de backup, of None bij fouten.
+        """
+        backup_dir = self.db_path.parent / _BACKUP_DIR_NAME
+        backup_dir.mkdir(parents=True, exist_ok=True)
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        suffix = f"_{label}" if label else ""
+        backup_path = backup_dir / f"cortexbot_{timestamp}{suffix}.db"
+
+        try:
+            await self.db.execute(f"VACUUM INTO '{backup_path}'")
+            logger.info("Database backup gemaakt: {}", backup_path)
+            self._cleanup_old_backups(backup_dir)
+            return backup_path
+        except Exception as e:
+            logger.error("Database backup mislukt: {}", e)
+            return None
+
+    async def _pre_migration_backup(self, current_version: int) -> Path | None:
+        """Maak een backup voor migraties."""
+        return await self.backup(label=f"pre_migrate_v{current_version}")
+
+    @staticmethod
+    def _cleanup_old_backups(backup_dir: Path) -> None:
+        """Verwijder oude backups, bewaar de nieuwste _MAX_BACKUPS."""
+        backups = sorted(
+            backup_dir.glob("cortexbot_*.db"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old in backups[_MAX_BACKUPS:]:
+            try:
+                old.unlink()
+                logger.debug("Oude backup verwijderd: {}", old.name)
+            except OSError:
+                pass
+
+    async def restore_from_backup(self, backup_path: Path) -> bool:
+        """Herstel de database vanuit een backup.
+
+        Sluit de huidige verbinding, vervangt het db bestand, en heropent.
+        """
+        if not backup_path.exists():
+            logger.error("Backup bestand bestaat niet: {}", backup_path)
+            return False
+
+        try:
+            await self.close()
+            # Verplaats huidige db als .old
+            old_path = self.db_path.with_suffix(".db.old")
+            if self.db_path.exists():
+                shutil.move(str(self.db_path), str(old_path))
+            # Kopieer backup
+            shutil.copy2(str(backup_path), str(self.db_path))
+            # Verwijder WAL/SHM bestanden (horen bij de oude db)
+            for ext in (".db-wal", ".db-shm"):
+                wal_path = self.db_path.parent / (self.db_path.stem + ext)
+                if wal_path.exists():
+                    wal_path.unlink()
+            # Heropen
+            await self.connect()
+            # Verwijder .old na succesvolle restore
+            if old_path.exists():
+                old_path.unlink()
+            logger.info("Database hersteld vanuit: {}", backup_path)
+            return True
+        except Exception as e:
+            logger.error("Database restore mislukt: {}", e)
+            return False
+
+    # --- Session/Memory Cleanup ---
+
+    async def cleanup_old_sessions(self, max_age_days: int = 30) -> int:
+        """Verwijder inactieve sessies ouder dan max_age_days.
+
+        Verwijdert ook bijbehorende conversation_history en summaries.
+        """
+        cutoff = datetime.now().replace(hour=0, minute=0, second=0)
+        from datetime import timedelta
+        cutoff = (cutoff - timedelta(days=max_age_days)).isoformat()
+
+        # Zoek oude sessies
+        cursor = await self.db.execute(
+            "SELECT id FROM sessions WHERE last_active < ? AND status != 'active'",
+            (cutoff,),
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return 0
+
+        session_ids = [r[0] for r in rows]
+        placeholders = ",".join("?" for _ in session_ids)
+
+        # Verwijder gerelateerde data
+        await self.db.execute(
+            f"DELETE FROM conversation_history WHERE session_id IN ({placeholders})",
+            tuple(session_ids),
+        )
+        await self.db.execute(
+            f"DELETE FROM compaction_summaries WHERE session_id IN ({placeholders})",
+            tuple(session_ids),
+        )
+        await self.db.execute(
+            f"DELETE FROM session_summaries WHERE session_id IN ({placeholders})",
+            tuple(session_ids),
+        )
+        await self.db.execute(
+            f"DELETE FROM sessions WHERE id IN ({placeholders})",
+            tuple(session_ids),
+        )
+        await self.db.commit()
+
+        logger.info("{} oude sessies opgeruimd (ouder dan {} dagen)", len(session_ids), max_age_days)
+        return len(session_ids)

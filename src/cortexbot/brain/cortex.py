@@ -328,6 +328,27 @@ class Cortex:
         if self.on_thinking:
             self.on_thinking(label)
 
+    async def _audit_log(
+        self,
+        event_type: str,
+        task_id: str = "",
+        details: str = "{}",
+        session_id: str = "",
+        agent_profile: str = "",
+        connection_id: str = "",
+        risk_level: str = "",
+    ) -> None:
+        """Schrijf een entry naar de audit_log met uitgebreide metadata."""
+        await self._db.insert("audit_log", {
+            "event_type": event_type,
+            "task_id": task_id,
+            "details": details,
+            "session_id": session_id,
+            "agent_profile": agent_profile,
+            "connection_id": connection_id,
+            "risk_level": risk_level,
+        })
+
     async def _notify_background_complete(self, session_id: str, message: str) -> None:
         """Stuur een achtergrondnotificatie naar de gebruiker via de MessageBus."""
         # Haal source en reply_to op uit de sessie
@@ -695,6 +716,15 @@ class Cortex:
 
         if risk.blocked:
             logger.warning("Taak geblokkeerd door amygdala: {}", risk.reasons)
+            await self._audit_log(
+                "task_blocked",
+                task_id=task.id,
+                details=str({"reasons": risk.reasons}),
+                session_id=session_id or "",
+                agent_profile=agent_name,
+                connection_id=task.context.get("source", ""),
+                risk_level=risk.level.value,
+            )
             return CycleResult(
                 task_id=task.id,
                 success=False,
@@ -719,15 +749,18 @@ class Cortex:
                     "Prompt injection geblokkeerd: agent={}, category={}, patterns={}",
                     agent_name, pi_result.category, pi_result.matched_patterns,
                 )
-                await self._db.insert("audit_log", {
-                    "event_type": "prompt_injection_blocked",
-                    "task_id": task.id,
-                    "details": str({
+                await self._audit_log(
+                    "prompt_injection_blocked",
+                    task_id=task.id,
+                    details=str({
                         "category": pi_result.category,
                         "patterns": pi_result.matched_patterns[:3],
-                        "agent": agent_name,
                     }),
-                })
+                    session_id=session_id or "",
+                    agent_profile=agent_name,
+                    connection_id=task.context.get("source", ""),
+                    risk_level="critical",
+                )
                 return CycleResult(
                     task_id=task.id,
                     success=True,
@@ -1534,14 +1567,16 @@ class Cortex:
         if injection_result.blocked:
             self._debug("Amygdala", f"INJECTION GEBLOKKEERD: {tool_call.name} -- {injection_result.matched_patterns}")
             logger.warning("Injection geblokkeerd: {}({}) - {}", tool_call.name, args_preview, injection_result.matched_patterns)
-            await self._db.insert("audit_log", {
-                "event_type": "injection_blocked",
-                "task_id": task.id,
-                "details": str({
+            await self._audit_log(
+                "injection_blocked",
+                task_id=task.id,
+                details=str({
                     "tool": tool_call.name,
                     "patterns": injection_result.matched_patterns[:3],
                 }),
-            })
+                agent_profile=agent_profile.name if agent_profile else "",
+                risk_level="critical",
+            )
             return f"GEBLOKKEERD: Injection patroon gedetecteerd in argumenten van {tool_call.name}"
         if injection_result.warnings:
             logger.warning("Tool argument waarschuwingen: {}", injection_result.warnings)
@@ -1575,6 +1610,17 @@ class Cortex:
             risk_level=risk.level,
         )
         if not check_permission(perm, agent=agent_profile):
+            await self._audit_log(
+                "permission_denied",
+                task_id=task.id,
+                details=str({
+                    "tool": tool_call.name,
+                    "required": tool.required_permission.value,
+                    "agent_level": agent_profile.permission_level.value if agent_profile else "?",
+                }),
+                agent_profile=agent_profile.name if agent_profile else "",
+                risk_level="high",
+            )
             return f"Onvoldoende permissies voor {tool_call.name}"
 
         try:
@@ -1583,14 +1629,15 @@ class Cortex:
             result = redact_text(result)
 
             # Log in audit
-            await self._db.insert("audit_log", {
-                "event_type": "tool_execution",
-                "task_id": task.id,
-                "details": str({
+            await self._audit_log(
+                "tool_execution",
+                task_id=task.id,
+                details=str({
                     "tool": tool_call.name,
-                    "risk": risk.level.value,
                 }),
-            })
+                agent_profile=agent_profile.name if agent_profile else "",
+                risk_level=risk.level.value,
+            )
 
             return result
         except Exception as e:

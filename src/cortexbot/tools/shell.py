@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from loguru import logger
@@ -10,6 +11,32 @@ from cortexbot.models.agents import AgentProfile, TrustLevel
 from cortexbot.models.types import PermissionLevel
 from cortexbot.security.sandbox import DockerSandbox, Executor, HostExecutor
 from cortexbot.tools.base import Tool
+
+# Patronen die toegang tot .env / secrets proberen te krijgen.
+# Defense-in-depth: injection detectie (validation.py) blokkeert deze ook
+# in tool argumenten, maar een LLM kan zelf besluiten .env te lezen.
+_ENV_ACCESS_PATTERNS = [
+    re.compile(r"\bcat\s+.*\.env\b", re.IGNORECASE),
+    re.compile(r"\bless\s+.*\.env\b", re.IGNORECASE),
+    re.compile(r"\bmore\s+.*\.env\b", re.IGNORECASE),
+    re.compile(r"\bhead\s+.*\.env\b", re.IGNORECASE),
+    re.compile(r"\btail\s+.*\.env\b", re.IGNORECASE),
+    re.compile(r"\bgrep\s+.*\.env\b", re.IGNORECASE),
+    re.compile(r"\bsed\b.*\.env\b", re.IGNORECASE),
+    re.compile(r"\bawk\b.*\.env\b", re.IGNORECASE),
+    re.compile(r"\bvi[m]?\s+.*\.env\b", re.IGNORECASE),
+    re.compile(r"\bnano\s+.*\.env\b", re.IGNORECASE),
+    re.compile(r"\bcp\s+.*\.env\b", re.IGNORECASE),
+    re.compile(r"\bsource\s+.*\.env\b", re.IGNORECASE),
+    re.compile(r"\b(?:printenv|env)\s*[|>]", re.IGNORECASE),
+    re.compile(r"\bexport\s+-p\b", re.IGNORECASE),
+    re.compile(r"\bset\s*[|>]", re.IGNORECASE),
+]
+
+
+def _is_env_access(command: str) -> bool:
+    """Check of het commando probeert .env of environment secrets te lezen."""
+    return any(p.search(command) for p in _ENV_ACCESS_PATTERNS)
 
 
 class ShellExec(Tool):
@@ -53,6 +80,11 @@ class ShellExec(Tool):
     async def execute(self, command: str = "", **kwargs: Any) -> str:
         if not command:
             return "Error: commando is vereist"
+
+        # Defense-in-depth: blokkeer .env / secrets access
+        if _is_env_access(command):
+            logger.warning("Shell .env access geblokkeerd: {}", command[:120])
+            return "GEBLOKKEERD: Toegang tot .env bestanden en environment secrets is niet toegestaan."
 
         executor = self._select_executor()
         result = executor.execute(command)

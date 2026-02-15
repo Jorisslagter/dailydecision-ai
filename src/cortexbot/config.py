@@ -111,6 +111,7 @@ class Settings(BaseSettings):
     # Extensions
     extensions_enabled: bool = True
     extensions_dir: Path = Path("data/extensions")
+    extensions_require_integrity: bool = False  # True = skip extensions zonder valid hashes
 
     # Consultation (stall recovery)
     consultation_enabled: bool = True

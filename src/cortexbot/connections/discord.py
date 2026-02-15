@@ -158,6 +158,7 @@ class DiscordAdapter(ConnectionAdapter):
                                 "agent_profile": contact_info["agent_profile"],
                                 "notes": contact_info.get("notes", ""),
                                 "auto_created": True,
+                                "verified": bool(contact_info.get("verified", 0)),
                             }
                     except Exception:
                         pass

@@ -40,6 +40,14 @@ class ExtensionRequires:
 
 
 @dataclass
+class ExtensionIntegrity:
+    """Hash verificatie voor extension bestanden."""
+
+    # file_naam -> SHA256 hex hash
+    files: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class ExtensionManifest:
     """Manifest van een extension, geladen uit extension.yaml."""
 
@@ -51,6 +59,7 @@ class ExtensionManifest:
     provides: ExtensionProvides = field(default_factory=ExtensionProvides)
     requires: ExtensionRequires = field(default_factory=ExtensionRequires)
     config: dict[str, Any] = field(default_factory=dict)
+    integrity: ExtensionIntegrity = field(default_factory=ExtensionIntegrity)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ExtensionManifest:
@@ -80,6 +89,11 @@ class ExtensionManifest:
             settings=requires_data.get("settings", []),
         )
 
+        integrity_data = data.get("integrity", {})
+        integrity = ExtensionIntegrity(
+            files=integrity_data.get("files", {}),
+        )
+
         return cls(
             id=data["id"],
             name=data["name"],
@@ -89,4 +103,5 @@ class ExtensionManifest:
             provides=provides,
             requires=requires,
             config=data.get("config", {}),
+            integrity=integrity,
         )

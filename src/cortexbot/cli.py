@@ -324,7 +324,15 @@ class ConnectionManager:
         self._contact_cache.clear()
 
     def create_contact(self, platform_id: str, platform: str, display_name: str) -> None:
-        """Maak een nieuw contact aan in de database (sync, voor auto-create vanuit adapters)."""
+        """Maak een nieuw contact aan in de database (sync, voor auto-create vanuit adapters).
+
+        Auto-created contacts krijgen:
+        - agent_profile='guest' (minimale rechten)
+        - verified=0 (nog niet goedgekeurd door owner)
+        - added_by='auto'
+
+        Owner wordt genotificeerd via een audit log entry.
+        """
         if not self._db:
             return
 
@@ -342,12 +350,33 @@ class ConnectionManager:
 
             contact_id = uuid.uuid4().hex[:12]
             conn.execute(
-                "INSERT INTO contacts (id, platform_id, platform, display_name, agent_profile, notes, added_by) "
-                "VALUES (?, ?, ?, ?, 'guest', '', 'auto')",
+                "INSERT INTO contacts (id, platform_id, platform, display_name, agent_profile, notes, added_by, verified) "
+                "VALUES (?, ?, ?, ?, 'guest', '', 'auto', 0)",
                 (contact_id, platform_id, platform, display_name),
             )
+
+            # Log auto-create als security event voor owner notificatie
+            conn.execute(
+                "INSERT INTO audit_log (event_type, details) VALUES (?, ?)",
+                (
+                    "auto_contact_created",
+                    str({
+                        "contact_id": contact_id,
+                        "platform_id": platform_id,
+                        "platform": platform,
+                        "display_name": display_name,
+                        "agent_profile": "guest",
+                    }),
+                ),
+            )
+
             conn.commit()
             conn.close()
+
+            logger.info(
+                "Auto-created contact '{}' ({}/{}) met guest profiel (unverified)",
+                display_name, platform, platform_id,
+            )
 
             # Invalideer cache zodat het contact direct beschikbaar is
             self.invalidate_contact_cache()
@@ -555,6 +584,7 @@ async def _setup_core(
             db=db,
             bus=bus,
             settings=settings,
+            require_integrity=settings.extensions_require_integrity,
         )
         ext_count = await extension_registry.load_all()
         if ext_count > 0:
@@ -1871,3 +1901,40 @@ def purpose_history(
             console.print()
 
     asyncio.run(_show_history())
+
+
+@app.command(name="extensions-sign")
+def extensions_sign(
+    path: str = typer.Argument(..., help="Pad naar een extension directory"),
+) -> None:
+    """Genereer of update SHA256 integrity hashes in een extension manifest."""
+    from cortexbot.extensions.registry import _sha256_file
+
+    ext_dir = Path(path).resolve()
+    manifest_path = ext_dir / "extension.yaml"
+    if not manifest_path.exists():
+        console.print(f"[red]Geen extension.yaml gevonden in {ext_dir}[/red]")
+        raise typer.Exit(1)
+
+    # Zoek alle .py bestanden
+    py_files = sorted(ext_dir.glob("*.py"))
+    if not py_files:
+        console.print("[yellow]Geen .py bestanden gevonden om te hashen[/yellow]")
+        raise typer.Exit(1)
+
+    # Bereken hashes
+    hashes: dict[str, str] = {}
+    for f in py_files:
+        h = _sha256_file(f)
+        hashes[f.name] = h
+        console.print(f"  {f.name}: {h[:16]}...")
+
+    # Update manifest
+    import yaml
+    raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    raw.setdefault("integrity", {})["files"] = hashes
+    manifest_path.write_text(
+        yaml.dump(raw, default_flow_style=False, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    console.print(f"\n[green]{len(hashes)} hashes geschreven naar {manifest_path}[/green]")
