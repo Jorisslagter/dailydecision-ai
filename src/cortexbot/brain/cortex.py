@@ -2280,14 +2280,17 @@ class Cortex:
             )
 
             explore_task = (
-                f"Verken het project om een implementatieplan voor te bereiden.\n\n"
+                f"Verken het project SNEL om een implementatieplan voor te bereiden.\n\n"
                 f"TAAK: {task_description[:400]}\n\n"
-                f"DOE:\n"
-                f"- Bekijk de relevante bestanden en mappenstructuur\n"
-                f"- Identificeer welke bestanden aangepast moeten worden\n"
-                f"- Noteer bestaande patronen en conventies\n"
-                f"- Beschrijf kort wat er al bestaat en wat er ontbreekt\n\n"
-                f"GEEF EEN BONDIG OVERZICHT (max 500 woorden) van je bevindingen."
+                f"AANPAK (max 3 tool calls):\n"
+                f"1. list_dir op de root om de projectstructuur te zien\n"
+                f"2. Lees de meest relevante bestanden voor deze taak\n"
+                f"3. grep_search als je iets specifieks zoekt\n\n"
+                f"GEEF EEN BONDIG OVERZICHT (max 300 woorden):\n"
+                f"- Welke bestanden moeten aangepast worden (met pad)\n"
+                f"- Wat er al bestaat en wat ontbreekt\n"
+                f"- Relevante patronen/conventies\n\n"
+                f"WEES EFFICIENT. Geen onnodige tool calls."
             )
             if existing_context:
                 explore_task += f"\n\nBESTAANDE CONTEXT:\n{existing_context[:300]}"

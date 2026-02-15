@@ -51,6 +51,11 @@ ROLE_CONFIG: dict[str, dict[str, Any]] = {
     "default": {"timeout": 60, "max_tokens": 25_000, "max_iterations": 10},
 }
 
+# Tools die de researcher rol mag gebruiken (alleen lezen)
+RESEARCHER_ALLOWED_TOOLS = {
+    "read_file", "list_dir", "grep_search", "glob_find",
+}
+
 # Tools die de healer rol mag gebruiken (diagnose + fix)
 HEALER_ALLOWED_TOOLS = {
     # Read (diagnose)
@@ -217,7 +222,9 @@ class SubCortex:
     def _get_tools_for_role(self, role: str) -> dict[str, Tool]:
         """Filter tools op basis van rol."""
         allowed: set[str] | None = None
-        if role == "healer":
+        if role == "researcher":
+            allowed = RESEARCHER_ALLOWED_TOOLS
+        elif role == "healer":
             allowed = HEALER_ALLOWED_TOOLS
         elif role == "developer":
             allowed = DEVELOPER_ALLOWED_TOOLS
