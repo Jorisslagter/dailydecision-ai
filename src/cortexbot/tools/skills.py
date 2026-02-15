@@ -21,11 +21,12 @@ _ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,39}$")
 class ManageSkills(Tool):
     name = "manage_skills"
     description = (
-        "Beheer skills (herbruikbare prompt templates). "
+        "Beheer en gebruik skills (herbruikbare prompt templates). "
         "Acties: list (toon alle skills), "
         "create (maak nieuwe skill YAML), "
         "update (wijzig bestaande skill), "
-        "delete (verwijder een skill). "
+        "delete (verwijder een skill), "
+        "execute (voer een skill uit met input, retourneert gerenderde prompt). "
         "Skills worden opgeslagen als YAML in data/skills/."
     )
     required_permission = PermissionLevel.WRITE
@@ -44,6 +45,7 @@ class ManageSkills(Tool):
             "create": self._create,
             "update": self._update,
             "delete": self._delete,
+            "execute": self._execute,
         }
         if action not in actions:
             return f"Ongeldige actie '{action}'. Kies uit: {', '.join(actions)}"
@@ -143,6 +145,39 @@ class ManageSkills(Tool):
         await self._notify_changed()
         return f"Skill '{id}' verwijderd."
 
+    async def _execute(self, id: str = "", input: str = "", **_: Any) -> str:
+        """Voer een skill uit: render de template met de meegegeven input."""
+        if not id:
+            return "Parameter 'id' is vereist."
+        skill = self._load_skill(id)
+        if not skill:
+            return f"Skill '{id}' niet gevonden."
+
+        # Render de template met de input als user_input
+        variables: dict[str, str] = {"user_input": input}
+        for var in skill.variables:
+            if var.name not in variables:
+                variables[var.name] = var.default
+
+        rendered = skill.prompt_template
+        for name, value in variables.items():
+            rendered = rendered.replace(f"{{{name}}}", value)
+
+        return rendered
+
+    def _load_skill(self, skill_id: str) -> Skill | None:
+        """Laad een enkele skill op ID."""
+        yaml_path = self._skills_dir / f"{skill_id}.yaml"
+        if not yaml_path.exists():
+            return None
+        try:
+            data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+            if data and isinstance(data, dict):
+                return Skill.from_dict(data)
+        except Exception as e:
+            logger.warning("Kan skill {} niet laden: {}", skill_id, e)
+        return None
+
     def _load_all(self) -> list[Skill]:
         result = []
         for yaml_path in sorted(self._skills_dir.glob("*.yaml")):
@@ -181,12 +216,16 @@ class ManageSkills(Tool):
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "create", "update", "delete"],
+                    "enum": ["list", "create", "update", "delete", "execute"],
                     "description": "De actie om uit te voeren.",
                 },
                 "id": {
                     "type": "string",
-                    "description": "ID van de skill (vereist voor create/update/delete).",
+                    "description": "ID van de skill (vereist voor create/update/delete/execute).",
+                },
+                "input": {
+                    "type": "string",
+                    "description": "Invoertekst voor de skill (gebruikt bij action='execute', wordt {user_input} in de template).",
                 },
                 "name": {
                     "type": "string",

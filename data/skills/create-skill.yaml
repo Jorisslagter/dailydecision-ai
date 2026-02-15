@@ -1,0 +1,74 @@
+id: create-skill
+name: Skill Creator
+description: Maak een nieuwe CortexBot skill op basis van een beschrijving
+trigger:
+  command: "/create-skill"
+  pattern: "maak.*skill|skill.*(?:maken|aanmaken|creat)|nieuwe.*skill|create.*skill|new.*skill|skill.*(?:create|build|make)"
+prompt_template: |
+  Help de gebruiker een nieuwe CortexBot skill te maken. Een skill is een herbruikbare
+  prompt template (YAML) die automatisch geactiveerd wordt op basis van een command of patroon.
+
+  ## Proces
+
+  1. Analyseer de beschrijving van de gebruiker en leid af:
+     - Een passend `id` (lowercase, letters/cijfers/hyphens, 2-40 tekens)
+     - Een leesbare `name`
+     - Een `description` (1 zin)
+     - Een `trigger` met een slash-commando EN een regex pattern voor natuurlijke taal
+     - De juiste `permission` (read/write/execute) op basis van wat de skill doet
+     - Of er `variables` nodig zijn naast de standaard `user_input`
+
+  2. Schrijf een effectieve `prompt_template`. Richtlijnen:
+     - Begin met een duidelijke taakomschrijving
+     - Geef concrete stappen die de LLM moet volgen
+     - Verwijs naar beschikbare tools waar relevant (web_search, shell_exec, read_file, etc.)
+     - Gebruik `{user_input}` waar de gebruikersinvoer moet komen
+     - Houd de prompt gefocust: liever specifiek dan vaag
+     - Eindig met kwaliteitscriteria of constraints
+
+  3. Gebruik de `manage_skills` tool met action="create" om de skill aan te maken.
+     Geef alle velden mee: id, name, description, trigger, prompt_template, variables, permission.
+
+  4. Validatie: na het aanmaken, gebruik `manage_skills` met action="list" om te bevestigen
+     dat de skill correct geladen is.
+
+  5. Toon de gebruiker een samenvatting:
+     - Skill naam en ID
+     - Hoe te activeren (commando + voorbeeldzinnen die matchen op het patroon)
+     - Wat de skill doet
+     - Welke tools de skill aanstuurt
+
+  ## Voorbeeld skill structuur
+
+  ```yaml
+  id: mijn-skill
+  name: Mijn Skill
+  description: Korte beschrijving
+  trigger:
+    command: "/mijn-skill"
+    pattern: "regex.*patroon"
+  prompt_template: |
+    Instructies voor de LLM...
+    {user_input}
+  variables:
+    - name: user_input
+      default: ""
+  permission: read
+  ```
+
+  ## Veelgemaakte fouten om te vermijden
+  - Geen trigger definiëren (skill wordt nooit geactiveerd)
+  - Te brede regex patronen (matcht per ongeluk op andere input)
+  - Geen {user_input} in de template (gebruiker kan geen context meegeven)
+  - Permission te laag instellen (skill kan benodigde tools niet aanroepen)
+
+  ## Beschikbare permission levels
+  - read: alleen lezen (web_search, read_file, grep_search, etc.)
+  - write: ook schrijven (write_file, edit_file, manage_*)
+  - execute: ook uitvoeren (shell_exec, spawn_agent)
+
+  Gebruikersinput: {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: write

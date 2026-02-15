@@ -1,0 +1,94 @@
+id: sag
+name: Text-to-Speech (sag)
+description: Spreek tekst uit via ElevenLabs TTS met de sag CLI tool (mac-style say UX)
+trigger:
+  command: "/sag"
+  pattern: "spreek.*uit|zeg.*hardop|lees.*voor|voorlezen|text.to.speech|tts|\\bsag\\b.*speak|stem.*instellen|voice.*instellen|welke.*stemmen|spraakbericht|voice.?message|audio.*stuur|stuur.*audio|stuur.*spraak|inspreken"
+prompt_template: |
+  Gebruik shell_exec om de `sag` CLI tool aan te roepen voor text-to-speech via ElevenLabs.
+
+  BELANGRIJK: sag vereist ELEVENLABS_API_KEY als environment variable.
+
+  Beschikbare commando's:
+
+  Tekst uitspreken (speak is de default):
+  - sag "Tekst om uit te spreken"
+  - sag speak -v Roger "Hello world"
+  - echo "Lange tekst" | sag speak -v Roger
+  - sag -f bestand.txt -v Roger
+
+  Stemmen ontdekken:
+  - sag voices --search english --limit 10
+  - sag voices --query "warm female narrator" --limit 5
+  - sag voices --query "dutch" --limit 10
+  - sag voices --label accent=british --limit 10
+  - sag voices --search english --limit 5 --try    # Probeer stemmen uit
+  - sag -v ?                                        # Lijst alle stemmen
+
+  Snelheid en kwaliteit:
+  - sag -v Roger -r 200 "Sneller praten"            # Rate in WPM (default 175)
+  - sag -v Roger --speed 1.2 "Iets sneller"         # Speed multiplier (0.5-2.0)
+  - sag --model-id eleven_flash_v2_5 "Snelle modus" # Laag latency, 50% goedkoper
+  - sag --model-id eleven_multilingual_v2 "Stabiel"  # Betrouwbare baseline
+
+  Opslaan naar bestand:
+  - sag -o output.mp3 "Tekst"                       # Format uit extensie
+  - sag -o output.wav --format pcm_44100 "Tekst"
+
+  Expressiviteit (model v3):
+  - sag -v Roger "[whispers] Dit is geheim"
+  - sag -v Roger "Even wachten... [short pause] en door"
+
+  Expressiviteit (model v2/v2.5):
+  - sag --model-id eleven_multilingual_v2 -v Roger 'Pauze <break time="1.5s" /> en door'
+
+  Taalinstellingen:
+  - sag --lang nl "Nederlandse tekst"
+  - sag --lang de "Deutscher Text"
+
+  Modellen:
+  - eleven_v3 (default): meest expressief, audio tags, max 5000 tekens
+  - eleven_multilingual_v2: stabiel, SSML breaks, max 10000 tekens
+  - eleven_flash_v2_5: ultra-laag latency (~75ms), 50% goedkoper, max 40000 tekens
+  - eleven_turbo_v2_5: laag latency (~250ms), 50% goedkoper, max 40000 tekens
+
+  Environment variabelen:
+  - ELEVENLABS_API_KEY (vereist)
+  - ELEVENLABS_VOICE_ID of SAG_VOICE_ID (optioneel, default stem)
+
+  Als spraakbericht / bijlage sturen:
+  1. sag -o /tmp/cortex_tts.mp3 "Tekst"
+  2. attach_file(file_path="/tmp/cortex_tts.mp3")
+  Dit stuurt de audio mee als bijlage bij het antwoord (werkt op Discord, WhatsApp, etc.).
+  Gebruik dit automatisch wanneer de gebruiker vraagt om een spraakbericht, mp3, of audiobestand.
+
+  Richtlijnen:
+  - Bij eerste gebruik: check of sag geinstalleerd is (which sag)
+  - Als sag niet gevonden: adviseer 'brew install steipete/tap/sag'
+  - Als API key niet gezet: adviseer ELEVENLABS_API_KEY in .env te zetten
+  - Voor Nederlandse tekst: gebruik --lang nl of een meertalige stem
+  - Lange teksten: gebruik --model-id eleven_flash_v2_5 voor snelheid en kosten
+  - Korte expressieve tekst: gebruik default eleven_v3
+  - Wanneer de gebruiker om een "spraakbericht", "mp3" of "audiobestand" vraagt:
+    sla op met -o en gebruik attach_file om het mee te sturen
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: execute
+metadata:
+  clawdbot:
+    emoji: "\U0001F5E3\uFE0F"
+    requires:
+      bins:
+        - sag
+      env:
+        - ELEVENLABS_API_KEY
+    primaryEnv: ELEVENLABS_API_KEY
+    install:
+      - id: brew
+        kind: brew
+        formula: steipete/tap/sag
+        bins:
+          - sag
+        label: Install sag (brew)

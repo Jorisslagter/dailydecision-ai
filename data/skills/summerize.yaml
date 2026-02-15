@@ -1,0 +1,23 @@
+id: summerize
+name: Summerize
+prompt_template: 'Vat het volgende bondig samen in maximaal 3-5 korte punten.
+  Focus op:
+
+  - Wat is het resultaat?
+
+  - Wat moet de gebruiker weten?
+
+  - Zijn er vervolgstappen nodig?
+
+
+  Gebruik een vriendelijke, behulpzame toon. Maak het kort en direct.
+
+
+  Te samenvatten inhoud:
+
+  {user_input}'
+description: Vat de laatste output of resultaat bondig samen
+trigger:
+  command: /summerize
+  pattern: (summerize|samenvat|summarize|vat samen)
+permission: read

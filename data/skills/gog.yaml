@@ -3,7 +3,7 @@ name: Google Workspace (GOG CLI)
 description: Beheer Gmail, Calendar, Drive, Contacts, Tasks, Sheets, Docs en Slides via GOG CLI
 trigger:
   command: "/gog"
-  pattern: "stuur.*mail|lees.*mail|zoek.*mail|mail.*zoek|inbox|e-?mail|gmail|agenda|calendar|afspraak|evenement|drive|upload.*drive|download.*drive|contacten|taken|takenlijst|spreadsheet|sheet|slides|presentatie|google docs"
+  pattern: "stuur.*mail|lees.*mail|zoek.*mail|mail.*zoek|inbox|e-?mail|gmail|agenda|calendar|afspraak|evenement|\\bdrive\\b|upload.*drive|download.*drive|contacten|\\btaken\\b|takenlijst|spreadsheet|sheet|slides|presentatie|google docs"
 prompt_template: |
   Voer Google Workspace acties uit via de gog_exec tool (ext_gog_oauth_gog_exec).
   Gebruik ALTIJD gog_exec in plaats van shell_exec voor gog commando's.

@@ -1,0 +1,17 @@
+id: discover
+name: Discovery Onderzoek
+description: Doorzoek de codebase op de achtergrond met een researcher sub-agent
+trigger:
+  command: "/discover"
+  pattern: "doorzoek.*src|vind alle.*(functies|classes|bestanden)|toon alle.*in"
+prompt_template: |
+  Doorzoek de codebase grondig naar wat de gebruiker vraagt.
+
+  Gebruik grep_search voor inhoud, glob_find voor bestandsnamen, en read_file
+  voor context. Geef een gestructureerd overzicht van je bevindingen.
+  Groepeer per bestand of categorie. Wees grondig maar bondig.
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: read
