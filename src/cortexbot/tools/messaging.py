@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from cortexbot.bus.events import OutboundMessage
-from cortexbot.models.types import PermissionLevel
+from cortexbot.models.types import Attachment, PermissionLevel
 from cortexbot.tools.base import Tool
 
 if TYPE_CHECKING:
@@ -229,6 +229,8 @@ class SaveMemo(Tool):
         self.active_agent_profile: AgentProfile | None = None
         # Source context (gezet door Cortex)
         self.active_source: str = ""
+        # Task attachments (gezet door Cortex per bericht)
+        self._active_attachments: list[Attachment] = []
 
     def _find_owner_connection(self) -> dict[str, Any] | None:
         """Zoek de primaire owner connectie uit config.
@@ -339,11 +341,18 @@ class SaveMemo(Tool):
             if settings.get("owner_id"):
                 metadata["recipient_id"] = settings["owner_id"]
 
+            # Stuur image attachments mee naar owner (bijv. foto's via WhatsApp)
+            image_attachments = [
+                a for a in self._active_attachments
+                if a.content_type.startswith("image/") and a.data
+            ]
+
             msg = OutboundMessage(
                 content=notify_content,
                 source=connection_id,
                 notification_type="memo",
                 metadata=metadata,
+                attachments=image_attachments,
             )
             await self._bus.publish_outbound(msg)
             logger.info("Memo opgeslagen en owner genotificeerd: {}", subject[:60])
@@ -584,4 +593,96 @@ class RelayToOwner(Tool):
                 },
             },
             "required": ["message"],
+        }
+
+
+# -- Bestandsgrootte limiet voor attach_file (5MB)
+_ATTACH_MAX_BYTES = 5 * 1024 * 1024
+
+# Toegestane MIME types
+_ATTACH_MIME_MAP: dict[str, str] = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".m4a": "audio/mp4",
+    ".flac": "audio/flac",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".pdf": "application/pdf",
+    ".txt": "text/plain",
+    ".json": "application/json",
+}
+
+
+class AttachFile(Tool):
+    """Voeg een bestand toe als bijlage aan het antwoord (audio, afbeelding, etc.)."""
+
+    name = "attach_file"
+    description = (
+        "Voeg een bestand van disk toe als bijlage aan je antwoord. "
+        "Hiermee kun je audio, afbeeldingen of andere bestanden meesturen. "
+        "Het bestand wordt als spraakbericht/bijlage naar de gebruiker gestuurd."
+    )
+    required_permission = PermissionLevel.READ
+
+    # Wordt gezet door cortex.py voor elke taak
+    active_task: Any = None
+
+    async def execute(self, file_path: str = "", **kwargs: Any) -> str:
+        if not file_path:
+            return "Error: file_path is vereist."
+
+        path = Path(file_path)
+        if not path.is_file():
+            return f"Error: bestand niet gevonden: {file_path}"
+
+        suffix = path.suffix.lower()
+        content_type = _ATTACH_MIME_MAP.get(suffix)
+        if not content_type:
+            return (
+                f"Error: niet-ondersteund bestandstype '{suffix}'. "
+                f"Ondersteund: {', '.join(sorted(_ATTACH_MIME_MAP))}"
+            )
+
+        size = path.stat().st_size
+        if size > _ATTACH_MAX_BYTES:
+            return f"Error: bestand te groot ({size // 1024}KB, max {_ATTACH_MAX_BYTES // 1024 // 1024}MB)."
+
+        import base64
+        data = base64.b64encode(path.read_bytes()).decode("ascii")
+
+        attachment = Attachment(
+            filename=path.name,
+            content_type=content_type,
+            data=data,
+            size_bytes=size,
+            file_path=str(path),
+        )
+
+        # Sla op in task context zodat cortex.py het meestuurt
+        if self.active_task is not None:
+            attachments = self.active_task.context.setdefault("_response_attachments", [])
+            attachments.append(attachment)
+            logger.info("Attachment toegevoegd: {} ({})", path.name, content_type)
+            return f"Bijlage '{path.name}' ({size // 1024}KB, {content_type}) wordt meegestuurd met het antwoord."
+
+        return "Waarschuwing: geen actieve task context, bijlage kan niet worden meegestuurd."
+
+    def parameters_schema(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "file_path": {
+                    "type": "string",
+                    "description": (
+                        "Absoluut pad naar het bestand om bij te voegen. "
+                        "Ondersteunde types: audio (mp3, wav, ogg, m4a, flac), "
+                        "afbeeldingen (png, jpg, gif, webp), documenten (pdf, txt, json)."
+                    ),
+                },
+            },
+            "required": ["file_path"],
         }

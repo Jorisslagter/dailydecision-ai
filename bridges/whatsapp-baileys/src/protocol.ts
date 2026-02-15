@@ -64,11 +64,23 @@ export type BridgeEvent =
 
 /** Messages from Python adapter -> Bridge */
 
+export type MediaType = "image" | "video" | "audio" | "document" | "sticker";
+
+export interface SendMedia {
+  type: MediaType;
+  data: string;        // base64
+  mimetype: string;
+  filename?: string;   // voor document
+  caption?: string;    // voor image/video
+  ptt?: boolean;       // voice note (push-to-talk)
+}
+
 export interface SendCommand {
   type: "send";
   id: string;
   jid: string;
-  text: string;
+  text?: string;
+  media?: SendMedia;
 }
 
 export interface PresenceCommand {

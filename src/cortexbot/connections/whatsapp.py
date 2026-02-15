@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import base64
 import json
 import os
 import secrets
@@ -26,6 +27,10 @@ if TYPE_CHECKING:
 
 # WhatsApp berichten: max 4096 tekens, split op newline/spatie
 _WHATSAPP_MAX_LENGTH = 4096
+# WhatsApp caption limiet
+_WHATSAPP_CAPTION_MAX = 1024
+# Max media grootte voor verzending (base64, ~12MB decoded)
+_MAX_OUTBOUND_MEDIA_BYTES = 16 * 1024 * 1024
 
 # Timeouts
 _BRIDGE_STARTUP_TIMEOUT = 10  # Wacht max 10s op bridge opstart
@@ -75,7 +80,7 @@ class WhatsAppAdapter(ConnectionAdapter):
         self._reconnect_delay = 1.0
         self._running = False
         self._stop_event = asyncio.Event()
-        self._send_queue: asyncio.Queue[tuple[str, str, str]] = asyncio.Queue()
+        self._send_queue: asyncio.Queue[tuple[str, str, str, Attachment | None]] = asyncio.Queue()
         self._send_worker_task: asyncio.Task[None] | None = None
         self._typing_jids: set[str] = set()
         self._last_heartbeat: float = 0.0
@@ -472,6 +477,83 @@ class WhatsAppAdapter(ConnectionAdapter):
             metadata={"source": "whatsapp"},
         )
 
+    # --- Outbound media helpers ---
+
+    _MIME_TO_WA_TYPE: dict[str, str] = {
+        "image/jpeg": "image",
+        "image/png": "image",
+        "image/gif": "image",
+        "image/webp": "image",
+        "video/mp4": "video",
+        "video/3gpp": "video",
+        "audio/ogg": "audio",
+        "audio/mpeg": "audio",
+        "audio/mp4": "audio",
+        "audio/aac": "audio",
+        "audio/amr": "audio",
+        "audio/ogg; codecs=opus": "audio",
+        "application/pdf": "document",
+        "text/plain": "document",
+        "text/csv": "document",
+    }
+
+    @staticmethod
+    def _map_media_type(content_type: str) -> str:
+        """Map MIME type naar WhatsApp media type."""
+        ct = content_type.lower().strip()
+        if ct in WhatsAppAdapter._MIME_TO_WA_TYPE:
+            return WhatsAppAdapter._MIME_TO_WA_TYPE[ct]
+        # Fallback op basis van MIME categorie
+        major = ct.split("/")[0]
+        if major in ("image", "video", "audio"):
+            return major
+        return "document"
+
+    @staticmethod
+    def _is_voice_note(attachment: Attachment) -> bool:
+        """Detecteer of een audio attachment een voice note is (korte audio)."""
+        if not attachment.content_type.startswith("audio/"):
+            return False
+        # Voice notes zijn typisch kort (<= 5 min) en ogg/opus
+        if attachment.duration_seconds and attachment.duration_seconds <= 300:
+            return True
+        # ogg met opus codec is vrijwel altijd een voice note
+        if "ogg" in attachment.content_type and "opus" in attachment.content_type:
+            return True
+        return False
+
+    @staticmethod
+    def _get_attachment_data(attachment: Attachment) -> str | None:
+        """Haal base64 data op uit attachment (memory of disk).
+
+        Returns None als data niet beschikbaar of te groot is.
+        """
+        data = attachment.data
+        if not data and attachment.file_path:
+            path = Path(attachment.file_path)
+            if path.is_file():
+                raw = path.read_bytes()
+                if len(raw) > _MAX_OUTBOUND_MEDIA_BYTES:
+                    logger.warning(
+                        "Attachment te groot voor verzending: {} bytes ({})",
+                        len(raw), attachment.filename,
+                    )
+                    return None
+                data = base64.b64encode(raw).decode("ascii")
+
+        if not data:
+            return None
+
+        # Size check op base64 string
+        if len(data) > _MAX_OUTBOUND_MEDIA_BYTES:
+            logger.warning(
+                "Attachment base64 te groot: {} bytes ({})",
+                len(data), attachment.filename,
+            )
+            return None
+
+        return data
+
     async def _process_inbound(self, data: dict[str, Any]) -> None:
         """Verwerk een inbound bericht van de bridge."""
         jid = data.get("jid", "")
@@ -651,6 +733,9 @@ class WhatsAppAdapter(ConnectionAdapter):
         """Stuur een outbound bericht naar de WhatsApp recipient.
 
         Berichten worden via een per-JID queue gestuurd om volgorde te garanderen.
+        Media attachments worden meegestuurd waar mogelijk:
+        - Image/video: tekst als caption (max 1024 chars), rest als apart bericht
+        - Audio/document/sticker: media apart, tekst als apart bericht
         """
         if not message.reply_to:
             logger.warning("Geen reply_to in outbound message voor {}", self.adapter_id)
@@ -669,35 +754,106 @@ class WhatsAppAdapter(ConnectionAdapter):
             await self._send_presence(jid, "available")
 
         content = message.content
+        attachment: Attachment | None = None
 
-        chunks = self._chunk_message(content)
+        # Eerste attachment pakken (meerdere worden gelogd als waarschuwing)
+        if message.attachments:
+            if len(message.attachments) > 1:
+                logger.warning(
+                    "WhatsApp: {} attachments in bericht, alleen de eerste wordt verstuurd",
+                    len(message.attachments),
+                )
+            attachment = message.attachments[0]
 
-        for chunk in chunks:
-            req_id = secrets.token_hex(8)
-            await self._send_queue.put((req_id, jid, chunk))
+            # Check of we data kunnen ophalen
+            att_data = self._get_attachment_data(attachment)
+            if not att_data:
+                logger.warning("WhatsApp: attachment '{}' heeft geen bruikbare data", attachment.filename)
+                attachment = None
+            else:
+                attachment.data = att_data  # Zorg dat data beschikbaar is
+
+        if attachment:
+            media_type = self._map_media_type(attachment.content_type)
+
+            if media_type in ("image", "video"):
+                # Caption-capable types: tekst als caption (max 1024)
+                if content and len(content) <= _WHATSAPP_CAPTION_MAX:
+                    # Stel caption in via metadata, stuur media met caption
+                    attachment.metadata["caption"] = content
+                    req_id = secrets.token_hex(8)
+                    await self._send_queue.put((req_id, jid, "", attachment))
+                elif content:
+                    # Tekst te lang voor caption: media apart, tekst als berichten
+                    req_id = secrets.token_hex(8)
+                    await self._send_queue.put((req_id, jid, "", attachment))
+                    for chunk in self._chunk_message(content):
+                        req_id = secrets.token_hex(8)
+                        await self._send_queue.put((req_id, jid, chunk, None))
+                else:
+                    # Geen tekst, alleen media
+                    req_id = secrets.token_hex(8)
+                    await self._send_queue.put((req_id, jid, "", attachment))
+            else:
+                # Audio/document/sticker: geen caption support, alles apart
+                req_id = secrets.token_hex(8)
+                await self._send_queue.put((req_id, jid, "", attachment))
+                if content:
+                    for chunk in self._chunk_message(content):
+                        req_id = secrets.token_hex(8)
+                        await self._send_queue.put((req_id, jid, chunk, None))
+        else:
+            # Geen attachment, alleen tekst
+            chunks = self._chunk_message(content)
+            for chunk in chunks:
+                req_id = secrets.token_hex(8)
+                await self._send_queue.put((req_id, jid, chunk, None))
 
     async def _send_worker(self) -> None:
         """Sequentiele worker voor uitgaande berichten (garandeert volgorde)."""
         while self._running:
             try:
-                req_id, jid, text = await self._send_queue.get()
+                req_id, jid, text, attachment = await self._send_queue.get()
 
                 # Register ACK future
                 loop = asyncio.get_event_loop()
                 fut: asyncio.Future[dict[str, Any]] = loop.create_future()
                 self._pending_acks[req_id] = fut
 
-                # Stuur naar bridge
-                await self._ws_send({
+                # Bouw command
+                cmd: dict[str, Any] = {
                     "type": "send",
                     "id": req_id,
                     "jid": jid,
-                    "text": text,
-                })
+                }
+
+                if attachment and attachment.data:
+                    media_type = self._map_media_type(attachment.content_type)
+                    media_payload: dict[str, Any] = {
+                        "type": media_type,
+                        "data": attachment.data,
+                        "mimetype": attachment.content_type,
+                    }
+                    if attachment.filename:
+                        media_payload["filename"] = attachment.filename
+                    if media_type in ("image", "video"):
+                        caption = attachment.metadata.get("caption", "")
+                        if caption:
+                            media_payload["caption"] = caption
+                    if media_type == "audio" and self._is_voice_note(attachment):
+                        media_payload["ptt"] = True
+
+                    cmd["media"] = media_payload
+                elif text:
+                    cmd["text"] = text
+
+                # Stuur naar bridge (langere timeout voor media uploads)
+                timeout = _SEND_ACK_TIMEOUT * 3 if attachment else _SEND_ACK_TIMEOUT
+                await self._ws_send(cmd)
 
                 # Wacht op ACK
                 try:
-                    ack = await asyncio.wait_for(fut, timeout=_SEND_ACK_TIMEOUT)
+                    ack = await asyncio.wait_for(fut, timeout=timeout)
                     if not ack.get("success"):
                         logger.error(
                             "Send failed voor {}: {}",

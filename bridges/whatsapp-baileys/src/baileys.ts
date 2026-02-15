@@ -18,7 +18,7 @@ const __dirname = dirname(__filename);
 
 import qrcode from "qrcode-terminal";
 import pino from "pino";
-import type { MessageEvent, ConnectionEvent, ReadyEvent } from "./protocol.js";
+import type { MessageEvent, ConnectionEvent, ReadyEvent, SendMedia } from "./protocol.js";
 
 const logger = pino({ level: "warn" });
 
@@ -239,6 +239,96 @@ export class BaileysClient {
   async sendMessage(jid: string, text: string): Promise<void> {
     if (!this.sock) throw new Error("Not connected");
     await this.sock.sendMessage(jid, { text });
+  }
+
+  // Max 16MB base64 payload (~12MB decoded)
+  private static readonly MAX_MEDIA_BYTES = 16 * 1024 * 1024;
+
+  private static readonly ALLOWED_MIMETYPES = new Set([
+    // Image
+    "image/jpeg", "image/png", "image/gif", "image/webp",
+    // Video
+    "video/mp4", "video/3gpp",
+    // Audio
+    "audio/ogg", "audio/mpeg", "audio/mp4", "audio/aac", "audio/amr",
+    "audio/ogg; codecs=opus",
+    // Document
+    "application/pdf", "application/msword", "application/zip",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "text/plain", "text/csv",
+    // Sticker
+    "image/webp",
+  ]);
+
+  async sendMedia(jid: string, media: SendMedia): Promise<void> {
+    if (!this.sock) throw new Error("Not connected");
+
+    // Validate base64: only allow valid base64 characters
+    if (!/^[A-Za-z0-9+/\n\r]*={0,2}$/.test(media.data)) {
+      throw new Error("Invalid base64 data");
+    }
+
+    // Size check on base64 string (base64 is ~33% larger than raw)
+    if (media.data.length > BaileysClient.MAX_MEDIA_BYTES) {
+      throw new Error(
+        `Media too large: ${(media.data.length / 1024 / 1024).toFixed(1)}MB exceeds 16MB limit`
+      );
+    }
+
+    // Mimetype whitelist
+    const normalizedMime = media.mimetype.split(";")[0].trim().toLowerCase();
+    if (!BaileysClient.ALLOWED_MIMETYPES.has(normalizedMime) &&
+        !BaileysClient.ALLOWED_MIMETYPES.has(media.mimetype.toLowerCase())) {
+      throw new Error(`Unsupported mimetype: ${media.mimetype}`);
+    }
+
+    const buffer = Buffer.from(media.data, "base64");
+
+    switch (media.type) {
+      case "image":
+        await this.sock.sendMessage(jid, {
+          image: buffer,
+          mimetype: media.mimetype,
+          caption: media.caption,
+        });
+        break;
+
+      case "video":
+        await this.sock.sendMessage(jid, {
+          video: buffer,
+          mimetype: media.mimetype,
+          caption: media.caption,
+        });
+        break;
+
+      case "audio":
+        await this.sock.sendMessage(jid, {
+          audio: buffer,
+          mimetype: media.mimetype,
+          ptt: media.ptt ?? false,
+        });
+        break;
+
+      case "document":
+        await this.sock.sendMessage(jid, {
+          document: buffer,
+          mimetype: media.mimetype,
+          fileName: media.filename ?? "document",
+        });
+        break;
+
+      case "sticker":
+        await this.sock.sendMessage(jid, {
+          sticker: buffer,
+          mimetype: media.mimetype,
+        });
+        break;
+
+      default:
+        throw new Error(`Unknown media type: ${media.type}`);
+    }
   }
 
   async sendPresence(jid: string, state: "composing" | "available"): Promise<void> {

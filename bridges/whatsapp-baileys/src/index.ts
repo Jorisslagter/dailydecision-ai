@@ -76,7 +76,11 @@ wss.on("connection", (ws) => {
       switch (cmd.type) {
         case "send": {
           try {
-            await baileys.sendMessage(cmd.jid, cmd.text);
+            if (cmd.media) {
+              await baileys.sendMedia(cmd.jid, cmd.media);
+            } else if (cmd.text) {
+              await baileys.sendMessage(cmd.jid, cmd.text);
+            }
             send({ type: "send_ack", id: cmd.id, success: true });
           } catch (err) {
             send({
