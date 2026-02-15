@@ -1,0 +1,19 @@
+id: calendar
+name: Calendar/Agenda Beheer
+prompt_template: "Je helpt de gebruiker met het beheren van hun Google Calendar via\
+  \ de gog CLI tool.\n\nTaken:\n1. Analyseer de gebruikersinvoer: Maak een calander/agenda\
+  \ skill (gog)\n2. Bepaal de actie: afspraak maken, agenda bekijken, event bewerken\
+  \ of verwijderen\n3. Gebruik de juiste gog commando's:\n   - Agenda bekijken: `cal\
+  \ list --days 7` of `cal list --days 30`\n   - Afspraak maken: `cal create --title\
+  \ \"Titel\" --date YYYY-MM-DD --time HH:MM --duration minuten --attendees email@example.com`\n\
+  \   - Event details: `cal get event-id`\n   - Event verwijderen: `cal delete event-id`\n\
+  4. Voer het commando uit via ext_gog_oauth_gog_exec\n5. Geef een duidelijke samenvatting\
+  \ van het resultaat\n\nConstraints:\n- Vraag ontbrekende informatie als de gebruiker\
+  \ niet alles heeft opgegeven\n- Valideer dat datums in de toekomst liggen\n- Toon\
+  \ altijd de datum en tijd in een leesbaar formaat"
+description: Beheer je Google Calendar via spraak of tekst
+trigger:
+  command: /calendar
+  pattern: (maak|plan|afspraak|vergadering|event|calendar|agenda|planning|wat heb
+    ik|vandaag|morgen|week)
+permission: write
