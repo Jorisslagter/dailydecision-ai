@@ -1,0 +1,136 @@
+{
+  "agents": {
+    "main": {
+      "trust_level": "owner",
+      "permission_level": "admin",
+      "allowed_tools": null,
+      "blocked_tools": [],
+      "can_spawn_agents": [
+        "main",
+        "public",
+        "assistant",
+        "developer",
+        "guest",
+        "worker"
+      ],
+      "can_contact": null,
+      "max_iterations": 25,
+      "max_tokens_per_task": 100000
+    },
+    "assistant": {
+      "trust_level": "trusted",
+      "permission_level": "write",
+      "allowed_tools": null,
+      "blocked_tools": ["shell_exec", "restart_server", "manage_agents"],
+      "can_spawn_agents": [],
+      "can_contact": ["main"],
+      "max_iterations": 15,
+      "max_tokens_per_task": 50000
+    },
+    "developer": {
+      "trust_level": "trusted",
+      "permission_level": "execute",
+      "allowed_tools": null,
+      "blocked_tools": ["manage_agents", "restart_server"],
+      "can_spawn_agents": ["worker"],
+      "can_contact": ["main", "developer"],
+      "max_iterations": 25,
+      "max_tokens_per_task": 100000
+    },
+    "guest": {
+      "trust_level": "external",
+      "permission_level": "read",
+      "allowed_tools": ["save_memo", "relay_to_owner"],
+      "blocked_tools": [],
+      "can_spawn_agents": [],
+      "can_contact": [],
+      "max_iterations": 5,
+      "max_tokens_per_task": 10000
+    },
+    "worker": {
+      "trust_level": "trusted",
+      "permission_level": "execute",
+      "allowed_tools": ["read_file", "write_file", "list_dir", "shell_exec"],
+      "blocked_tools": [],
+      "can_spawn_agents": [],
+      "can_contact": ["main"],
+      "max_iterations": 50,
+      "max_tokens_per_task": 200000
+    },
+    "public": {
+      "trust_level": "external",
+      "permission_level": "read",
+      "allowed_tools": ["save_memo", "relay_to_owner"],
+      "blocked_tools": ["shell_exec", "write_file"],
+      "can_spawn_agents": [],
+      "can_contact": [],
+      "max_iterations": 5,
+      "max_tokens_per_task": 10000
+    },
+    "mesh": {
+      "trust_level": "trusted",
+      "permission_level": "execute",
+      "allowed_tools": null,
+      "blocked_tools": ["delegate_task", "restart_server", "manage_agents"],
+      "can_spawn_agents": [],
+      "can_contact": ["main"],
+      "max_iterations": 25,
+      "max_tokens_per_task": 100000
+    }
+  },
+  "connections": [
+    {
+      "id": "cli",
+      "adapter_type": "cli",
+      "agent": "main",
+      "enabled": true,
+      "scope": "all",
+      "permissions": {
+        "read": true,
+        "write": true,
+        "trigger": true,
+        "signal": true
+      },
+      "settings": {}
+    },
+    {
+      "id": "discord-main",
+      "adapter_type": "discord",
+      "agent": "main",
+      "enabled": true,
+      "scope": "dm",
+      "permissions": {
+        "read": true,
+        "write": true,
+        "trigger": true,
+        "signal": true
+      },
+      "settings": {
+        "credential_key": "CORTEX_DISCORD_BOT_TOKEN",
+        "owner_id": "768393988079353866"
+      }
+    },
+    {
+      "id": "whatsapp",
+      "adapter_type": "whatsapp",
+      "agent": "guest",
+      "enabled": true,
+      "scope": "dm",
+      "permissions": {
+        "read": true,
+        "write": true,
+        "trigger": true,
+        "signal": true
+      },
+      "settings": {
+        "bridge_port": 7100,
+        "bridge_dir": "bridges/whatsapp-baileys",
+        "allowed_jids": [],
+        "blocked_jids": [],
+        "allowed_group_jids": [],
+        "blocked_group_jids": [],
+        "ignore_jids": []
+      }
+    }
+  ]
+}

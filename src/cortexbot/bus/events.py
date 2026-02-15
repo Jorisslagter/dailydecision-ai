@@ -2,25 +2,40 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from cortexbot.models.types import Task
+
+if TYPE_CHECKING:
+    from cortexbot.models.agents import AgentProfile
 
 
 @dataclass
 class InboundMessage:
     """Binnenkomend bericht van gebruiker naar Cortex."""
+
     task: Task
     session_id: str = ""
+    source: str = ""  # Connection ID ("discord-main", "cli")
+    reply_to: str = ""  # Platform-specifieke bestemming (channel ID, DM ID)
+    correlation_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    agent_profile: AgentProfile | None = None
     timestamp: datetime = field(default_factory=datetime.now)
 
 
 @dataclass
 class OutboundMessage:
     """Uitgaand bericht van Cortex naar gebruiker."""
+
     content: str
     task_id: str = ""
+    source: str = ""  # Terug naar welke connection
+    reply_to: str = ""  # Platform-specifieke bestemming
+    correlation_id: str = ""
     success: bool = True
+    notification_type: str = ""  # "", "background_complete", "system_info"
     metadata: dict = field(default_factory=dict)
     timestamp: datetime = field(default_factory=datetime.now)
