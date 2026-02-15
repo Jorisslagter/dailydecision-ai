@@ -9,6 +9,7 @@ import termios
 import threading
 import tty
 import uuid
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
@@ -78,6 +79,7 @@ class ChoiceSelector:
         self._choices = choices
         self._selected = 0
         self._num_lines = len(choices)
+        self._cancelled = False
 
     @property
     def selected_index(self) -> int:
@@ -95,7 +97,7 @@ class ChoiceSelector:
         elif key == "enter":
             return "confirm"
         elif key == "escape":
-            self._selected = 0  # Stop
+            self._cancelled = True
             return "cancel"
         elif key in ("1", "2", "3", "4", "5"):
             idx = int(key) - 1
@@ -156,7 +158,7 @@ class ChoiceSelector:
         return ""
 
     def run_sync(self) -> int:
-        """Draai de interactieve selector (blocking). Returns gekozen index."""
+        """Draai de interactieve selector (blocking). Returns gekozen index, of -1 bij cancel."""
         fd = sys.stdin.fileno()
         old_settings = termios.tcgetattr(fd)
         try:
@@ -181,7 +183,7 @@ class ChoiceSelector:
             sys.stdout.write(self._SHOW_CURSOR)
             sys.stdout.flush()
 
-        return self._selected
+        return -1 if self._cancelled else self._selected
 
 
 class CLIConnectionAdapter(ConnectionAdapter):
@@ -222,7 +224,8 @@ class CLIConnectionAdapter(ConnectionAdapter):
         """Maak key bindings aan.
 
         - Shift+Tab: cycle execution mode
-        - Enter: submit als er tekst is (multiline via Escape+Enter of Alt+Enter)
+        - Enter: submit bericht
+        - Alt+Enter / Escape+Enter: newline invoegen
         """
         bindings = KeyBindings()
 
@@ -232,16 +235,15 @@ class CLIConnectionAdapter(ConnectionAdapter):
             event.app.invalidate()
 
         @bindings.add("enter")
-        def _submit_or_newline(event: Any) -> None:
-            """Enter submit het bericht. In een lege buffer doet Enter niets."""
+        def _submit(event: Any) -> None:
+            """Enter submit het bericht."""
             buf = event.current_buffer
             if buf.text.strip():
                 buf.validate_and_handle()
-            # Lege input: negeer (voorkomt lege submits)
 
         @bindings.add("escape", "enter")
-        def _insert_newline(event: Any) -> None:
-            """Escape+Enter (Alt+Enter) voegt een newline toe."""
+        def _alt_enter_newline(event: Any) -> None:
+            """Alt+Enter / Escape+Enter voegt een newline toe (fallback)."""
             event.current_buffer.insert_text("\n")
 
         return bindings
@@ -276,7 +278,7 @@ class CLIConnectionAdapter(ConnectionAdapter):
         pt_color = self._MODE_TOOLBAR_COLORS[self._mode]
         return [
             (f"bold {pt_color}", f"  {label}"),
-            ("#666666", "  shift+tab to cycle | alt+enter for newline | esc to cancel"),
+            ("#666666", "  shift+tab to cycle | shift+enter for newline | esc to cancel"),
         ]
 
     async def start(self) -> None:
@@ -407,20 +409,30 @@ class CLIConnectionAdapter(ConnectionAdapter):
             except asyncio.TimeoutError:
                 self._formatter.console.print("[red]Timeout: geen antwoord ontvangen[/red]")
 
-    async def _wait_with_escape(self) -> OutboundMessage:
-        """Wacht op het outbound antwoord, maar luister tegelijk naar Escape.
+    async def _stop_escape_listener(
+        self,
+        stop_event: threading.Event,
+        escape_task: asyncio.Task,
+    ) -> None:
+        """Stop de escape listener thread en wacht tot terminal settings hersteld zijn.
 
-        Als de gebruiker Escape indrukt, wordt de huidige taak geannuleerd
-        via cortex.request_cancel(). De verwerking stopt dan bij de
-        eerstvolgende check in de agent loop.
-
-        Achtergrondnotificaties (notification_type != "") worden subtiel
-        gerenderd en daarna wordt er doorgewacht op het echte antwoord.
+        Dit voorkomt een race condition waarbij de escape listener thread
+        de terminal settings herstelt NADAT de ChoiceSelector cbreak mode heeft gezet.
         """
-        loop = asyncio.get_event_loop()
-        stop_event = threading.Event()
+        stop_event.set()
+        # Wacht tot de escape listener thread echt klaar is (incl. terminal restore)
+        # Niet cancelen! Anders kan de thread's finally-block niet uitvoeren.
+        try:
+            await asyncio.wait_for(asyncio.shield(escape_task), timeout=0.5)
+        except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+            pass
 
-        async def _escape_listener() -> None:
+    def _start_escape_listener(self) -> tuple[threading.Event, asyncio.Task]:
+        """Start een nieuwe escape listener. Returns (stop_event, task)."""
+        stop_event = threading.Event()
+        loop = asyncio.get_event_loop()
+
+        async def _listener() -> None:
             escaped = await loop.run_in_executor(
                 None, _listen_for_escape, stop_event
             )
@@ -431,7 +443,19 @@ class CLIConnectionAdapter(ConnectionAdapter):
                     "\n  [yellow]Onderbroken (Esc)[/yellow]"
                 )
 
-        escape_task = asyncio.create_task(_escape_listener())
+        return stop_event, asyncio.create_task(_listener())
+
+    async def _wait_with_escape(self) -> OutboundMessage:
+        """Wacht op het outbound antwoord, maar luister tegelijk naar Escape.
+
+        Als de gebruiker Escape indrukt, wordt de huidige taak geannuleerd
+        via cortex.request_cancel(). De verwerking stopt dan bij de
+        eerstvolgende check in de agent loop.
+
+        Achtergrondnotificaties (notification_type != "") worden subtiel
+        gerenderd en daarna wordt er doorgewacht op het echte antwoord.
+        """
+        stop_event, escape_task = self._start_escape_listener()
 
         try:
             while True:
@@ -446,10 +470,8 @@ class CLIConnectionAdapter(ConnectionAdapter):
                 # Budget choices: interactieve keuze-UI
                 budget_choices = response.metadata.get("budget_choices")
                 if budget_choices:
-                    # Pauzeer escape listener zodat stdin vrij is voor de selector
-                    stop_event.set()
-                    escape_task.cancel()
-                    await asyncio.sleep(0.05)
+                    # Stop escape listener en wacht tot terminal hersteld is
+                    await self._stop_escape_listener(stop_event, escape_task)
 
                     self._thinking_stop()
                     # Toon de budget info tekst
@@ -462,8 +484,11 @@ class CLIConnectionAdapter(ConnectionAdapter):
                         None, selector.run_sync
                     )
 
-                    # Keuze 5 (vrije tekst): vraag om input
-                    if selected_idx == 4:
+                    if selected_idx == -1:
+                        # Escape gedrukt: gebruik "1" als default (laagste budget)
+                        choice_input = "1"
+                    elif selected_idx == 4:
+                        # Keuze 5 (vrije tekst): vraag om input
                         user_text = await asyncio.get_event_loop().run_in_executor(
                             None,
                             lambda: self._session.prompt(
@@ -476,10 +501,11 @@ class CLIConnectionAdapter(ConnectionAdapter):
                         choice_input = str(selected_idx + 1)
 
                     # Toon bevestiging
-                    chosen_label = budget_choices[selected_idx].split(" -- ")[0]
-                    self._formatter.console.print(
-                        f"  [dim]Gekozen: {chosen_label}[/dim]"
-                    )
+                    if selected_idx >= 0:
+                        chosen_label = budget_choices[selected_idx].split(" -- ")[0]
+                        self._formatter.console.print(
+                            f"  [dim]Gekozen: {chosen_label}[/dim]"
+                        )
 
                     # Stuur keuze als gewone user input
                     reply_task = Task(
@@ -496,29 +522,50 @@ class CLIConnectionAdapter(ConnectionAdapter):
                     await self._bus.publish_inbound(reply_msg)
 
                     # Herstart escape listener
-                    stop_event = threading.Event()
-
-                    async def _restart_escape_budget() -> None:
-                        escaped = await loop.run_in_executor(
-                            None, _listen_for_escape, stop_event
-                        )
-                        if escaped and self._cortex:
-                            self._cortex.request_cancel()
-                            self._thinking_stop()
-                            self._formatter.console.print(
-                                "\n  [yellow]Onderbroken (Esc)[/yellow]"
-                            )
-
-                    escape_task = asyncio.create_task(_restart_escape_budget())
+                    stop_event, escape_task = self._start_escape_listener()
                     continue
 
-                # ask_user met choices: interactief keuzemenu
+                # ask_user: interactieve input (met of zonder choices)
                 choices = response.metadata.get("choices")
+                if response.metadata.get("ask_user") and response.correlation_id and not choices:
+                    # Vrije tekst vraag: toon prompt en wacht op input
+                    await self._stop_escape_listener(stop_event, escape_task)
+
+                    self._thinking_stop()
+                    self._formatter.console.print()
+                    self._formatter.console.print(response.content)
+                    self._formatter.console.print()
+                    try:
+                        user_input = await asyncio.get_event_loop().run_in_executor(
+                            None,
+                            lambda: self._session.prompt(
+                                HTML("<b>antwoord&gt;</b> "),
+                            ),
+                        )
+                        answer = user_input.strip() if user_input.strip() else "Geen antwoord."
+
+                        reply_task = Task(
+                            id=uuid.uuid4().hex[:12],
+                            description=answer,
+                            intent="reply",
+                        )
+                        reply_msg = InboundMessage(
+                            task=reply_task,
+                            session_id=self._session_id,
+                            source=self.adapter_id,
+                            agent_profile=self.agent_profile,
+                            correlation_id=response.correlation_id,
+                        )
+                        await self._bus.publish_inbound(reply_msg)
+                    except Exception as e:
+                        logger.warning("Ask user vrije tekst mislukt: {}", e)
+
+                    stop_event, escape_task = self._start_escape_listener()
+                    continue
+
                 if response.metadata.get("ask_user") and response.correlation_id and choices:
-                    # Pauzeer escape listener zodat stdin vrij is voor de selector
-                    stop_event.set()
-                    escape_task.cancel()
-                    await asyncio.sleep(0.05)
+                    # Stop escape listener en wacht tot terminal hersteld is
+                    await self._stop_escape_listener(stop_event, escape_task)
 
                     self._thinking_stop()
                     self._formatter.console.print()
@@ -530,18 +577,23 @@ class CLIConnectionAdapter(ConnectionAdapter):
                         selected_idx = await asyncio.get_event_loop().run_in_executor(
                             None, selector.run_sync
                         )
-                        selected = choices[selected_idx]
 
-                        # Edit instructions: vraag om vrije tekst
-                        if selected.lower() == "edit instructions":
-                            self._formatter.console.print()
-                            edit_input = await asyncio.get_event_loop().run_in_executor(
-                                None,
-                                lambda: self._session.prompt(
-                                    HTML("<b>feedback&gt;</b> "),
-                                ),
-                            )
-                            selected = edit_input.strip() if edit_input.strip() else selected
+                        if selected_idx == -1:
+                            # Escape gedrukt: stuur "Stoppen" als reply
+                            selected = "Stoppen"
+                        else:
+                            selected = choices[selected_idx]
+
+                            # Edit instructions: vraag om vrije tekst
+                            if selected.lower() == "edit instructions":
+                                self._formatter.console.print()
+                                edit_input = await asyncio.get_event_loop().run_in_executor(
+                                    None,
+                                    lambda: self._session.prompt(
+                                        HTML("<b>feedback&gt;</b> "),
+                                    ),
+                                )
+                                selected = edit_input.strip() if edit_input.strip() else selected
 
                         # Toon bevestiging
                         self._formatter.console.print(
@@ -566,29 +618,13 @@ class CLIConnectionAdapter(ConnectionAdapter):
                         logger.warning("Choice selector mislukt: {}", e)
 
                     # Herstart escape listener voor de rest van de wachtperiode
-                    stop_event = threading.Event()
-
-                    async def _restart_escape() -> None:
-                        escaped = await loop.run_in_executor(
-                            None, _listen_for_escape, stop_event
-                        )
-                        if escaped and self._cortex:
-                            self._cortex.request_cancel()
-                            self._thinking_stop()
-                            self._formatter.console.print(
-                                "\n  [yellow]Onderbroken (Esc)[/yellow]"
-                            )
-
-                    escape_task = asyncio.create_task(_restart_escape())
+                    stop_event, escape_task = self._start_escape_listener()
                     continue
 
                 return response
         finally:
             # Stop de escape listener thread
-            stop_event.set()
-            escape_task.cancel()
-            # Wacht kort zodat terminal settings hersteld worden
-            await asyncio.sleep(0.05)
+            await self._stop_escape_listener(stop_event, escape_task)
 
     # Toegestane extensies voor CLI file attachments (veiligheidsfilter)
     _ALLOWED_EXTENSIONS = {
@@ -602,8 +638,19 @@ class CLIConnectionAdapter(ConnectionAdapter):
     _MAX_FILE_SIZE = 20 * 1024 * 1024  # 20MB
 
     # Regex: absoluut pad, relatief pad, of ~/pad
+    # Ondersteunt: quoted paden, backslash-escaped spaties, en gewone paden
     _FILE_PATH_RE = __import__("re").compile(
-        r"""(?:^|\s)((?:/[\w.\-]+)+|\.\.?/[\w.\-/]+|~/[\w.\-/]+)""",
+        r"""(?:^|\s)"""
+        r"""(?:"""
+        # Quoted pad (single of double quotes) -- mag spaties bevatten
+        r"""(['"])((?:/[^\n'"]+?))\1"""
+        r"""|"""
+        # Backslash-escaped pad -- /pad/naar/bestand\ met\ spaties.png
+        r"""((?:/(?:[\w.\-]+|\\[ ])+)+)"""
+        r"""|"""
+        # Unquoted pad -- geen spaties
+        r"""((?:/[\w.\-]+)+|\.\.?/[\w.\-/]+|~/[\w.\-/]+)"""
+        r""")""",
     )
 
     @staticmethod
@@ -620,8 +667,18 @@ class CLIConnectionAdapter(ConnectionAdapter):
         paths_found: list[str] = []
 
         for match in CLIConnectionAdapter._FILE_PATH_RE.finditer(text):
-            raw_path = match.group(1)
-            path = Path(raw_path).expanduser().resolve()
+            # Quoted (group 2), backslash-escaped (group 3), of unquoted (group 4)
+            raw_path = match.group(2) or match.group(3) or match.group(4)
+            if not raw_path:
+                continue
+            # raw_replace: de volledige tekst die in de input vervangen moet worden
+            # (inclusief eventuele quotes)
+            quote = match.group(1)
+            raw_replace = f"{quote}{raw_path}{quote}" if quote else raw_path
+            # Unescape backslash-spaties voor het echte bestandspad
+            clean_path = raw_path.replace("\\ ", " ")
+
+            path = Path(clean_path).expanduser().resolve()
 
             # Veiligheidscheck: bestand moet bestaan
             if not path.is_file():
@@ -661,12 +718,41 @@ class CLIConnectionAdapter(ConnectionAdapter):
                 size_bytes=size,
                 metadata={"source": "cli", "original_path": str(path)},
             ))
-            paths_found.append(raw_path)
+            paths_found.append(raw_replace)
+
+        # Fallback: als regex niets vindt, probeer de hele input als bestandspad
+        # Dit dekt het geval waar de shell backslash-escapes al verwerkt heeft
+        # en Python een pad met echte spaties ontvangt
+        if not attachments:
+            candidate = text.strip().strip("'\"")
+            if candidate.startswith(("/", "~/", "./")):
+                path = Path(candidate).expanduser().resolve()
+                if (
+                    path.is_file()
+                    and path.suffix.lower() in CLIConnectionAdapter._ALLOWED_EXTENSIONS
+                ):
+                    try:
+                        size = path.stat().st_size
+                        if 0 < size <= CLIConnectionAdapter._MAX_FILE_SIZE:
+                            raw = path.read_bytes()
+                            mime_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+                            attachments.append(Attachment(
+                                filename=path.name,
+                                content_type=mime_type,
+                                data=base64.b64encode(raw).decode(),
+                                size_bytes=size,
+                                metadata={"source": "cli", "original_path": str(path)},
+                            ))
+                            paths_found.append(text.strip())
+                    except OSError as e:
+                        logger.warning("CLI: fallback kan {} niet lezen: {}", path.name, e)
 
         # Vervang paden in tekst door beschrijvende tekst
         cleaned = text
-        for raw_path in paths_found:
-            cleaned = cleaned.replace(raw_path, f"[bijlage: {Path(raw_path).name}]")
+        for raw_replace in paths_found:
+            # Strip quotes en unescape backslash-spaties voor de bestandsnaam
+            clean_path = raw_replace.strip("'\"").replace("\\ ", " ")
+            cleaned = cleaned.replace(raw_replace, f"[bijlage: {Path(clean_path).name}]")
 
         return cleaned.strip(), attachments
 

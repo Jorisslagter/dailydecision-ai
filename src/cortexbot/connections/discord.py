@@ -395,11 +395,31 @@ class DiscordAdapter(ConnectionAdapter):
         if message.notification_type:
             content = f"*{content}*"
 
+        # Bouw Discord File objecten van attachments (base64 -> bytes)
+        discord_files: list[discord.File] = []
+        if message.attachments:
+            import base64
+            import io
+
+            for att in message.attachments:
+                if att.data:
+                    try:
+                        raw = base64.b64decode(att.data)
+                        ext = att.content_type.split("/")[-1] if att.content_type else "bin"
+                        fname = att.filename or f"attachment.{ext}"
+                        discord_files.append(discord.File(io.BytesIO(raw), filename=fname))
+                    except Exception as e:
+                        logger.warning("Kon attachment niet decoderen: {}", e)
+
         chunks = self._chunk_message(content)
 
-        for chunk in chunks:
+        for idx, chunk in enumerate(chunks):
             try:
-                await channel.send(chunk)
+                # Stuur files alleen mee bij het eerste chunk
+                if idx == 0 and discord_files:
+                    await channel.send(chunk, files=discord_files)
+                else:
+                    await channel.send(chunk)
             except discord.HTTPException as e:
                 logger.error(
                     "Fout bij verzenden naar kanaal {}: {}", message.reply_to, e

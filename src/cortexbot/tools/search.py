@@ -72,8 +72,8 @@ class GrepSearch(Tool):
 
         if not is_safe_path(str(search_dir), str(self.workspace)):
             return f"Error: pad '{path}' valt buiten de workspace"
-        if not search_dir.is_dir():
-            return f"Error: '{path}' is geen directory"
+        if not search_dir.exists():
+            return f"Error: pad '{path}' bestaat niet"
 
         max_results = min(max_results, 200)
         context_lines = min(context_lines, 5)
@@ -82,7 +82,60 @@ class GrepSearch(Tool):
         match_count = 0
         files_searched = 0
 
+        files_with_matches = 0
+
+        # Ondersteun zowel bestanden als directories
+        if search_dir.is_file():
+            # Enkel bestand: zoek er direct in
+            if search_dir.stat().st_size > _MAX_FILE_SIZE or _is_binary(search_dir):
+                return f"Error: bestand '{path}' is te groot of binair"
+            try:
+                lines = search_dir.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError as e:
+                return f"Error: kan bestand niet lezen: {e}"
+            files_searched = 1
+            rel_path = search_dir.relative_to(self.workspace)
+            for i, line in enumerate(lines):
+                if not regex.search(line):
+                    continue
+                match_count += 1
+                if files_with_matches == 0:
+                    files_with_matches = 1
+                if output_mode == "files_only":
+                    results.append(str(rel_path))
+                    break
+                elif output_mode != "count":
+                    if context_lines > 0:
+                        start = max(0, i - context_lines)
+                        end = min(len(lines), i + context_lines + 1)
+                        snippet = "\n".join(
+                            f"  {n + 1}: {lines[n]}" for n in range(start, end)
+                        )
+                        entry = f"{rel_path}:{i + 1}:\n{snippet}"
+                    else:
+                        entry = f"{rel_path}:{i + 1}: {line.rstrip()}"
+                    output_size += len(entry)
+                    if output_size > _MAX_OUTPUT_BYTES:
+                        results.append("... (output afgekapt op 20KB)")
+                        break
+                    results.append(entry)
+                    if len(results) >= max_results:
+                        results.append(f"... ({match_count}+ matches, afgekapt op {max_results})")
+                        break
+            if output_mode == "count":
+                return f"{match_count} matches in {files_searched} doorzochte bestanden"
+            if not results:
+                return f"Geen matches gevonden voor '{pattern}' ({files_searched} bestanden doorzocht)"
+            summary = self._summary(match_count, files_with_matches, files_searched, output_size)
+            return "\n".join(results) + "\n" + summary
+
+        if not search_dir.is_dir():
+            return f"Error: '{path}' is geen directory of bestand"
+
+        early_exit = False
         for dirpath, dirnames, filenames in os.walk(search_dir):
+            if early_exit:
+                break
             # Filter directories in-place
             dirnames[:] = [d for d in dirnames if not _should_skip_dir(d)]
 
@@ -111,12 +164,16 @@ class GrepSearch(Tool):
                     continue
 
                 rel_path = filepath.relative_to(self.workspace)
+                file_had_match = False
 
                 for i, line in enumerate(lines):
                     if not regex.search(line):
                         continue
 
                     match_count += 1
+                    if not file_had_match:
+                        file_had_match = True
+                        files_with_matches += 1
 
                     if output_mode == "files_only":
                         entry = str(rel_path)
@@ -142,13 +199,15 @@ class GrepSearch(Tool):
                         output_size += len(entry)
                         if output_size > _MAX_OUTPUT_BYTES:
                             results.append("... (output afgekapt op 20KB)")
-                            return "\n".join(results)
+                            early_exit = True
+                            break
 
                         results.append(entry)
 
                     if len(results) >= max_results:
                         results.append(f"... ({match_count}+ matches, afgekapt op {max_results})")
-                        return "\n".join(results)
+                        early_exit = True
+                        break
 
         if output_mode == "count":
             return f"{match_count} matches in {files_searched} doorzochte bestanden"
@@ -156,7 +215,15 @@ class GrepSearch(Tool):
         if not results:
             return f"Geen matches gevonden voor '{pattern}' ({files_searched} bestanden doorzocht)"
 
-        return "\n".join(results)
+        summary = self._summary(match_count, files_with_matches, files_searched, output_size)
+        return "\n".join(results) + "\n" + summary
+
+    @staticmethod
+    def _summary(match_count: int, files_with_matches: int, files_searched: int, output_bytes: int) -> str:
+        """Geef een samenvattingsregel voor de LLM."""
+        out_kb = output_bytes / 1024
+        max_kb = _MAX_OUTPUT_BYTES / 1024
+        return f"[grep: {match_count} matches in {files_with_matches} bestanden, {files_searched} bestanden doorzocht, output: {out_kb:.0f}KB/{max_kb:.0f}KB]"
 
     def parameters_schema(self) -> dict[str, Any]:
         return {
@@ -185,7 +252,7 @@ class GrepSearch(Tool):
                 },
                 "path": {
                     "type": "string",
-                    "description": "Subdirectory om in te zoeken (default: projectroot)",
+                    "description": "Directory of bestand om in te zoeken (default: projectroot)",
                 },
             },
             "required": ["pattern"],

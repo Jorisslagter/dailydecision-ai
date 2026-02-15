@@ -7,14 +7,14 @@ from typing import Any, Callable
 
 from loguru import logger
 
-from cortexbot.brain.subcortex import SubCortex
+from cortexbot.brain.subcortex import ROLE_CONFIG, SubCortex
 from cortexbot.models.agents import SubAgentResult
 from cortexbot.models.types import PermissionLevel
 from cortexbot.security.validation import sanitize_input
 from cortexbot.tools.base import Tool
 
 # Toegestane rollen
-VALID_ROLES = {"researcher", "coder", "reviewer", "default"}
+VALID_ROLES = {"researcher", "coder", "reviewer", "developer", "default"}
 
 # Max parallelle subagents
 MAX_PARALLEL_AGENTS = 3
@@ -98,6 +98,7 @@ class SpawnAgent(Tool):
                     "description": (
                         "De rol van de subagent. Kies 'researcher' voor onderzoek, "
                         "'coder' voor code schrijven, 'reviewer' voor code review, "
+                        "'developer' voor het bouwen van ontbrekende features/skills, "
                         "of 'default' voor algemene taken."
                     ),
                 },
@@ -174,7 +175,7 @@ class SpawnAgents(Tool):
                     "type": "array",
                     "description": (
                         "Lijst van subagent taken. Elk object heeft een 'task' (verplicht) "
-                        "en optioneel een 'role' (researcher/coder/reviewer/default)."
+                        "en optioneel een 'role' (researcher/coder/reviewer/developer/default)."
                     ),
                     "items": {
                         "type": "object",

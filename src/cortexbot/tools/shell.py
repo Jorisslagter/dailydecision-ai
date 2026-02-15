@@ -65,12 +65,19 @@ class ShellExec(Tool):
     def _select_executor(self) -> Executor:
         """Kies executor op basis van trust level. Veilig-by-default: Docker sandbox."""
         profile = self.active_agent_profile
+
+        # OWNER agent met host executor → draai op host
         if (
             profile is not None
             and profile.trust_level == TrustLevel.OWNER
             and self.host_executor is not None
         ):
             logger.debug("Host executor geselecteerd voor OWNER agent '{}'", profile.name)
+            return self.host_executor
+
+        # CLI modus: geen profiel = OWNER (directe terminal toegang)
+        if profile is None and self.host_executor is not None:
+            logger.debug("Host executor geselecteerd voor CLI modus (geen profiel = OWNER)")
             return self.host_executor
 
         logger.debug(

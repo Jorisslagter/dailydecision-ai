@@ -300,7 +300,7 @@ class ConnectionManager:
         # Sync query via de onderliggende sqlite connection
         import sqlite3
         try:
-            conn = sqlite3.connect(str(self._db.db_path))
+            conn = sqlite3.connect(str(self._db.db_path), timeout=10)
             conn.row_factory = sqlite3.Row
             cursor = conn.execute(
                 "SELECT * FROM contacts WHERE platform_id = ? AND platform = ?",
@@ -340,7 +340,7 @@ class ConnectionManager:
 
         import sqlite3
         try:
-            conn = sqlite3.connect(str(self._db.db_path))
+            conn = sqlite3.connect(str(self._db.db_path), timeout=10)
             # Check of contact al bestaat
             cursor = conn.execute(
                 "SELECT id FROM contacts WHERE platform_id = ? AND platform = ?",
@@ -434,8 +434,22 @@ async def _setup_core(
         network_mode=settings.sandbox_network_mode,
     )
 
+    # Bouw extra_env voor HostExecutor vanuit passthrough lijst
+    # Keys worden eerst uit os.environ gezocht, daarna uit de .env file
+    from dotenv import dotenv_values
+    _dotenv_vals = dotenv_values(".env")
+    passthrough_env = {}
+    for k in settings.host_env_passthrough:
+        v = os.environ.get(k) or _dotenv_vals.get(k)
+        if v:
+            passthrough_env[k] = v
+
     host_executor = (
-        HostExecutor(workspace, timeout=settings.host_execution_timeout)
+        HostExecutor(
+            workspace,
+            timeout=settings.host_execution_timeout,
+            extra_env=passthrough_env or None,
+        )
         if settings.host_execution_enabled
         else None
     )
@@ -473,9 +487,10 @@ async def _setup_core(
         tools.register(CancelShutdown())
 
     # Cross-connection messaging
-    from cortexbot.tools.messaging import RelayToOwner, SaveMemo, SendMessage
+    from cortexbot.tools.messaging import AttachFile, RelayToOwner, SaveMemo, SendMessage
     send_msg = SendMessage(bus, db=db)
     tools.register(send_msg)
+    tools.register(AttachFile())
 
     # SaveMemo tool (receptionist memo systeem)
     save_memo = SaveMemo(bus, db, settings.connections_config_path)
@@ -682,8 +697,14 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
             max_wait_seconds=settings.debounce_max_wait_seconds,
         )
 
-        task = parser.parse(message)
+        # Detecteer bestandspaden als bijlagen (screenshots, afbeeldingen, etc.)
+        from cortexbot.connections.cli import CLIConnectionAdapter
+        cleaned_message, file_attachments = CLIConnectionAdapter._extract_file_attachments(message)
+        task = parser.parse(cleaned_message or message)
+        task.attachments.extend(file_attachments)
+
         from cortexbot.bus.events import InboundMessage
+        from cortexbot.models.types import Task
         import uuid
         session_id = f"new-{uuid.uuid4().hex[:8]}" if new_session else ""
         msg = InboundMessage(task=task, source="cli", session_id=session_id)
@@ -692,8 +713,68 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
 
         dispatch_task = asyncio.create_task(bus.dispatch_inbound())
         try:
-            response = await bus.get_outbound(timeout=300, adapter_id="cli")
-            formatter.format_response(response)
+            # Loop om ask_user outbound te verwerken (plan approval, vragen)
+            # voordat het echte antwoord binnenkomt.
+            while True:
+                response = await bus.get_outbound(timeout=300, adapter_id="cli")
+
+                # Notificaties: toon en ga door
+                if response.notification_type:
+                    formatter.print_notification(response)
+                    continue
+
+                # ask_user met choices: interactieve keuze via ChoiceSelector
+                choices = response.metadata.get("choices")
+                if response.metadata.get("ask_user") and response.correlation_id and choices:
+                    from cortexbot.connections.cli import ChoiceSelector
+
+                    formatter.stop_thinking()
+                    console.print()
+                    console.print(response.content)
+                    console.print()
+
+                    selector = ChoiceSelector(choices)
+                    selected_idx = await asyncio.get_event_loop().run_in_executor(
+                        None, selector.run_sync
+                    )
+                    selected = choices[max(selected_idx, 0)]
+                    console.print(f"  [dim]Gekozen: {selected}[/dim]")
+
+                    reply_task = Task(id=uuid.uuid4().hex[:12], description=selected, intent="reply")
+                    reply_msg = InboundMessage(
+                        task=reply_task, session_id=session_id,
+                        source="cli", correlation_id=response.correlation_id,
+                    )
+                    await bus.publish_inbound(reply_msg)
+                    continue
+
+                # ask_user vrije tekst: toon vraag en wacht op input
+                if response.metadata.get("ask_user") and response.correlation_id and not choices:
+                    from prompt_toolkit import PromptSession as _PS
+                    from prompt_toolkit.formatted_text import HTML as _HTML
+
+                    formatter.stop_thinking()
+                    console.print()
+                    console.print(response.content)
+                    console.print()
+
+                    _ps = _PS()
+                    user_input = await asyncio.get_event_loop().run_in_executor(
+                        None, lambda: _ps.prompt(_HTML("<b>antwoord&gt;</b> "))
+                    )
+                    answer = user_input.strip() if user_input.strip() else "Geen antwoord."
+
+                    reply_task = Task(id=uuid.uuid4().hex[:12], description=answer, intent="reply")
+                    reply_msg = InboundMessage(
+                        task=reply_task, session_id=session_id,
+                        source="cli", correlation_id=response.correlation_id,
+                    )
+                    await bus.publish_inbound(reply_msg)
+                    continue
+
+                # Normaal antwoord: toon en stop
+                formatter.format_response(response)
+                break
         except asyncio.TimeoutError:
             console.print("[red]Timeout: geen antwoord ontvangen[/red]")
         finally:
@@ -1315,10 +1396,14 @@ async def _run_serve() -> None:
                     bus.get_outbound(adapter_id="hypothalamus"),
                     timeout=300,
                 )
+                # Trek consultation tokens af: die tellen niet mee voor het purpose budget
+                total_tokens = response.metadata.get("tokens", 0)
+                consult_tokens = response.metadata.get("consultation_tokens", 0)
+                purpose_tokens = max(0, total_tokens - consult_tokens)
                 await hypothalamus.record_result(
                     purpose_id,
                     success=response.success,
-                    tokens_used=response.metadata.get("tokens", 0),
+                    tokens_used=purpose_tokens,
                     response_preview=response.content[:500],
                     task_id=response.task_id,
                 )
@@ -1636,6 +1721,26 @@ async def _run_serve() -> None:
             _exec_restart()
 
 
+def _handle_db_error(e: Exception) -> None:
+    """Toon database error met hulpinfo over blokkerende processen."""
+    import subprocess
+    console.print(f"\n[bold red]Database error:[/bold red] {e}\n")
+    try:
+        result = subprocess.run(
+            ["lsof", str(settings.db_path)],
+            capture_output=True, text=True, timeout=3,
+        )
+        if result.stdout.strip():
+            console.print("[dim]Processen die de database vasthouden:[/dim]")
+            for line in result.stdout.strip().split("\n")[1:]:
+                parts = line.split()
+                if len(parts) >= 2:
+                    console.print(f"  PID [bold]{parts[1]}[/bold]  {parts[0]}")
+            console.print(f"\n[dim]Gebruik: kill <PID> om het proces te stoppen[/dim]\n")
+    except Exception:
+        console.print(f"[dim]Check handmatig: lsof {settings.db_path}[/dim]\n")
+
+
 @app.command()
 def chat(
     message: str = typer.Argument(None, help="Optioneel: enkel bericht (geen REPL)"),
@@ -1652,7 +1757,13 @@ def chat(
         )
         raise typer.Exit(1)
 
-    asyncio.run(_run_chat(message, rebirth=rebirth, new_session=new_session))
+    try:
+        asyncio.run(_run_chat(message, rebirth=rebirth, new_session=new_session))
+    except Exception as e:
+        if "database" in str(e).lower() or "OperationalError" in type(e).__name__:
+            _handle_db_error(e)
+            raise typer.Exit(1)
+        raise
 
 
 @app.command()
@@ -1674,6 +1785,11 @@ def serve() -> None:
         import subprocess
         subprocess.run(["stty", "sane"], stderr=subprocess.DEVNULL)
         console.print("\n[dim]CortexBot gestopt.[/dim]")
+    except Exception as e:
+        if "database" in str(e).lower() or "OperationalError" in type(e).__name__:
+            _handle_db_error(e)
+            raise typer.Exit(1)
+        raise
 
 
 @app.command()

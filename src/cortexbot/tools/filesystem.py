@@ -90,15 +90,22 @@ def _is_protected(path: Path, workspace: Path, patterns: list[str]) -> bool:
     return any(rel_str == p or rel_str.startswith(p + "/") for p in patterns)
 
 
+_MAX_READ_LIMIT = 500  # Max regels per read_file call
+_MAX_READ_CHARS = 50_000  # Hard cap op output grootte
+
+
 class ReadFile(Tool):
     name = "read_file"
-    description = "Lees de inhoud van een bestand binnen het project (inclusief broncode)"
+    description = (
+        "Lees de inhoud van een bestand binnen het project (inclusief broncode). "
+        "Gebruik offset en limit om specifieke regels te lezen bij grote bestanden."
+    )
     required_permission = PermissionLevel.READ
 
     def __init__(self, workspace: Path) -> None:
         self.workspace = workspace
 
-    async def execute(self, path: str = "", **kwargs: Any) -> str:
+    async def execute(self, path: str = "", offset: int = 0, limit: int = 0, **kwargs: Any) -> str:
         if not path:
             return "Error: pad is vereist"
         if not is_safe_path(path, str(self.workspace)):
@@ -117,11 +124,50 @@ class ReadFile(Tool):
         if target.name == ".env":
             return "Error: .env is beschermd (bevat secrets)"
 
+        # Validatie: offset en limit moeten niet-negatief zijn
+        offset = max(0, int(offset))
+        limit = max(0, int(limit))
+        if limit > _MAX_READ_LIMIT:
+            limit = _MAX_READ_LIMIT
+        # limit=0 betekent: lees alles (geen beperking)
+
         try:
-            content = target.read_text(encoding="utf-8", errors="replace")
-            if len(content) > 50_000:
-                content = content[:50_000] + "\n... (afgekapt na 50K tekens)"
-            return content
+            total_lines = 0
+            selected: list[str] = []
+            output_chars = 0
+            truncated = False
+
+            with open(target, encoding="utf-8", errors="replace") as f:
+                for i, line in enumerate(f):
+                    total_lines = i + 1
+                    # Check of deze regel in het gewenste bereik valt
+                    if i < offset:
+                        continue
+                    if limit > 0 and i >= offset + limit:
+                        # We moeten nog doortellen voor total_lines
+                        continue
+                    # Hard cap op totale output grootte
+                    output_chars += len(line)
+                    if output_chars > _MAX_READ_CHARS:
+                        truncated = True
+                        # Stop met toevoegen maar tel door
+                        continue
+                    selected.append(f"{i + 1}: {line.rstrip()}")
+
+            # Metadata header
+            if limit > 0 or offset > 0:
+                end_line = min(offset + (limit or total_lines), total_lines)
+                header = f"[bestand: {total_lines} regels totaal, toon regels {offset + 1}-{end_line}]"
+            else:
+                header = f"[bestand: {total_lines} regels totaal]"
+
+            if truncated:
+                header += " (afgekapt na 50K tekens)"
+
+            if not selected:
+                return f"{header}\n(geen regels in dit bereik)"
+
+            return header + "\n" + "\n".join(selected)
         except OSError as e:
             return f"Error bij lezen: {e}"
 
@@ -132,7 +178,15 @@ class ReadFile(Tool):
                 "path": {
                     "type": "string",
                     "description": "Pad naar het bestand (relatief aan projectroot of absoluut)",
-                }
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "Start bij regelnummer (0-indexed, default: 0 = begin van bestand)",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": f"Aantal regels om te lezen (default: 0 = alles, max: {_MAX_READ_LIMIT})",
+                },
             },
             "required": ["path"],
         }
