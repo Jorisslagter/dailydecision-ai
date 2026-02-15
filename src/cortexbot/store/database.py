@@ -236,6 +236,42 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
         "ALTER TABLE contacts_new RENAME TO contacts",
         "CREATE INDEX IF NOT EXISTS idx_contacts_platform ON contacts(platform_id, platform)",
     ]),
+    (11, [
+        # Memos tabel voor intake receptionist systeem
+        """CREATE TABLE IF NOT EXISTS memos (
+            id TEXT PRIMARY KEY,
+            contact_id TEXT,
+            sender_platform_id TEXT NOT NULL,
+            sender_platform TEXT NOT NULL,
+            sender_name TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            body TEXT NOT NULL,
+            urgency TEXT DEFAULT 'normal' CHECK(urgency IN ('low', 'normal', 'high', 'urgent')),
+            status TEXT DEFAULT 'notified' CHECK(status IN ('notified', 'seen', 'snoozed', 'acted', 'expired')),
+            source_channel TEXT NOT NULL,
+            created_at TEXT DEFAULT (datetime('now')),
+            notified_at TEXT DEFAULT (datetime('now')),
+            seen_at TEXT,
+            snoozed_until TEXT,
+            acted_at TEXT,
+            reminder_count INTEGER DEFAULT 0,
+            metadata TEXT DEFAULT '{}'
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_memos_status ON memos(status, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_memos_contact ON memos(contact_id)",
+        # Contact verificatie velden (DOB wordt gehasht opgeslagen)
+        "ALTER TABLE contacts ADD COLUMN dob_hash TEXT DEFAULT NULL",
+        "ALTER TABLE contacts ADD COLUMN dob_salt TEXT DEFAULT NULL",
+        "ALTER TABLE contacts ADD COLUMN verified INTEGER DEFAULT 0",
+        "ALTER TABLE contacts ADD COLUMN last_verified_at TEXT DEFAULT NULL",
+    ]),
+    (12, [
+        # Fix opgeblazen token_count: herbereken op basis van content lengte / 4
+        """UPDATE conversation_history
+           SET token_count = MAX(1, LENGTH(content) / 4)
+           WHERE role = 'assistant'
+             AND token_count > LENGTH(content) / 2""",
+    ]),
 ]
 
 

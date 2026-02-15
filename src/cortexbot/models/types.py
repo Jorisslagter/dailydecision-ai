@@ -38,6 +38,19 @@ class PermissionLevel(str, Enum):
     ADMIN = "admin"
 
 
+class ExecutionMode(str, Enum):
+    """CLI mode die bepaalt hoe taken verwerkt worden."""
+    AUTO = "auto"
+    PLAN = "plan"
+    CHAT = "chat"
+
+    def next(self) -> ExecutionMode:
+        """Cycle naar de volgende mode."""
+        modes = list(ExecutionMode)
+        idx = modes.index(self)
+        return modes[(idx + 1) % len(modes)]
+
+
 # --- Dataclasses ---
 
 
@@ -84,6 +97,7 @@ class LLMResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     model: str = ""
     tokens_used: int = 0
+    cost_usd: float = 0.0
     finish_reason: str = ""
 
 
@@ -106,8 +120,10 @@ class CycleResult:
     tier: str = ""
     risk_level: str = ""
     tokens_used: int = 0
+    cost_usd: float = 0.0
     iterations: int = 0
     duration_ms: int = 0
+    errors: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -120,26 +136,100 @@ class PermissionRequest:
 
 @dataclass
 class BudgetState:
+    # Token limieten (0 = uitgeschakeld)
     daily_limit: int = 500_000
     daily_used: int = 0
     task_limit: int = 100_000
     task_used: int = 0
 
+    # Monetaire limieten in USD (0.0 = uitgeschakeld)
+    daily_cost_limit: float = 0.0
+    daily_cost_used: float = 0.0
+    task_cost_limit: float = 0.0
+    task_cost_used: float = 0.0
+
     @property
     def daily_remaining(self) -> int:
-        return max(0, self.daily_limit - self.daily_used)
+        return max(0, self.daily_limit - self.daily_used) if self.daily_limit > 0 else 999_999_999
 
     @property
     def task_remaining(self) -> int:
-        return max(0, self.task_limit - self.task_used)
+        return max(0, self.task_limit - self.task_used) if self.task_limit > 0 else 999_999_999
+
+    @property
+    def daily_cost_remaining(self) -> float:
+        return max(0.0, self.daily_cost_limit - self.daily_cost_used) if self.daily_cost_limit > 0 else float("inf")
+
+    @property
+    def task_cost_remaining(self) -> float:
+        return max(0.0, self.task_cost_limit - self.task_cost_used) if self.task_cost_limit > 0 else float("inf")
 
     @property
     def effective_remaining(self) -> int:
         return min(self.daily_remaining, self.task_remaining)
 
-    def can_afford(self, tokens: int) -> bool:
-        return tokens <= self.effective_remaining
+    @property
+    def cost_exhausted(self) -> bool:
+        """True als een actief cost limiet is overschreden."""
+        if self.daily_cost_limit > 0 and self.daily_cost_used >= self.daily_cost_limit:
+            return True
+        if self.task_cost_limit > 0 and self.task_cost_used >= self.task_cost_limit:
+            return True
+        return False
 
-    def consume(self, tokens: int) -> None:
+    @property
+    def cost_budget_pct(self) -> float:
+        """Percentage resterend van het strengste actieve cost limiet (0.0 - 1.0)."""
+        ratios: list[float] = []
+        if self.daily_cost_limit > 0:
+            ratios.append(self.daily_cost_remaining / self.daily_cost_limit)
+        if self.task_cost_limit > 0:
+            ratios.append(self.task_cost_remaining / self.task_cost_limit)
+        return min(ratios) if ratios else 1.0
+
+    def can_afford(self, tokens: int) -> bool:
+        if self.cost_exhausted:
+            return False
+        if self.daily_limit > 0 or self.task_limit > 0:
+            return tokens <= self.effective_remaining
+        return True
+
+    def consume(self, tokens: int, cost_usd: float = 0.0) -> None:
         self.daily_used += tokens
         self.task_used += tokens
+        self.daily_cost_used += cost_usd
+        self.task_cost_used += cost_usd
+
+
+@dataclass
+class Insight:
+    """Een geleerde les uit eerdere taakuitvoeringen."""
+    content: str
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    category: str = "general"
+    source_task_id: str = ""
+    importance: float = 0.5
+    access_count: int = 0
+    applied_count: int = 0
+    created_at: datetime = field(default_factory=datetime.now)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class Feedback:
+    """Gebruikersfeedback op een taakresultaat."""
+    task_id: str
+    rating: int = 0  # -1 (slecht), 0 (neutraal), 1 (goed)
+    comment: str = ""
+    session_id: str = ""
+    created_at: datetime = field(default_factory=datetime.now)
+
+
+@dataclass
+class ResolvedMention:
+    """Een geresolvede @mention uit een bericht."""
+    raw: str           # "@contact:joris"
+    mention_type: str  # "contact", "agent", "memory"
+    key: str           # "joris"
+    resolved: str      # "Joris Slagter (developer, Discord)"
+    metadata: dict[str, Any] = field(default_factory=dict)

@@ -34,15 +34,64 @@ class ExtensionContext:
 
     async def insert_db(self, table: str, data: dict[str, Any]) -> None:
         """Insert in database -- alleen ext_{id}_* en audit_log tabellen."""
+        self._validate_table_access(table)
+        if not self._db:
+            raise RuntimeError("Geen database beschikbaar")
+        await self._db.insert(table, data)
+
+    async def delete_db(
+        self, table: str, where: str, params: tuple[Any, ...] = ()
+    ) -> None:
+        """Delete rijen uit database -- alleen ext_{id}_* tabellen."""
+        if not where:
+            raise ValueError("WHERE clause is verplicht voor delete_db (voorkomt full table delete)")
+        self._validate_table_access(table)
+        if not self._db:
+            raise RuntimeError("Geen database beschikbaar")
+        await self._db.execute(f"DELETE FROM {table} WHERE {where}", params)
+
+    async def execute_db(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        """Voer een enkele SQL query uit -- alleen op ext_{id}_* tabellen.
+
+        Retourneert rijen bij SELECT, lege lijst bij schrijf-operaties.
+        Meerdere statements (;) zijn niet toegestaan.
+        """
+        # Blokkeer meerdere statements
+        stripped = sql.strip().rstrip(";")
+        if ";" in stripped:
+            raise PermissionError("Meerdere SQL statements zijn niet toegestaan in execute_db")
+
+        # Valideer dat de query ext_{id}_* tabellen betreft
+        allowed_prefix = f"ext_{self.extension_id}_"
+        sql_upper = sql.upper()
+        # Sta audit_log toe voor INSERT, alle andere mutaties alleen ext_ prefix
+        is_read = sql_upper.lstrip().startswith("SELECT")
+        if not is_read:
+            # Zoek tabelnaam in SQL (INSERT INTO x, UPDATE x, DELETE FROM x, CREATE TABLE x)
+            if "AUDIT_LOG" not in sql_upper and allowed_prefix.upper() not in sql_upper:
+                raise PermissionError(
+                    f"Extension '{self.extension_id}' mag alleen ext_{self.extension_id}_* "
+                    f"tabellen muteren of audit_log."
+                )
+        if not self._db:
+            raise RuntimeError("Geen database beschikbaar")
+
+        if is_read:
+            cursor = await self._db.db.execute(sql, params)
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]
+        else:
+            await self._db.execute(sql, params)
+            return []
+
+    def _validate_table_access(self, table: str) -> None:
+        """Valideer dat een tabel toegankelijk is voor deze extension."""
         allowed_prefix = f"ext_{self.extension_id}_"
         if table != "audit_log" and not table.startswith(allowed_prefix):
             raise PermissionError(
                 f"Extension '{self.extension_id}' mag niet schrijven naar tabel '{table}'. "
                 f"Gebruik tabellen met prefix '{allowed_prefix}' of 'audit_log'."
             )
-        if not self._db:
-            raise RuntimeError("Geen database beschikbaar")
-        await self._db.insert(table, data)
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         """Lees een setting (read-only)."""

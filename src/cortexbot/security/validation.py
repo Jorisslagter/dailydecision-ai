@@ -52,11 +52,29 @@ def validate_tool_arguments(arguments: dict) -> list[str]:
 
 
 def is_safe_path(path: str, workspace: str) -> bool:
-    """Check of een pad binnen de workspace valt."""
+    """Check of een pad binnen de workspace valt, inclusief symlink detectie."""
     from pathlib import Path
     try:
-        resolved = Path(path).resolve()
+        target = Path(path)
         workspace_resolved = Path(workspace).resolve()
-        return str(resolved).startswith(str(workspace_resolved))
+
+        # Relatieve paden resolven ten opzichte van workspace, niet cwd
+        if not target.is_absolute():
+            target = workspace_resolved / target
+
+        resolved = target.resolve()
+        if not str(resolved).startswith(str(workspace_resolved)):
+            return False
+
+        # Extra check: detecteer symlinks die naar buiten wijzen
+        current = Path(resolved.anchor)
+        for part in target.parts[1:]:
+            current = current / part
+            if current.exists() and current.is_symlink():
+                link_target = current.resolve()
+                if not str(link_target).startswith(str(workspace_resolved)):
+                    return False
+
+        return True
     except (ValueError, OSError):
         return False
