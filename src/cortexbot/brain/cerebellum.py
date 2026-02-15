@@ -203,15 +203,66 @@ class Cerebellum:
             return None
 
     async def get_relevant_insights(self, task_description: str, limit: int = 3) -> list[Insight]:
-        """Haal relevante insights op voor een nieuwe taak.
+        """Haal relevante insights op via embedding-based cosine similarity.
 
-        Zoekt op keywords uit de taakbeschrijving, gesorteerd op importance en access_count.
+        Genereert een embedding voor de taakbeschrijving en vergelijkt met
+        opgeslagen insight embeddings. Valt terug op keyword matching als
+        de embedding API niet beschikbaar is.
         """
+        task_description = task_description[:500].strip()
+        if not task_description:
+            return []
+
+        # Probeer embedding-based retrieval
+        task_embedding = await self._llm.embed(task_description)
+        if task_embedding is not None:
+            insights = await self._get_insights_by_embedding(task_embedding, limit)
+            if insights:
+                return insights
+
+        # Fallback: keyword matching (als embed() None retourneert of geen resultaten)
+        return await self._get_insights_by_keywords(task_description, limit)
+
+    async def _get_insights_by_embedding(
+        self, task_embedding: list[float], limit: int,
+    ) -> list[Insight]:
+        """Haal insights op via cosine similarity met task embedding."""
+        rows = await self._db.query(
+            "insights",
+            where="embedding IS NOT NULL",
+            order_by="created_at DESC",
+            limit=200,
+        )
+        if not rows:
+            return []
+
+        # Score: similarity * importance
+        scored: list[tuple[float, dict]] = []
+        for row in rows:
+            emb = _unpack_embedding(row["embedding"])
+            similarity = _cosine_similarity(task_embedding, emb)
+            if similarity > 0.3:
+                score = similarity * row["importance"]
+                scored.append((score, row))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+
+        insights = []
+        for _score, row in scored[:limit]:
+            insights.append(self._row_to_insight(row))
+            await self._db.execute(
+                "UPDATE insights SET access_count = access_count + 1, "
+                "last_accessed = datetime('now') WHERE id = ?",
+                (row["id"],),
+            )
+        return insights
+
+    async def _get_insights_by_keywords(self, task_description: str, limit: int) -> list[Insight]:
+        """Fallback: keyword-based insight retrieval."""
         keywords = task_description.lower().split()
         if not keywords:
             return []
 
-        # Zoek insights die matchen op keywords
         conditions = " OR ".join("LOWER(content) LIKE ?" for _ in keywords[:5])
         params = tuple(f"%{kw}%" for kw in keywords[:5])
 
@@ -224,7 +275,6 @@ class Cerebellum:
         )
 
         if not rows:
-            # Fallback: haal meest recente high-importance insights
             rows = await self._db.query(
                 "insights",
                 where="importance >= 0.6",
@@ -234,23 +284,50 @@ class Cerebellum:
 
         insights = []
         for row in rows:
-            insights.append(Insight(
-                id=row["id"],
-                content=row["content"],
-                category=row["category"],
-                source_task_id=row.get("source_task_id", ""),
-                importance=row["importance"],
-                access_count=row["access_count"],
-                applied_count=row.get("applied_count", 0),
-            ))
-            # Update access count
+            insights.append(self._row_to_insight(row))
             await self._db.execute(
                 "UPDATE insights SET access_count = access_count + 1, "
                 "last_accessed = datetime('now') WHERE id = ?",
                 (row["id"],),
             )
-
         return insights
+
+    @staticmethod
+    def _row_to_insight(row: dict) -> Insight:
+        """Converteer een database row naar een Insight object."""
+        return Insight(
+            id=row["id"],
+            content=row["content"],
+            category=row["category"],
+            source_task_id=row.get("source_task_id", ""),
+            importance=row["importance"],
+            access_count=row["access_count"],
+            applied_count=row.get("applied_count", 0),
+        )
+
+    async def update_applied(self, insight_ids: list[str], success: bool) -> None:
+        """Update applied_count en importance voor geïnjecteerde insights.
+
+        Bij succes: increment applied_count, boost importance (+0.02, max 0.95).
+        Bij falen: decay importance (-0.01, min 0.1).
+        """
+        if not insight_ids:
+            return
+        for iid in insight_ids:
+            if success:
+                await self._db.execute(
+                    "UPDATE insights SET applied_count = applied_count + 1, "
+                    "importance = MIN(0.95, importance + 0.02) "
+                    "WHERE id = ?",
+                    (iid,),
+                )
+            else:
+                await self._db.execute(
+                    "UPDATE insights SET "
+                    "importance = MAX(0.1, importance - 0.01) "
+                    "WHERE id = ?",
+                    (iid,),
+                )
 
     async def record_feedback(self, task_id: str, rating: int, comment: str = "", session_id: str = "") -> None:
         """Sla gebruikersfeedback op voor een taak."""

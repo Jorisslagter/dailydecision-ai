@@ -36,6 +36,12 @@ _DANGEROUS_PATHS = [
     "C:\\Windows", "C:\\System32",
 ]
 
+# Veilige paden die niet geblokkeerd moeten worden (bijv. /dev/null in shell redirects)
+_SAFE_PATH_EXCEPTIONS = [
+    "/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr",
+    "/dev/fd/",  # file descriptors
+]
+
 # Gevaarlijke tool argumenten
 _DANGEROUS_TOOL_ARGS = {
     "shell_exec": [
@@ -47,6 +53,37 @@ _DANGEROUS_TOOL_ARGS = {
     "write_file": [
         re.compile(r"(?:/etc/|/usr/|~/.ssh/)", re.I),
     ],
+    "edit_file": [
+        re.compile(r"(?:/etc/|/usr/|~/.ssh/)", re.I),
+    ],
+    "web_fetch": [
+        re.compile(r"(?:file://|ftp://|data:)", re.I),
+        re.compile(r"(?:127\.0\.0\.1|localhost|0\.0\.0\.0|::1)", re.I),
+    ],
+}
+
+
+# Argumenten die daadwerkelijk paden bevatten (de rest is content/data).
+# shell_exec 'command' wordt apart gecheckt via _DANGEROUS_TOOL_ARGS.
+_PATH_ARGUMENTS: dict[str, set[str]] = {
+    "read_file": {"path"},
+    "write_file": {"path"},
+    "edit_file": {"path"},
+    "list_dir": {"path"},
+    "grep_search": {"path"},
+    "glob_find": {"path", "pattern"},
+    "shell_exec": {"command"},
+    "web_fetch": set(),        # geen pad-argumenten, SSRF check via _DANGEROUS_TOOL_ARGS
+    "web_search": set(),
+    "ask_user": set(),
+    "send_message": set(),
+    "manage_agents": set(),
+    "manage_contacts": set(),
+    "manage_session": set(),
+    "manage_purposes": set(),
+    "manage_skills": set(),
+    "spawn_agent": set(),
+    "restart_server": set(),
 }
 
 
@@ -94,11 +131,22 @@ class Amygdala:
         """Beoordeel het risico van een specifieke tool call."""
         reasons: list[str] = []
 
-        # Check gevaarlijke paden in argumenten
-        for key, value in tool_call.arguments.items():
+        # Check gevaarlijke paden alleen in pad-gerelateerde argumenten
+        path_keys = _PATH_ARGUMENTS.get(tool_call.name)
+        if path_keys is None:
+            # Onbekende tool: check alleen keys die op een pad lijken
+            path_keys = {
+                k for k in tool_call.arguments
+                if k.endswith(("path", "file", "dir", "directory"))
+            }
+
+        for key in path_keys:
+            value = tool_call.arguments.get(key)
             if isinstance(value, str):
                 for dangerous_path in _DANGEROUS_PATHS:
                     if dangerous_path in value:
+                        if any(safe in value for safe in _SAFE_PATH_EXCEPTIONS):
+                            continue
                         reasons.append(f"Gevaarlijk pad: {dangerous_path}")
                         return RiskAssessment(RiskLevel.CRITICAL, reasons, blocked=True)
 
@@ -112,8 +160,12 @@ class Amygdala:
                         return RiskAssessment(RiskLevel.HIGH, reasons)
 
         # Write tools zijn medium risk
-        if tool_call.name in ("write_file", "shell_exec"):
+        if tool_call.name in ("write_file", "edit_file", "shell_exec"):
             return RiskAssessment(RiskLevel.MEDIUM, ["Schrijf/exec operatie"])
+
+        # Web fetch is low-medium risk (externe content)
+        if tool_call.name == "web_fetch":
+            return RiskAssessment(RiskLevel.LOW, ["Externe URL ophalen"])
 
         return RiskAssessment(RiskLevel.LOW, [])
 

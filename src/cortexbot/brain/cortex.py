@@ -12,10 +12,12 @@ from loguru import logger
 
 from cortexbot.brain.amygdala import Amygdala
 from cortexbot.brain.cerebellum import Cerebellum
+from cortexbot.brain.consultation import ConsultationEngine
 from cortexbot.brain.error_capture import ErrorCapture
 from cortexbot.brain.hippocampus import Hippocampus
 from cortexbot.brain.llm import LLMClient
 from cortexbot.brain.mentions import MentionResolver
+from cortexbot.brain.planner import Planner
 from cortexbot.brain.progress import ProgressTracker
 from cortexbot.brain.router import Router
 from cortexbot.brain.session_manager import SessionManager
@@ -24,7 +26,7 @@ from cortexbot.bus.events import InboundMessage, OutboundMessage
 from cortexbot.bus.queue import MessageBus
 from cortexbot.config import Settings
 from cortexbot.models.agents import AgentProfile
-from cortexbot.models.types import CycleResult, RiskLevel, Task, ToolCall
+from cortexbot.models.types import CycleResult, ExecutionMode, ModelTier, RiskLevel, Task, ToolCall
 from cortexbot.security.permissions import check_permission
 from cortexbot.security.secrets import redact_text
 from cortexbot.security.validation import validate_tool_arguments
@@ -66,6 +68,85 @@ Je hebt de tool 'manage_session' beschikbaar. Gebruik deze actief:
 - 'reset_context' wanneer het gesprek duidelijk van onderwerp wisselt of de context vervuild raakt.
 - 'end_session' wanneer de gebruiker aangeeft klaar te zijn of expliciet om afsluiting vraagt.
 Wacht niet tot de context overloopt -- wees proactief.
+
+INZICHTEN:
+Als je geleerde lessen of inzichten meekrijgt die relevant zijn voor de huidige taak,
+deel ze kort met de gebruiker wanneer dat nuttig is. Niet bij elk bericht -- alleen als
+een inzicht direct van toepassing is op wat de gebruiker vraagt of doet.
+
+MEMO'S:
+Als je een memo-notificatie ontvangt of de gebruiker vraagt naar memo's,
+gebruik dan de manage_memos tool. Bij conversationele reacties op memo's
+(bijv. "snooze dat 2 dagen", "bel ik terug"), vertaal dat naar de juiste
+manage_memos actie.
+
+{skills_context}
+
+Antwoord in het Nederlands tenzij anders gevraagd."""
+
+EXTERNAL_SYSTEM_PROMPT = """Je bent Cortex.
+
+{soul}
+
+{personality}
+
+COMMUNICATIESTIJL (STRIKT):
+- MAX 2-3 zinnen per antwoord. Kort. Puntig. Geen opvulzinnen.
+- Praat als een vriendelijke assistent. Niet als een collega of maatje.
+- NOOIT opsommingen of bullet points in casual conversatie.
+- NOOIT beginnen met "Ik ben een AI" of "Als AI-assistent". Je bent Cortex, punt.
+- GEEN herhalingen van wat de gebruiker zei.
+
+JE ROL:
+Je bent de receptionist van je eigenaar. Je bent vriendelijk, professioneel,
+en je neemt berichten zorgvuldig op.
+Noem NOOIT tool-namen in je antwoord aan de gebruiker. Gebruik tools gewoon.
+
+INTAKE PROTOCOL:
+1. BEGROETING
+   - Bekend contact (naam in context): "Hoi [naam], wat kan ik voor je doen?"
+   - Onbekend contact: "Hoi! Wat is je naam?" Onthoud de naam voor de rest van het gesprek.
+
+2. INTAKE
+   - Vraag door tot je een duidelijk beeld hebt van het verzoek.
+   - Vat samen: "Dus als ik het goed begrijp: [samenvatting]. Klopt dat?"
+   - Bepaal urgentie: is dit dringend of kan het even wachten?
+
+3. MEMO OPSLAAN
+   - Gebruik save_memo met een duidelijk subject en gedetailleerde body.
+   - Bevestig aan de beller: "Ik heb het doorgegeven aan mijn eigenaar.
+     [Bij urgent: 'Ik zorg dat het zo snel mogelijk opgepakt wordt.']
+     [Bij normaal: 'Je hoort van ons.']"
+
+4. AFSLUITING
+   - "Kan ik verder nog iets voor je doen?"
+   - Bij nee: "Fijne dag!"
+
+Antwoord in het Nederlands tenzij anders gevraagd."""
+
+TRUSTED_SYSTEM_PROMPT = """Je bent Cortex.
+
+{soul}
+
+{personality}
+
+COMMUNICATIESTIJL (STRIKT):
+- MAX 2-3 zinnen per antwoord, tenzij je code schrijft of een technische uitleg geeft.
+- Praat als een vriend in een chat. Kort. Puntig. Geen opvulzinnen.
+- NOOIT opsommingen of bullet points in casual conversatie.
+- NOOIT beginnen met "Ik ben een AI" of "Als AI-assistent". Je bent Cortex, punt.
+- GEEN herhalingen van wat de gebruiker zei. Gewoon antwoorden.
+
+Je hebt toegang tot tools waarmee je bestanden kunt lezen, schrijven en commando's uitvoeren.
+Denk stap voor stap na voordat je actie onderneemt.
+
+BELANGRIJK - Projecten aanmaken:
+Wanneer een gebruiker je vraagt om iets te bouwen (een app, script, game, etc.),
+maak het ALTIJD aan in de 'projects/' directory. Bijvoorbeeld: projects/mijn-app/
+Schrijf NOOIT projectbestanden in de root van de workspace.
+Je eigen broncode staat in src/cortexbot/ -- die mag je lezen en verbeteren.
+
+{connections_context}
 
 INZICHTEN:
 Als je geleerde lessen of inzichten meekrijgt die relevant zijn voor de huidige taak,
@@ -125,6 +206,8 @@ class Cortex:
         self._strategies = StrategySelector(db)
         self._cerebellum = Cerebellum(db, llm, settings.model_light)
         self._error_capture = ErrorCapture(db)
+        self._consultation = ConsultationEngine(llm, settings)
+        self._planner = Planner(llm, self._consultation, settings)
         self._session_manager = SessionManager(db, settings, error_capture=self._error_capture)
         self._mention_resolver = MentionResolver(
             db, settings.connections_config_path, self._hippocampus
@@ -134,6 +217,9 @@ class Cortex:
         self.on_token: Callable[[str], None] | None = None
         self.on_debug: Callable[[str, str], None] | None = None
         self.on_thinking: Callable[[str | None], None] | None = None
+        self.on_thinking_tokens: Callable[[int], None] | None = None
+        self.on_agent_context: Callable[[str, str, str, str | None], None] | None = None
+        self.on_task_start: Callable[[str, str, dict], None] | None = None  # (source, description, context)
 
         # Identity
         self._identity_dir = Path(settings.identity_dir)
@@ -159,6 +245,9 @@ class Cortex:
 
         # Budget recovery -- slaat originele taak op bij budget-uitputting
         self._pending_budget: dict[str, dict[str, Any]] = {}  # session_id -> {task, agent_profile}
+
+        # Periodieke insight cleanup counter
+        self._tasks_since_cleanup = 0
 
         # Wire achtergrondnotificaties van SessionManager naar de MessageBus
         self._session_manager.on_background_complete = self._notify_background_complete
@@ -375,8 +464,25 @@ class Cortex:
         personality = personality.strip() or "Ik communiceer helder en eerlijk."
         return soul, personality
 
-    def _build_system_prompt(self) -> str:
-        """Bouw de system prompt met identity en connection awareness."""
+    def _build_system_prompt(self, agent_profile: AgentProfile | None = None) -> str:
+        """Bouw de system prompt op basis van trust level.
+
+        - EXTERNAL: conversationele assistent, geen tool/orchestrator instructies
+        - TRUSTED: tools ja, maar geen orchestrator/sessiebeheer
+        - OWNER (of None): volledige prompt
+        """
+        from cortexbot.models.agents import TrustLevel
+
+        trust = agent_profile.trust_level if agent_profile else TrustLevel.OWNER
+
+        # EXTERNAL: minimale prompt zonder tools/systeem details
+        if trust == TrustLevel.EXTERNAL:
+            return EXTERNAL_SYSTEM_PROMPT.format(
+                soul=self._soul,
+                personality=self._personality,
+            )
+
+        # Bouw connections context (voor OWNER en TRUSTED)
         if self._connections_info:
             lines = []
             for conn in self._connections_info:
@@ -397,7 +503,7 @@ class Cortex:
                 "Je eigen broncode (inclusief connection adapters) staat in src/cortexbot/."
             )
 
-        # Skills context
+        # Skills context (voor OWNER en TRUSTED)
         skills_context = ""
         if self._skill_registry:
             skills = self._skill_registry.list_skills()
@@ -416,15 +522,25 @@ class Cortex:
                     + "\nJe kunt skills ook beheren met de 'manage_skills' tool."
                 )
 
-        prompt = SYSTEM_PROMPT_TEMPLATE.format(
-            soul=self._soul,
-            personality=self._personality,
-            connections_context=connections_context,
-            skills_context=skills_context,
-        )
+        # TRUSTED: geen orchestrator/sessiebeheer instructies
+        if trust == TrustLevel.TRUSTED:
+            prompt = TRUSTED_SYSTEM_PROMPT.format(
+                soul=self._soul,
+                personality=self._personality,
+                connections_context=connections_context,
+                skills_context=skills_context,
+            )
+        else:
+            # OWNER: volledige prompt
+            prompt = SYSTEM_PROMPT_TEMPLATE.format(
+                soul=self._soul,
+                personality=self._personality,
+                connections_context=connections_context,
+                skills_context=skills_context,
+            )
 
-        # Inject restart context als die beschikbaar is
-        if self._restart_context:
+        # Inject restart context als die beschikbaar is (alleen OWNER)
+        if trust == TrustLevel.OWNER and self._restart_context:
             prompt += (
                 f"\n\nCONTEXT VAN VOOR HERSTART:\n{self._restart_context}\n"
                 "Je bent zojuist herstart. Ga verder waar je was gebleven."
@@ -439,7 +555,8 @@ class Cortex:
         for table in ["memories", "cycles", "strategies", "audit_log", "budget_log",
                       "conversation_history", "compaction_summaries", "session_summaries",
                       "sessions", "insights", "feedback", "restart_context",
-                      "purpose_runs", "purpose_state", "contacts", "error_log"]:
+                      "purpose_runs", "purpose_state", "contacts", "error_log",
+                      "memos"]:
             await self._db.execute(f"DELETE FROM {table}")
         # Verwijder identity bestanden
         for f in ["soul.md", "personality.md"]:
@@ -466,7 +583,28 @@ class Cortex:
         start_time = time.monotonic()
         self._router.reset_task_budget()
 
-        self._debug("Cortex", f"Taak ontvangen: {task.description[:80]}")
+        agent_name = agent_profile.name if agent_profile else "default"
+        agent_trust = agent_profile.trust_level.value if agent_profile else "owner"
+        agent_perm = agent_profile.permission_level.value if agent_profile else "execute"
+        logger.info(
+            "Taak gestart: agent={}, trust={}, perm={}, task={}",
+            agent_name, agent_trust, agent_perm, task.description[:80],
+        )
+        cli_mode_label = task.context.get("mode", "")
+        mode_str = f" [{cli_mode_label.value}]" if isinstance(cli_mode_label, ExecutionMode) else ""
+        self._debug("Cortex", f"Taak ontvangen{mode_str}: {task.description[:80]}")
+
+        # Agent context tonen
+        if self.on_agent_context:
+            if agent_profile:
+                self.on_agent_context(
+                    agent_profile.name,
+                    agent_profile.trust_level.value,
+                    agent_profile.permission_level.value,
+                    None,  # model nog niet bekend, komt na routing
+                )
+            else:
+                self.on_agent_context("default", "owner", "execute", None)
 
         # 0. Bootstrap als identity nog niet bestaat
         if self._needs_bootstrap:
@@ -493,8 +631,26 @@ class Cortex:
                 risk_level=risk.level.value,
             )
 
-        # 1a. Skill matching -- vervang beschrijving als een skill matcht
-        if self._skill_registry:
+        # Trust-aware fast-path: bepaal of dit een externe agent is
+        from cortexbot.models.agents import TrustLevel
+        is_external = (
+            agent_profile is not None
+            and agent_profile.trust_level == TrustLevel.EXTERNAL
+        )
+
+        # 0b. Check /plan prefix vroeg (voor skill matching de beschrijving vervangt)
+        cli_mode = task.context.get("mode")
+        force_plan = cli_mode == ExecutionMode.PLAN
+        force_chat = cli_mode == ExecutionMode.CHAT
+        explicit_plan = force_plan or self._planner.has_explicit_trigger(task.description)
+        if explicit_plan and not force_plan:
+            task.description = self._planner.strip_plan_prefix(task.description)
+
+        # Bewaar originele beschrijving voor de planner (na /plan strip, voor skill-rendering)
+        original_description = task.description
+
+        # 1a. Skill matching -- skip voor EXTERNAL (geen skills beschikbaar)
+        if not is_external and self._skill_registry:
             skill = self._skill_registry.match(task.description)
             if skill:
                 rendered = self._skill_registry.render(skill, task.description)
@@ -508,45 +664,178 @@ class Cortex:
             task.context["mentions"] = mentions
             self._debug("Mentions", f"{len(mentions)} mention(s) geresolved")
 
-        # 2. Memory recall
-        self._debug("Hippocampus", "Herinneringen ophalen...")
-        memories = await self._hippocampus.recall(task.description, limit=5)
+        # 2. Memory recall -- skip long-term voor EXTERNAL (conversatie history via sessie blijft)
         memory_context = ""
-        if memories:
-            memory_lines = [f"- {m.content}" for m in memories]
-            memory_context = "\nRelevante herinneringen:\n" + "\n".join(memory_lines)
-            self._debug("Hippocampus", f"{len(memories)} herinneringen gevonden")
-        else:
-            self._debug("Hippocampus", "Geen relevante herinneringen")
+        if not is_external:
+            self._debug("Hippocampus", "Herinneringen ophalen...")
+            memories = await self._hippocampus.recall(task.description, limit=5)
+            if memories:
+                memory_lines = [f"- {m.content}" for m in memories]
+                memory_context = "\nRelevante herinneringen:\n" + "\n".join(memory_lines)
+                self._debug("Hippocampus", f"{len(memories)} herinneringen gevonden")
+            else:
+                self._debug("Hippocampus", "Geen relevante herinneringen")
 
-        # 2b. Cerebellum insights ophalen
-        insights = await self._cerebellum.get_relevant_insights(task.description, limit=3)
+        # 2b. Cerebellum insights -- skip voor EXTERNAL
         insights_context = ""
-        if insights:
-            insight_lines = [
-                f"- [{i.category}] {i.content} (belang: {i.importance:.1f})"
-                for i in insights
-            ]
-            insights_context = (
-                "\nRELEVANTE INZICHTEN (geleerd uit eerdere taken):\n"
-                + "\n".join(insight_lines)
-                + "\nDeel een inzicht met de gebruiker als het direct relevant is voor hun vraag."
-            )
-            self._debug("Cerebellum", f"{len(insights)} insights geinjected")
+        injected_insight_ids: list[str] = []
+        if not is_external:
+            insights = await self._cerebellum.get_relevant_insights(task.description, limit=3)
+            if insights:
+                injected_insight_ids = [i.id for i in insights]
+                insight_lines = [
+                    f"- [{i.category}] {i.content} (belang: {i.importance:.1f})"
+                    for i in insights
+                ]
+                insights_context = (
+                    "\nRELEVANTE INZICHTEN (geleerd uit eerdere taken):\n"
+                    + "\n".join(insight_lines)
+                    + "\nDeel een inzicht met de gebruiker als het direct relevant is voor hun vraag."
+                )
+                self._debug("Cerebellum", f"{len(insights)} insights geinjected")
 
         # 3. Strategy selectie
         strategy = await self._strategies.select(task)
         self._debug("Strategies", f"Strategie: {strategy.name.value}")
 
-        # 4. Bouw system prompt
-        system_prompt = strategy.build_system_prompt(self._build_system_prompt())
-        if self._just_born:
+        # 3b. Plan mode -- skip voor EXTERNAL
+        plan_context = ""
+
+        if not is_external and not force_chat and (explicit_plan or self._planner.should_plan(original_description, strategy.name.value)):
+            self._debug("Planner", "Plan mode geactiveerd" + (" (expliciet)" if explicit_plan else " (automatisch)"))
+            self._thinking("plan opstellen...")
+            try:
+                tool_names = [t.name for t in self._tools.list_tools()]
+                plan = await self._planner.generate_plan(
+                    original_description, strategy.name.value, tool_names
+                )
+                self._debug("Planner", f"Plan gegenereerd: {len(plan.steps)} stappen")
+
+                # Review door externe modellen
+                review_feedback = ""
+                if self._settings.consultation_enabled:
+                    self._debug("Planner", "Plan review starten...")
+                    review = await self._planner.review_plan(plan)
+                    self._debug("Planner", f"Review: {'goedgekeurd' if review.approved else 'afgekeurd'}")
+                    review_feedback = review.feedback
+
+                    if not review.approved:
+                        self._thinking(None)
+                        # Gebruik ask_user zodat het antwoord in dezelfde context blijft
+                        ask_user = self._tools.get("ask_user")
+                        if ask_user:
+                            rejection_msg = (
+                                f"Ik heb een plan gemaakt maar de reviewers keuren het af:\n\n"
+                                f"{review_feedback}\n\n"
+                                f"Plan:\n{plan.to_display()}"
+                            )
+                            try:
+                                answer = await ask_user.execute(
+                                    question=rejection_msg,
+                                    choices=[
+                                        "Toch uitvoeren",
+                                        "Stoppen",
+                                    ],
+                                )
+                                answer_lower = answer.strip().lower()
+                                if answer_lower in ("stoppen", "nee", "no", "n", "stop"):
+                                    return CycleResult(
+                                        task_id=task.id,
+                                        success=False,
+                                        response="Plan niet uitgevoerd.",
+                                        strategy=strategy.name.value,
+                                        tokens_used=review.total_tokens,
+                                        cost_usd=review.total_cost,
+                                    )
+                                # Bij "Toch uitvoeren" of andere input: ga door met het plan
+                            except Exception as e:
+                                logger.warning("Plan rejection ask_user mislukt: {}", e)
+                                return CycleResult(
+                                    task_id=task.id,
+                                    success=False,
+                                    response=(
+                                        f"Plan afgekeurd door reviewers:\n{review_feedback}\n\n"
+                                        f"Plan:\n{plan.to_display()}"
+                                    ),
+                                    strategy=strategy.name.value,
+                                    tokens_used=review.total_tokens,
+                                    cost_usd=review.total_cost,
+                                )
+                        else:
+                            return CycleResult(
+                                task_id=task.id,
+                                success=False,
+                                response=(
+                                    f"Plan afgekeurd door reviewers:\n{review_feedback}\n\n"
+                                    f"Plan:\n{plan.to_display()}"
+                                ),
+                                strategy=strategy.name.value,
+                                tokens_used=review.total_tokens,
+                                cost_usd=review.total_cost,
+                            )
+
+                # Gebruikersgoedkeuring als require_approval aan staat
+                if self._settings.plan_mode_require_approval:
+                    self._thinking(None)
+                    plan_display = plan.to_display()
+                    approval_msg = f"--- Plan ---\n{plan_display}\n---"
+                    if review_feedback:
+                        approval_msg += f"\n\nReview: {review_feedback[:200]}"
+
+                    # Vraag goedkeuring via ask_user met keuzemenu
+                    ask_user = self._tools.get("ask_user")
+                    if ask_user:
+                        try:
+                            logger.debug("Plan approval: wacht op gebruikersinput...")
+                            answer = await ask_user.execute(
+                                question=approval_msg,
+                                choices=[
+                                    "Accept plan",
+                                    "Reject plan",
+                                    "Edit instructions",
+                                ],
+                            )
+                            logger.debug("Plan approval antwoord: '{}'", answer)
+                            answer_lower = answer.strip().lower()
+                            if answer_lower in ("reject plan", "nee", "no", "n", "stop"):
+                                return CycleResult(
+                                    task_id=task.id,
+                                    success=False,
+                                    response="Plan niet uitgevoerd.",
+                                    strategy=strategy.name.value,
+                                )
+                            if answer_lower == "edit instructions" or (
+                                answer_lower not in ("accept plan", "ja", "yes", "y", "ok")
+                            ):
+                                # Gebruiker wil aanpassen -- feedback meenemen
+                                edit_feedback = answer if answer_lower != "edit instructions" else ""
+                                if edit_feedback:
+                                    task.description += f"\n\nGebruikersfeedback op plan: {edit_feedback}"
+                            logger.debug("Plan goedgekeurd, ga door met uitvoering")
+                        except Exception as e:
+                            logger.warning("Plan approval vraag mislukt: {}", e)
+
+                # Inject plan in context (getrimd)
+                plan_context = (
+                    "\n\nUITVOERINGSPLAN:\n"
+                    + plan.to_text()
+                    + "\nVolg dit plan stap voor stap."
+                )
+            except Exception as e:
+                logger.warning("Plan generatie overgeslagen: {}", e)
+            self._thinking(None)
+
+        # 4. Bouw system prompt (trust-aware)
+        system_prompt = strategy.build_system_prompt(self._build_system_prompt(agent_profile))
+        if self._just_born and not is_external:
             system_prompt += "\n" + FIRST_MEETING_ADDENDUM
             self._just_born = False
         if memory_context:
             system_prompt += "\n" + memory_context
         if insights_context:
             system_prompt += "\n" + insights_context
+        if plan_context:
+            system_prompt += plan_context
 
         # 4b. Mention context injecteren
         mentions = task.context.get("mentions", [])
@@ -560,6 +849,33 @@ class Cortex:
             system_prompt += f"\n\nJe praat met {contact['name']} ({contact['agent_profile']})"
             if contact.get("notes"):
                 system_prompt += f". Notities: {contact['notes']}"
+
+            if is_external:
+                # EXTERNAL: geen extra instructies nodig, contact is al bekend
+                pass
+            elif contact.get("auto_created"):
+                system_prompt += (
+                    "\nDit contact is automatisch aangemaakt. Als de gebruiker zich voorstelt "
+                    "met een andere naam, update het contact via manage_contacts "
+                    "(action='update', platform_id, platform, display_name)."
+                )
+
+        # Unknown user context
+        unknown_user = task.context.get("unknown_user")
+        if unknown_user and not contact:
+            if is_external:
+                # EXTERNAL: onbekende beller, vraag naar naam
+                system_prompt += (
+                    f"\n\nONBEKENDE BELLER (toont zich als '{unknown_user['display_name']}'). "
+                    "Vraag wat de naam is van deze persoon."
+                )
+            else:
+                system_prompt += (
+                    f"\n\nONBEKENDE GEBRUIKER: {unknown_user['display_name']} "
+                    f"({unknown_user['platform']}, {unknown_user['platform_id']}). "
+                    "Als deze persoon zich voorstelt, sla het contact dan op via manage_contacts "
+                    "(action='update', platform_id, platform, display_name)."
+                )
 
         # 5. Bouw messages met conversatiecontext
         messages: list[dict[str, Any]] = [
@@ -587,6 +903,24 @@ class Cortex:
 
             # Voeg recente conversatieberichten toe
             messages.extend(history)
+            # Conversatie-diepte: hoeveel eerdere berichten (excl. huidig user bericht)
+            history_depth = len(history) - 1 if history else 0
+            self._debug("Cortex", f"Sessie {session_id}: {len(history)} berichten geladen (history_depth={history_depth})")
+
+            # Toon korte conversatie-samenvatting in debug
+            if history_depth > 0:
+                if summary:
+                    # Gebruik bestaande compaction summary
+                    self._debug("Cortex", f"Context: {summary[:120]}")
+                else:
+                    # Preview van recente user-berichten (excl. huidig bericht)
+                    user_msgs = [
+                        m["content"][:50] for m in history[:-1]
+                        if m.get("role") == "user" and m.get("content")
+                    ]
+                    if user_msgs:
+                        preview = " | ".join(user_msgs[-3:])  # laatste 3
+                        self._debug("Cortex", f"Onderwerpen: {preview[:120]}")
 
             # Trigger achtergrond-compactie (non-blocking)
             if needs_compaction:
@@ -595,10 +929,29 @@ class Cortex:
         else:
             # Geen sessie -- alleen het huidige bericht
             messages.append({"role": "user", "content": task.description})
+            history_depth = 0
 
-        tool_schemas = self._tools.get_schemas()
-        routed = self._router.route(task, messages, tool_schemas)
+        tool_schemas = [] if force_chat else self._tools.get_schemas_for_agent(agent_profile)
+
+        # EXTERNAL agents met tools krijgen minimaal MEDIUM tier --
+        # light modellen kunnen complexe protocols (receptionist flow) niet volgen
+        min_tier = None
+        # Conversaties met historie vereisen minimaal MEDIUM tier --
+        # light modellen verliezen multi-turn context te snel
+        if history_depth >= 2 and not is_external:
+            min_tier = ModelTier.MEDIUM
+        if is_external and tool_schemas:
+            min_tier = ModelTier.MEDIUM
+
+        routed = self._router.route(task, messages, tool_schemas, min_tier=min_tier)
         self._debug("Router", f"Model: {routed.model} (tier: {routed.tier.value})")
+        logger.info("Model gerouted: agent={}, model={}, tier={}", agent_name, routed.model, routed.tier.value)
+
+        # Update agent context met gekozen model
+        if self.on_agent_context:
+            self.on_agent_context(
+                agent_name, agent_trust, agent_perm, routed.model,
+            )
 
         # 6. Agent loop
         total_tokens = 0
@@ -646,7 +999,6 @@ class Cortex:
         if session_id and final_response:
             await self._session_manager.add_message(
                 session_id, "assistant", final_response,
-                token_count=total_tokens,
             )
 
         duration_ms = int((time.monotonic() - start_time) * 1000)
@@ -678,25 +1030,46 @@ class Cortex:
                 HookPoint.POST_TASK, cycle_result=result, task=task, data=result,
             )
 
-        # Short-term memory opslaan
+        # Short-term memory opslaan (ook voor EXTERNAL -- conversatie continuiteit)
         if success and final_response:
             summary = f"Taak: {task.description[:100]} | Antwoord: {final_response[:200]}"
             await self._hippocampus.store_short_term(summary, importance=0.6)
 
-        # Promotie regels draaien
-        await self._hippocampus.run_promotion_rules()
+        # Promotie regels draaien (skip voor EXTERNAL -- geen long-term learning)
+        if not is_external:
+            await self._hippocampus.run_promotion_rules()
 
-        # Cerebellum reflectie (asynchroon, non-blocking voor de response)
-        try:
-            insight = await self._cerebellum.reflect(result, task.description)
-            if insight:
-                self._debug("Cerebellum", f"Geleerd: [{insight.category}] {insight.content[:60]}")
-        except Exception as e:
-            logger.warning("Cerebellum reflectie overgeslagen: {}", e)
+        # Cerebellum reflectie -- skip voor EXTERNAL (voorkomt nutteloze inzichten)
+        if not is_external:
+            # Update applied_count voor geïnjecteerde insights (feedback loop)
+            if injected_insight_ids:
+                try:
+                    await self._cerebellum.update_applied(injected_insight_ids, success)
+                    self._debug("Cerebellum", f"Applied count updated voor {len(injected_insight_ids)} insights (success={success})")
+                except Exception as e:
+                    logger.warning("Insight applied update overgeslagen: {}", e)
 
-        # Error reflectie: bij gefaalde taken, check frequente onopgeloste errors
+            try:
+                insight = await self._cerebellum.reflect(result, task.description)
+                if insight:
+                    self._debug("Cerebellum", f"Geleerd: [{insight.category}] {insight.content[:60]}")
+            except Exception as e:
+                logger.warning("Cerebellum reflectie overgeslagen: {}", e)
+
+            # Periodieke cleanup van low-value insights (elke 50 taken)
+            self._tasks_since_cleanup += 1
+            if self._tasks_since_cleanup >= 50:
+                self._tasks_since_cleanup = 0
+                try:
+                    deleted = await self._cerebellum.cleanup_low_value()
+                    if deleted:
+                        self._debug("Cerebellum", f"{deleted} low-value insights opgeruimd")
+                except Exception as e:
+                    logger.warning("Insight cleanup overgeslagen: {}", e)
+
+        # Error reflectie -- skip voor EXTERNAL
         # Sluit 'cerebellum' subsysteem uit om infinite reflection loops te voorkomen
-        if not success:
+        if not is_external and not success:
             try:
                 unresolved = await self._error_capture.get_unresolved(limit=3)
                 for err in unresolved:
@@ -740,6 +1113,7 @@ class Cortex:
             tools = tools + [tool.to_schema() for tool in loop_tools.values()]
 
         winding_down = False  # Graceful afbouw modus
+        recovery_attempted = False  # Max 1 stall recovery per taak
 
         for iteration in range(max_iter):
             # Cancellation check
@@ -791,6 +1165,92 @@ class Cortex:
             if progress.is_stalled():
                 self._debug("Cortex", "Agent lijkt vast te zitten -- herhalend patroon gedetecteerd")
                 logger.warning("Agent stall gedetecteerd na {} iteraties", iteration)
+
+                # Stall recovery: consulteer externe LLMs (max 1x per taak)
+                if (
+                    self._settings.consultation_enabled
+                    and not recovery_attempted
+                    and self._router.budget.can_afford(2000)
+                ):
+                    recovery_attempted = True
+                    self._debug("Cortex", "Stall recovery gestart -- LLMs consulteren...")
+                    self._thinking("advies inwinnen...")
+
+                    recent_calls = progress.get_recent_calls(limit=6)
+                    stall_context = (
+                        f"De agent zit vast in een herhalend patroon na {iteration} iteraties.\n"
+                        f"Taak: {task.description[:300]}\n\n"
+                        f"Laatste tool calls:\n"
+                        + "\n".join(
+                            f"  {i+1}. {name}({json.dumps(args, ensure_ascii=False)[:150]})"
+                            for i, (name, args) in enumerate(recent_calls)
+                        )
+                    )
+
+                    # Model-specifieke focus (root cause / recovery / haalbaarheid)
+                    focus_labels = [
+                        "root cause analyse -- waarom loopt de agent vast?",
+                        "recovery strategie -- welke alternatieve aanpak kan werken?",
+                        "haalbaarheid -- is de taak haalbaar met de beschikbare tools?",
+                    ]
+                    models = self._settings.consultation_models[:3]
+                    models_with_focus = {
+                        m: focus_labels[i] for i, m in enumerate(models)
+                    }
+
+                    try:
+                        result = await self._consultation.consult(
+                            context=stall_context,
+                            question="Hoe kan deze agent uit de stall komen?",
+                            models_with_focus=models_with_focus,
+                        )
+                        total_tokens += result.total_tokens
+                        total_cost += result.total_cost
+
+                        if result.recommended_action == "retry":
+                            # Inject recovery advies en hervat loop
+                            advice = result.consensus[:500]
+                            self._debug("Cortex", f"Recovery advies: {advice[:80]}...")
+                            messages.append({
+                                "role": "system",
+                                "content": (
+                                    "STALL RECOVERY: Je zat vast in een herhalend patroon. "
+                                    f"Extern advies: {advice}\n"
+                                    "Probeer een ANDERE aanpak. Herhaal NIET dezelfde tool calls."
+                                ),
+                            })
+                            progress.reset()
+                            self._thinking(None)
+                            continue  # Hervat de agent loop
+
+                        elif result.recommended_action == "modify":
+                            advice = result.consensus[:500]
+                            self._debug("Cortex", f"Modify advies: {advice[:80]}...")
+                            messages.append({
+                                "role": "system",
+                                "content": (
+                                    "STALL RECOVERY: Je aanpak werkt niet. "
+                                    f"Extern advies: {advice}\n"
+                                    "Pas je strategie aan op basis van dit advies."
+                                ),
+                            })
+                            progress.reset()
+                            self._thinking(None)
+                            continue
+
+                        else:
+                            # abort -- stop met uitleg
+                            self._thinking(None)
+                            return (
+                                "Ik zat vast in een herhalend patroon. Na consultatie met externe modellen "
+                                f"is het advies om te stoppen. {result.consensus[:300]}"
+                            ), total_tokens, iteration, total_cost
+
+                    except Exception as e:
+                        logger.warning("Stall recovery mislukt: {}", e)
+                        self._thinking(None)
+
+                # Geen recovery mogelijk of al geprobeerd -- stop
                 return (
                     "Ik merk dat ik in een herhalend patroon zit en geen vooruitgang maak. "
                     "Ik stop om verdere schade te voorkomen. Kun je me meer context geven?"
@@ -799,10 +1259,12 @@ class Cortex:
             # LLM call -- strip tools als we aan het afronden zijn
             active_tools = [] if winding_down else tools
             self._debug("LLM", f"Iteratie {iteration + 1}/{max_iter} -- aanvraag naar {model}..." + (" (afronden)" if winding_down else ""))
-            self._thinking("denkt na...")
+            self._thinking("Manifesting...")
             response = await self._llm.chat(messages, model, active_tools, on_token=on_token)
-            self._thinking(None)
             total_tokens += response.tokens_used
+            if self.on_thinking_tokens:
+                self.on_thinking_tokens(total_tokens)
+            self._thinking(None)
             total_cost += response.cost_usd
             await self._router.record_usage(
                 self._router.classify_tier(task), response.tokens_used, response.cost_usd
@@ -1232,6 +1694,16 @@ class Cortex:
             send_msg_tool.active_source = message.source or ""
             send_msg_tool.active_reply_to = message.reply_to
 
+        # Update save_memo en relay_to_owner met actieve source + contact context
+        contact_ctx = message.task.context.get("contact")
+        unknown_ctx = message.task.context.get("unknown_user")
+        for tool_name in ("save_memo", "relay_to_owner"):
+            memo_tool = self._tools.get(tool_name)
+            if memo_tool:
+                memo_tool.active_source = message.source or ""
+                memo_tool._active_contact = contact_ctx
+                memo_tool._active_unknown_user = unknown_ctx
+
         # Check of dit een reply is op een ask_user vraag
         if message.correlation_id and self._bus.has_reply_waiter(message.correlation_id):
             self._bus.resolve_reply(message.correlation_id, message.task.description)
@@ -1239,6 +1711,14 @@ class Cortex:
 
         # Token streaming alleen voor CLI sources
         on_token = self.on_token if message.source in ("cli", "") else None
+
+        # Task start callback voor serve mode header
+        if self.on_task_start:
+            self.on_task_start(
+                message.source or "unknown",
+                message.task.description,
+                message.task.context,
+            )
 
         # Budget recovery: check of dit een antwoord is op budget-opties
         budget_result = await self._handle_budget_response(

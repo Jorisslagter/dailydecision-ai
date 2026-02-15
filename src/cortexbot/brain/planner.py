@@ -1,0 +1,252 @@
+"""Plan generatie en review voor complexe taken.
+
+Genereert een gestructureerd plan voor complexe taken en laat dit
+reviewen door meerdere externe LLMs via de ConsultationEngine.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from loguru import logger
+
+from cortexbot.brain.consultation import ConsultationEngine, _parse_json_response
+from cortexbot.brain.llm import LLMClient
+from cortexbot.config import Settings
+
+
+# Keywords die complexiteit aangeven
+_COMPLEXITY_KEYWORDS = {
+    "analyseer", "refactor", "ontwerp", "architect", "migreer", "bouw",
+    "implementeer", "herstructureer", "redesign", "optimize", "integreer",
+    "analyse", "design", "implement", "migrate", "restructure", "build",
+}
+
+# Max grootte van plan dat in system prompt geïnjecteerd wordt
+_MAX_PLAN_INJECT_CHARS = 1000
+
+
+@dataclass
+class PlanStep:
+    description: str
+    tools: list[str] = field(default_factory=list)
+    risk: str = "low"
+
+
+@dataclass
+class Plan:
+    task: str
+    steps: list[PlanStep] = field(default_factory=list)
+    risks: list[str] = field(default_factory=list)
+    estimated_iterations: int = 0
+
+    def to_text(self, max_chars: int = _MAX_PLAN_INJECT_CHARS) -> str:
+        """Render plan als compacte tekst voor LLM-injectie, getrimd tot max_chars."""
+        lines = [f"Plan voor: {self.task[:100]}"]
+        for i, step in enumerate(self.steps, 1):
+            tools_str = f" (tools: {', '.join(step.tools)})" if step.tools else ""
+            lines.append(f"{i}. {step.description}{tools_str}")
+        if self.risks:
+            lines.append(f"Risico's: {', '.join(self.risks[:3])}")
+        text = "\n".join(lines)
+        return text[:max_chars]
+
+    def to_display(self) -> str:
+        """Render plan als leesbare tekst voor de gebruiker, met risico's en iteraties."""
+        lines = [f"Plan voor: {self.task[:100]}", ""]
+        for i, step in enumerate(self.steps, 1):
+            parts = [f"{i}. {step.description}"]
+            if step.tools:
+                parts.append(f"(tools: {', '.join(step.tools)})")
+            if step.risk in ("medium", "high"):
+                parts.append(f"[{step.risk} risico]")
+            lines.append(" ".join(parts))
+
+        lines.append("")
+        iter_str = f"Geschatte stappen: {self.estimated_iterations}" if self.estimated_iterations else ""
+        risk_str = ", ".join(self.risks[:3]) if self.risks else "geen"
+        summary_parts = [p for p in [iter_str, f"Risico's: {risk_str}"] if p]
+        lines.append(" | ".join(summary_parts))
+        return "\n".join(lines)
+
+
+@dataclass
+class PlanReviewResult:
+    approved: bool
+    feedback: str = ""
+    total_tokens: int = 0
+    total_cost: float = 0.0
+
+
+class Planner:
+    """Genereert en reviewt plannen voor complexe taken."""
+
+    def __init__(
+        self,
+        llm: LLMClient,
+        consultation: ConsultationEngine,
+        settings: Settings,
+    ) -> None:
+        self._llm = llm
+        self._consultation = consultation
+        self._settings = settings
+
+    def should_plan(self, task_description: str, strategy: str) -> bool:
+        """Bepaal of een taak een plan nodig heeft.
+
+        Criteria (minstens 1 moet waar zijn):
+        - Expliciete /plan prefix in de taak
+        - DECOMPOSE strategie geselecteerd
+        - Taak bevat complexiteits-keywords EN is langer dan 200 chars
+        - Taak is langer dan 500 chars (ongeacht keywords)
+        """
+        if not self._settings.plan_mode_enabled:
+            return False
+
+        # Expliciete trigger
+        if self.has_explicit_trigger(task_description):
+            return True
+
+        if strategy == "decompose":
+            return True
+
+        desc_lower = task_description.lower()
+        has_keywords = any(kw in desc_lower for kw in _COMPLEXITY_KEYWORDS)
+
+        if has_keywords and len(task_description) > 200:
+            return True
+
+        if len(task_description) > 500:
+            return True
+
+        return False
+
+    @staticmethod
+    def has_explicit_trigger(task_description: str) -> bool:
+        """Check of de gebruiker expliciet om een plan vraagt."""
+        stripped = task_description.strip().lower()
+        return stripped.startswith("/plan ") or stripped == "/plan"
+
+    @staticmethod
+    def strip_plan_prefix(task_description: str) -> str:
+        """Verwijder /plan prefix als die er is."""
+        stripped = task_description.strip()
+        if stripped.lower().startswith("/plan "):
+            return stripped[6:].strip()
+        if stripped.lower() == "/plan":
+            return stripped
+        return stripped
+
+    async def generate_plan(
+        self,
+        task: str,
+        strategy: str,
+        available_tools: list[str],
+    ) -> Plan:
+        """Genereer een plan voor de gegeven taak."""
+        tools_str = ", ".join(available_tools[:20])  # Beperk voor prompt-lengte
+
+        system_msg = (
+            "Je bent een taakplanner. Je output is ALLEEN valide JSON, geen markdown, geen uitleg.\n"
+            "Antwoord altijd met exact dit JSON-formaat:\n"
+            '{"steps":[{"description":"...","tools":["tool_naam"],"risk":"low|medium|high"}],'
+            '"risks":["..."],"estimated_iterations":3}'
+        )
+
+        user_msg = (
+            f"Maak een plan voor deze taak: {task[:500]}\n\n"
+            f"Beschikbare tools: {tools_str}\n\n"
+            "Eisen:\n"
+            "- Minimaal 2, maximaal 6 concrete stappen\n"
+            "- Elke stap beschrijft WAT er gedaan wordt (niet 'voer uit')\n"
+            "- tools: alleen tools uit de lijst hierboven, of leeg\n"
+            "- risk: 'medium' voor schrijf/externe acties, anders 'low'\n"
+        )
+
+        # Probeer eerst model_heavy, dan model_medium als fallback
+        for model in [self._settings.model_heavy, self._settings.model_medium]:
+            try:
+                response = await self._llm.chat(
+                    messages=[
+                        {"role": "system", "content": system_msg},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    model=model,
+                    temperature=0.3,
+                    max_tokens=1024,
+                )
+            except Exception as e:
+                logger.warning("Plan model {} fout: {}", model, e)
+                continue
+            if response.content and response.content.strip():
+                logger.debug("Plan gegenereerd door model: {}", model)
+                return self._parse_plan(task, response.content)
+            logger.warning("Plan model {} gaf lege response, probeer volgende", model)
+
+        return self._parse_plan(task, "")
+
+    async def review_plan(self, plan: Plan) -> PlanReviewResult:
+        """Laat het plan reviewen door externe modellen."""
+        plan_text = plan.to_text(max_chars=2000)
+
+        models = self._settings.plan_reviewer_models[:2]
+        if not models:
+            return PlanReviewResult(approved=True, feedback="Geen reviewers geconfigureerd.")
+
+        models_with_focus = {}
+        focus_labels = [
+            "haalbaarheid en volledigheid -- mist het plan stappen of zijn er risico's?",
+            "efficiëntie en volgorde -- kan het plan efficiënter uitgevoerd worden?",
+        ]
+        for i, m in enumerate(models):
+            models_with_focus[m] = focus_labels[i % len(focus_labels)]
+
+        result = await self._consultation.consult(
+            context=plan_text,
+            question="Review dit plan. Is het goed genoeg om uit te voeren? Geef approve of reject.",
+            models_with_focus=models_with_focus,
+        )
+
+        # Consensus: approved als meerderheid niet "abort" adviseert
+        approved = result.recommended_action != "abort"
+        feedback_parts = [result.consensus]
+        for opinion in result.opinions:
+            if opinion.suggestion:
+                feedback_parts.append(f"[{opinion.model}]: {opinion.suggestion[:150]}")
+
+        return PlanReviewResult(
+            approved=approved,
+            feedback="\n".join(feedback_parts)[:500],
+            total_tokens=result.total_tokens,
+            total_cost=result.total_cost,
+        )
+
+    @staticmethod
+    def _parse_plan(task: str, response: str) -> Plan:
+        """Parse plan uit LLM JSON response."""
+        logger.debug("Plan LLM response: {}", response[:500])
+        parsed = _parse_json_response(response)
+
+        steps: list[PlanStep] = []
+        for step_data in parsed.get("steps", []):
+            if isinstance(step_data, dict):
+                steps.append(PlanStep(
+                    description=str(step_data.get("description", "")),
+                    tools=step_data.get("tools", []),
+                    risk=str(step_data.get("risk", "low")),
+                ))
+
+        if not steps:
+            # Fallback: minimaal 2-staps plan op basis van de taak
+            logger.warning("Plan generatie fallback: geen stappen geparsed voor taak '{}'", task[:80])
+            steps = [
+                PlanStep(description=f"Analyseer de taak: {task[:100]}", risk="low"),
+                PlanStep(description="Voer de benodigde acties uit op basis van analyse", risk="medium"),
+            ]
+
+        return Plan(
+            task=task[:200],
+            steps=steps,
+            risks=parsed.get("risks", []),
+            estimated_iterations=parsed.get("estimated_iterations", len(steps) * 2),
+        )

@@ -224,6 +224,7 @@ class Hypothalamus:
         db: Database,
         settings: Any,
         on_trigger: Callable[[str, str, int, list[NotifyTarget]], Awaitable[None]] | None = None,
+        on_pulse: Callable[[int, list[dict[str, str]]], None] | None = None,
         known_connections: list[str] | None = None,
         error_capture: Any | None = None,
     ) -> None:
@@ -233,10 +234,13 @@ class Hypothalamus:
         self._evaluator = PurposeEvaluator()
         self._pulse_task: asyncio.Task | None = None
         self._on_trigger = on_trigger
+        self._on_pulse = on_pulse
         self._known_connections = known_connections or []
         self._tokens_used_today = 0
         self._tokens_date = date.today().isoformat()
         self._error_capture = error_capture
+        self._last_pulse_at: datetime | None = None
+        self._pulse_count: int = 0
 
     @property
     def purposes(self) -> dict[str, Purpose]:
@@ -347,6 +351,10 @@ class Hypothalamus:
                 await asyncio.sleep(self._settings.purpose_pulse_interval)
                 if not self._settings.purpose_enabled:
                     continue
+                self._pulse_count += 1
+                self._last_pulse_at = datetime.now()
+                active = sum(1 for p in self._purposes.values() if p.status == "active")
+                logger.info("Hypothalamus pulse #{} ({} actieve purposes)", self._pulse_count, active)
                 try:
                     await self._pulse()
                 except Exception as e:
@@ -354,7 +362,7 @@ class Hypothalamus:
                     if self._error_capture:
                         await self._error_capture.capture("hypothalamus", e)
         except asyncio.CancelledError:
-            logger.info("Hypothalamus pulse loop gestopt")
+            logger.info("Hypothalamus pulse loop gestopt na {} pulses", self._pulse_count)
 
     async def _pulse(self) -> None:
         """Evalueer alle actieve purposes en trigger bij match."""
@@ -378,15 +386,25 @@ class Hypothalamus:
             key=lambda p: p.priority,
         )
 
+        pulse_summary: list[dict[str, str]] = []
+
         for purpose in sorted_purposes:
             state = await self._get_state(purpose.id)
             result = self._evaluator.evaluate(purpose, state, now)
 
             if result.triggered:
                 logger.info("Purpose triggert: {} ({})", purpose.id, purpose.name)
+                pulse_summary.append({"id": purpose.id, "status": "triggered"})
                 await self._trigger_purpose(purpose, now)
             else:
                 logger.debug("Purpose skip: {} -- {}", purpose.id, result.reason)
+                pulse_summary.append({"id": purpose.id, "status": "skip", "reason": result.reason})
+
+        if self._on_pulse:
+            try:
+                self._on_pulse(self._pulse_count, pulse_summary)
+            except Exception as e:
+                logger.error("on_pulse callback fout: {}", e)
 
     async def _get_state(self, purpose_id: str) -> dict[str, Any]:
         """Haal runtime state op uit de database."""
@@ -511,14 +529,19 @@ class Hypothalamus:
         self._pulse_task = None
         logger.info("Hypothalamus gestopt")
 
-    async def get_purposes_overview(self) -> list[dict[str, Any]]:
-        """Geef een overzicht van alle purposes met hun state."""
-        result = []
+    async def get_purposes_overview(self) -> dict[str, Any]:
+        """Geef een overzicht van alle purposes met hun state en pulse info."""
+        purposes = []
+        now = datetime.now()
         today = date.today().isoformat()
         for purpose in sorted(self._purposes.values(), key=lambda p: p.priority):
             state = await self._get_state(purpose.id)
             runs_today = state.get("runs_today", 0) if state.get("runs_today_date") == today else 0
-            result.append({
+
+            # Dry-run evaluatie: zou deze purpose nu triggeren?
+            result = self._evaluator.evaluate(purpose, state, now)
+
+            purposes.append({
                 "id": purpose.id,
                 "name": purpose.name,
                 "status": purpose.status.value,
@@ -528,8 +551,14 @@ class Hypothalamus:
                 "last_run": state.get("last_run_at", "-"),
                 "total_runs": state.get("total_runs", 0),
                 "is_running": bool(state.get("is_running", 0)),
+                "would_trigger": result.triggered,
+                "block_reason": result.reason if not result.triggered else "",
             })
-        return result
+        return {
+            "last_pulse_at": self._last_pulse_at.isoformat() if self._last_pulse_at else None,
+            "pulse_count": self._pulse_count,
+            "purposes": purposes,
+        }
 
     async def get_purpose_history(
         self, purpose_id: str, limit: int = 10

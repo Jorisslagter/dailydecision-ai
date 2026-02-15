@@ -114,11 +114,14 @@ class Hippocampus:
             )
             memories.append(memory)
 
-            # Update access count
+        # Batch update access count
+        if memories:
+            ids = [m.id for m in memories]
+            placeholders = ",".join("?" for _ in ids)
             await self._db.execute(
-                "UPDATE memories SET access_count = access_count + 1, "
-                "last_accessed = datetime('now') WHERE id = ?",
-                (row["id"],),
+                f"UPDATE memories SET access_count = access_count + 1, "
+                f"last_accessed = datetime('now') WHERE id IN ({placeholders})",
+                tuple(ids),
             )
 
         return memories
