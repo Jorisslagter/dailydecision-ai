@@ -11,6 +11,7 @@ class Settings(BaseSettings):
         env_prefix="CORTEX_",
         env_file=".env",
         env_file_encoding="utf-8",
+        extra="ignore",
     )
 
     # OpenRouter
@@ -21,6 +22,10 @@ class Settings(BaseSettings):
     model_heavy: str = "z-ai/glm-5"
     model_medium: str = "z-ai/glm-4.7-flash"
     model_light: str = "meta-llama/llama-4-maverick"
+
+    # Compaction model (samenvatten van context -- vereist goed taalbegrip)
+    # Leeg = gebruikt model_medium (aanbevolen: minimaal flash-tier model)
+    model_compaction: str = ""
 
     # Embedding model (voor deduplicatie)
     model_embedding: str = "openai/text-embedding-3-small"
@@ -35,11 +40,18 @@ class Settings(BaseSettings):
     # Platform tokens (optioneel -- worden gelezen door connection adapters)
     discord_bot_token: SecretStr = SecretStr("")
 
+    # Vault
+    vault_passphrase: SecretStr = SecretStr("")
+
     # Sandbox
     sandbox_timeout: int = 30
     sandbox_memory_mb: int = 512
     sandbox_image: str = "python:3.12-slim"
     sandbox_container_name: str = "cortexbot-sandbox"
+
+    # Host execution (OWNER trust level draait direct op host i.p.v. Docker)
+    host_execution_enabled: bool = True
+    host_execution_timeout: int = 60
 
     # Paden
     workspace_dir: Path = Path(".")
@@ -62,11 +74,12 @@ class Settings(BaseSettings):
     promotion_threshold: int = 3
 
     # Session & Compaction
-    session_context_max_tokens: int = 4000
-    compaction_token_threshold: int = 3000
-    compaction_message_threshold: int = 30
-    compaction_recent_keep: int = 6
-    compaction_summary_max_tokens: int = 500
+    session_min_messages: int = 6  # Minimum berichten in context (3 user/assistant pairs)
+    session_context_max_tokens: int = 8000
+    compaction_token_threshold: int = 8000
+    compaction_message_threshold: int = 40
+    compaction_recent_keep: int = 10
+    compaction_summary_max_tokens: int = 800
 
     # Connections
     connections_config_path: Path = Path("data/connections.json")
@@ -90,14 +103,43 @@ class Settings(BaseSettings):
     mcp_enabled: bool = True
     mcp_config_path: Path = Path("data/mcp.json")
 
+    # Memo systeem (receptionist)
+    memo_check_interval: int = 300  # Seconden tussen memo checks
+    memo_reminder_hours: str = "4,24,48,168"  # Komma-gescheiden uren voor reminders
+    memo_expiry_hours: int = 168  # Na hoeveel uur een memo verloopt (1 week)
+
     # Extensions
     extensions_enabled: bool = True
     extensions_dir: Path = Path("data/extensions")
+
+    # Consultation (stall recovery)
+    consultation_enabled: bool = True
+    consultation_models: list[str] = [
+        "anthropic/claude-sonnet-4-5",
+        "openai/gpt-4o",
+        "google/gemini-2.5-flash",
+    ]
+
+    # Plan Mode
+    plan_mode_enabled: bool = True
+    plan_mode_require_approval: bool = True
+    plan_reviewer_models: list[str] = [
+        "anthropic/claude-sonnet-4-5",
+        "openai/gpt-4o",
+    ]
 
     # Debounce / batching
     debounce_default_seconds: float = 1.5
     debounce_overrides: dict[str, float] = {"cli": 0.5, "serve-stdin": 0.5}
     debounce_max_wait_seconds: float = 5.0  # Harde limiet: batch wordt geforceerd na max_wait
+
+    # Mesh netwerk
+    mesh_enabled: bool = False
+    mesh_config_path: Path = Path("data/mesh.json")
+    mesh_api_port: int = 7200
+    mesh_secret: SecretStr = SecretStr("")
+    mesh_heartbeat_interval: int = 30  # seconden tussen peer polls
+    mesh_task_timeout: int = 300  # max seconden voor gedelegeerde taak
 
     # Runtime settings (kunnen on-the-fly veranderen)
     streaming: bool = True

@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -311,10 +312,42 @@ class ConnectionManager:
         """Wis de contact cache (na ManageContacts mutaties)."""
         self._contact_cache.clear()
 
+    def create_contact(self, platform_id: str, platform: str, display_name: str) -> None:
+        """Maak een nieuw contact aan in de database (sync, voor auto-create vanuit adapters)."""
+        if not self._db:
+            return
+
+        import sqlite3
+        try:
+            conn = sqlite3.connect(str(self._db.db_path))
+            # Check of contact al bestaat
+            cursor = conn.execute(
+                "SELECT id FROM contacts WHERE platform_id = ? AND platform = ?",
+                (platform_id, platform),
+            )
+            if cursor.fetchone():
+                conn.close()
+                return
+
+            contact_id = uuid.uuid4().hex[:12]
+            conn.execute(
+                "INSERT INTO contacts (id, platform_id, platform, display_name, agent_profile, notes, added_by) "
+                "VALUES (?, ?, ?, ?, 'guest', '', 'auto')",
+                (contact_id, platform_id, platform, display_name),
+            )
+            conn.commit()
+            conn.close()
+
+            # Invalideer cache zodat het contact direct beschikbaar is
+            self.invalidate_contact_cache()
+        except Exception as e:
+            logger.warning("Auto-create contact mislukt: {}", e)
+
     def setup_contact_resolvers(self) -> None:
-        """Koppel contact resolver en agent resolver aan alle adapters."""
+        """Koppel contact resolver, creator en agent resolver aan alle adapters."""
         for adapter in self._adapters.values():
             adapter.contact_resolver = self.resolve_contact
+            adapter.contact_creator = self.create_contact
             # Koppel agent resolver als de adapter het ondersteunt
             if hasattr(adapter, "agent_resolver"):
                 adapter.agent_resolver = self.get_agent
@@ -330,7 +363,7 @@ async def _setup_core(
     from cortexbot.brain.cortex import Cortex
     from cortexbot.brain.llm import LLMClient
     from cortexbot.bus.queue import MessageBus
-    from cortexbot.security.sandbox import DockerSandbox
+    from cortexbot.security.sandbox import DockerSandbox, HostExecutor
     from cortexbot.store.database import Database
     from cortexbot.tools.agents import ManageAgents
     from cortexbot.tools.contacts import ManageContacts
@@ -356,12 +389,18 @@ async def _setup_core(
         timeout=settings.sandbox_timeout,
     )
 
+    host_executor = (
+        HostExecutor(workspace, timeout=settings.host_execution_timeout)
+        if settings.host_execution_enabled
+        else None
+    )
+
     tools = ToolRegistry()
     tools.register(ReadFile(workspace))
     tools.register(WriteFile(workspace, protected_patterns=settings.protected_patterns))
     tools.register(EditFile(workspace, protected_patterns=settings.protected_patterns))
     tools.register(ListDir(workspace))
-    tools.register(ShellExec(sandbox))
+    tools.register(ShellExec(sandbox, host_executor=host_executor))
     tools.register(ManageAgents(settings.connections_config_path))
     tools.register(ManageContacts(db, settings.connections_config_path))
 
@@ -382,14 +421,33 @@ async def _setup_core(
         tools.register(RestartServer(restart_event, db=db))
 
     # Cross-connection messaging
-    from cortexbot.tools.messaging import SendMessage
+    from cortexbot.tools.messaging import RelayToOwner, SaveMemo, SendMessage
     send_msg = SendMessage(bus, db=db)
     tools.register(send_msg)
+
+    # SaveMemo tool (receptionist memo systeem)
+    save_memo = SaveMemo(bus, db, settings.connections_config_path)
+    tools.register(save_memo)
+
+    # Relay tool als backward-compatible alias voor SaveMemo
+    relay = RelayToOwner(bus, settings.connections_config_path, save_memo=save_memo)
+    tools.register(relay)
+
+    # VerifyContact tool (DOB verificatie voor receptionist flow)
+    from cortexbot.tools.contacts import VerifyContact
+    tools.register(VerifyContact(db))
+
+    # ManageMemos tool (owner memo beheer)
+    from cortexbot.tools.memos import ManageMemos
+    tools.register(ManageMemos(db))
 
     projects_dir = workspace / settings.projects_dir
     projects_dir.mkdir(parents=True, exist_ok=True)
 
     cortex = Cortex(settings, db, llm, bus, tools)
+
+    # Session_manager injecteren in relay_to_owner (na Cortex creatie)
+    relay.set_session_manager(cortex.session_manager)
 
     # ManageSession tool: heeft session_manager nodig, dus na Cortex creatie
     from cortexbot.tools.session import ManageSession
@@ -407,6 +465,38 @@ async def _setup_core(
     cortex._skill_registry = skill_registry
     tools.register(ManageSkills(settings.skills_dir, on_changed=skill_registry.load))
 
+    # Mesh netwerk (optioneel)
+    mesh_server = None
+    mesh_client = None
+    mesh_registry = None
+    mesh_config = None
+    if settings.mesh_enabled:
+        import json as _mesh_json
+        from cortexbot.mesh.client import MeshClient
+        from cortexbot.mesh.models import MeshConfig
+        from cortexbot.mesh.registry import NodeRegistry
+        from cortexbot.mesh.server import MeshServer
+        from cortexbot.mesh.tools import QueryNodes
+
+        mesh_config_path = Path(settings.mesh_config_path)
+        if mesh_config_path.exists():
+            mesh_data = _mesh_json.loads(mesh_config_path.read_text(encoding="utf-8"))
+            mesh_config = MeshConfig.from_dict(mesh_data)
+
+            mesh_registry = NodeRegistry()
+            mesh_secret = settings.mesh_secret.get_secret_value()
+            mesh_client = MeshClient(secret=mesh_secret)
+            mesh_server = MeshServer(
+                mesh_config=mesh_config,
+                registry=mesh_registry,
+                tool_registry=tools,
+                secret=mesh_secret,
+            )
+            tools.register(QueryNodes(mesh_registry, local_node_id=mesh_config.node.id))
+            logger.info("Mesh netwerk geconfigureerd: node={}", mesh_config.node.id)
+        else:
+            logger.warning("Mesh enabled maar {} niet gevonden", mesh_config_path)
+
     # MCP client integratie
     mcp_manager = None
     if settings.mcp_enabled:
@@ -415,6 +505,11 @@ async def _setup_core(
         mcp_tool_count = await mcp_manager.initialize(tools)
         if mcp_tool_count > 0:
             logger.info("{} MCP tools geregistreerd", mcp_tool_count)
+
+        # Inject ToolRegistry in WebFetch voor Playwright SPA fallback
+        web_fetch = tools.get("web_fetch")
+        if web_fetch:
+            web_fetch.set_tool_registry(tools)
 
     # Hook registry (altijd aanwezig, ook zonder extensions)
     from cortexbot.brain.hooks import HookRegistry
@@ -437,14 +532,17 @@ async def _setup_core(
         if ext_count > 0:
             logger.info("{} extensions geladen", ext_count)
 
-    return db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry
+    return (
+        db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry,
+        mesh_server, mesh_client, mesh_registry, mesh_config,
+    )
 
 
 async def _run_chat(message: str | None = None, rebirth: bool = False) -> None:
     """Start het chat systeem."""
     from cortexbot.brain.io import OutputFormatter, TaskParser
 
-    db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry = await _setup_core()
+    db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry, *_mesh = await _setup_core()
 
     if rebirth:
         console.print("[yellow]Rebirth: alle state wordt gewist...[/yellow]")
@@ -483,9 +581,11 @@ async def _run_chat(message: str | None = None, rebirth: bool = False) -> None:
         formatter = OutputFormatter()
 
         cortex.on_debug = formatter.print_debug
+        cortex.on_agent_context = formatter.print_agent_context
         cortex.on_thinking = (
             lambda label: formatter.start_thinking(label) if label else formatter.stop_thinking()
         )
+        cortex.on_thinking_tokens = formatter.thinking.add_tokens
         await cortex.initialize()
 
         if settings.streaming:
@@ -552,9 +652,11 @@ async def _run_chat(message: str | None = None, rebirth: bool = False) -> None:
         cli_adapter._settings = settings
 
         cortex.on_debug = formatter.print_debug
+        cortex.on_agent_context = formatter.print_agent_context
         cortex.on_thinking = (
             lambda label: formatter.start_thinking(label) if label else formatter.stop_thinking()
         )
+        cortex.on_thinking_tokens = formatter.thinking.add_tokens
         await cortex.initialize()
 
         if settings.streaming:
@@ -599,34 +701,125 @@ async def _serve_stdin_loop(
     bus: Any,
     cortex: Any,
     agent_profile: Any,
+    shutdown_event: asyncio.Event | None = None,
+    render_response: Any = None,
 ) -> None:
-    """Lees berichten van stdin en toon responses in serve modus."""
+    """Lees berichten van stdin en toon responses in serve modus.
+
+    Gebruikt prompt_toolkit voor een persistent input veld onderaan het scherm.
+    Alle output (debug, responses, notificaties) scrollt erboven.
+    """
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.formatted_text import HTML
+    from prompt_toolkit.history import InMemoryHistory
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.patch_stdout import patch_stdout
+
     from cortexbot.brain.io import TaskParser
     from cortexbot.bus.events import InboundMessage
+    from cortexbot.models.types import ExecutionMode
 
     adapter_id = "serve-stdin"
     bus.register_adapter(adapter_id)
     parser = TaskParser()
+    stop_event = asyncio.Event()
 
     session_id = await cortex.session_manager.get_or_create(
         source=adapter_id, reply_to="", user_id="serve-user"
     )
 
+    # Mode state + key bindings
+    current_mode: list[ExecutionMode] = [ExecutionMode.AUTO]  # mutable container
+
+    bindings = KeyBindings()
+
+    @bindings.add("s-tab")
+    def _cycle(event: Any) -> None:
+        current_mode[0] = current_mode[0].next()
+        event.app.invalidate()
+
+    @bindings.add("escape")
+    def _cancel(event: Any) -> None:
+        cortex.request_cancel()
+        console.print("\n  [yellow]Onderbroken (Esc)[/yellow]")
+
+    @bindings.add("c-c")
+    def _ctrl_c(event: Any) -> None:
+        """Ctrl+C: sluit prompt_toolkit af zodat shutdown kan starten."""
+        event.app.exit(exception=KeyboardInterrupt)
+
+    _mode_colors = {
+        ExecutionMode.AUTO: "ansigreen",
+        ExecutionMode.PLAN: "ansiyellow",
+        ExecutionMode.CHAT: "ansicyan",
+    }
+
+    def _get_prompt() -> HTML:
+        mode = current_mode[0]
+        color = _mode_colors[mode]
+        return HTML(f"<b>cortex</b> <{color}>[{mode.value}]</{color}>> ")
+
+    def _toolbar() -> HTML:
+        mode = current_mode[0]
+        color = _mode_colors[mode]
+        return HTML(
+            f"  <{color}>{mode.value} mode</{color}>"
+            "  <style bg='' fg='ansigray'>shift+tab to cycle | esc to cancel</style>"
+        )
+
+    pt_session = PromptSession(
+        history=InMemoryHistory(),
+        key_bindings=bindings,
+        bottom_toolbar=_toolbar,
+    )
+
+    # Pending ask_user correlation ID -- als gezet, wordt het volgende
+    # stdin-antwoord als reply gestuurd i.p.v. als nieuwe taak.
+    _pending_correlation: list[str] = []  # mutable container
+    _pending_choices: dict[str, list[str]] = {}  # correlation_id -> keuze-opties
+
     async def _read_stdin() -> None:
-        loop = asyncio.get_event_loop()
-        while True:
+        while not stop_event.is_set():
             try:
-                line = await loop.run_in_executor(None, sys.stdin.readline)
-            except (ValueError, OSError):
-                # stdin is gesloten (shutdown)
+                line = await pt_session.prompt_async(
+                    _get_prompt, bottom_toolbar=_toolbar,
+                )
+            except (EOFError, KeyboardInterrupt):
+                stop_event.set()
+                if shutdown_event:
+                    shutdown_event.set()
                 break
-            if not line:  # EOF
+            except Exception:
+                logger.exception("Fout in prompt_async")
+                stop_event.set()
                 break
             line = line.strip()
             if not line:
                 continue
 
+            # Als er een ask_user wacht, stuur antwoord als reply
+            if _pending_correlation:
+                corr_id = _pending_correlation.pop(0)
+                answer = line
+                # Match nummer-input naar keuze als er choices waren
+                choices = _pending_choices.pop(corr_id, None)
+                if choices and line.isdigit():
+                    idx = int(line) - 1
+                    if 0 <= idx < len(choices):
+                        answer = choices[idx]
+                reply_task = parser.parse(answer)
+                reply_msg = InboundMessage(
+                    task=reply_task,
+                    session_id=session_id,
+                    source=adapter_id,
+                    agent_profile=agent_profile,
+                    correlation_id=corr_id,
+                )
+                await bus.publish_inbound(reply_msg)
+                continue
+
             task = parser.parse(line)
+            task.context["mode"] = current_mode[0]
             msg = InboundMessage(
                 task=task,
                 session_id=session_id,
@@ -635,47 +828,420 @@ async def _serve_stdin_loop(
             )
             await bus.publish_inbound(msg)
 
-    async def _write_stdout() -> None:
-        while True:
-            response = await bus.get_outbound(adapter_id=adapter_id)
-            console.print(f"\n[bold]cortex>[/bold] {response.content}\n")
+    async def _select_choice(choices: list[str]) -> str:
+        """Toon een interactief keuzemenu via gum choose (extern proces).
 
-    read_task = asyncio.create_task(_read_stdin())
-    write_task = asyncio.create_task(_write_stdout())
-    try:
-        await asyncio.gather(read_task, write_task)
-    except asyncio.CancelledError:
-        read_task.cancel()
-        write_task.cancel()
+        Gum handelt zijn eigen TTY input af, dus geen conflict met prompt_toolkit.
+        Valt terug op genummerde input als gum niet beschikbaar is.
+        """
+        import shutil
+        import subprocess
+
+        if not shutil.which("gum"):
+            # Fallback: genummerde keuze via _pending_correlation
+            logger.warning("gum niet gevonden voor keuzemenu")
+            return choices[0]
+
+        def _run_gum() -> str:
+            result = subprocess.run(
+                ["gum", "choose", "--cursor.foreground=6", "--header=Kies een optie:"] + choices,
+                capture_output=True,
+                text=True,
+            )
+            return result.stdout.strip() if result.returncode == 0 else choices[0]
+
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, _run_gum)
+
+    async def _write_stdout() -> None:
+        while not stop_event.is_set():
+            try:
+                response = await asyncio.wait_for(
+                    bus.get_outbound(adapter_id=adapter_id),
+                    timeout=1.0,
+                )
+            except asyncio.TimeoutError:
+                continue
+
+            # Achtergrondnotificaties worden al getoond via _serve_debug, skippen
+            if response.notification_type:
+                continue
+
+            # ask_user met choices: toon genummerde opties, wacht op antwoord via prompt
+            choices = response.metadata.get("choices")
+            if response.metadata.get("ask_user") and response.correlation_id and choices:
+                # Registreer correlation VOOR het printen om race condition te voorkomen
+                _pending_choices[response.correlation_id] = choices
+                _pending_correlation.append(response.correlation_id)
+                choice_lines = "\n".join(
+                    f"  [bold cyan]{i}[/bold cyan]. {c}" for i, c in enumerate(choices, 1)
+                )
+                console.print(f"\n[bold]cortex>[/bold] {response.content}\n\n{choice_lines}\n")
+                continue
+
+            # ask_user zonder choices: vrije tekst
+            if response.metadata.get("ask_user") and response.correlation_id:
+                _pending_correlation.append(response.correlation_id)
+                console.print(f"\n[bold]cortex>[/bold] {response.content}\n")
+                continue
+
+            # Render response via callback (panel-integratie) of fallback
+            if render_response:
+                render_response(response.content)
+            else:
+                console.print(f"\n[bold]cortex>[/bold] {response.content}\n")
+
+    with patch_stdout(raw=True):
+        read_task = asyncio.create_task(_read_stdin())
+        write_task = asyncio.create_task(_write_stdout())
+        try:
+            await asyncio.gather(read_task, write_task)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            stop_event.set()
+            if shutdown_event:
+                shutdown_event.set()
+            read_task.cancel()
+            write_task.cancel()
+            # Wacht kort zodat prompt_toolkit terminal kan herstellen
+            try:
+                await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                pass
+
+
+def _render_boot_dashboard(
+    cortex: Any,
+    manager: Any,
+    hypothalamus: Any,
+    settings: Any,
+    boot_log: list[str],
+    mcp_tool_count: int = 0,
+    extension_count: int = 0,
+    mesh_peer_count: int = 0,
+    mesh_config: Any = None,
+    mesh_registry: Any = None,
+) -> None:
+    """Render een gegroepeerd boot dashboard met Rich panels."""
+    from datetime import datetime as _dt
+    from rich.columns import Columns
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+
+    ts = _dt.now().strftime("%H:%M:%S")
+
+    # --- SYSTEM BOOT panel ---
+    boot_lines: list[str] = []
+    for entry in boot_log:
+        boot_lines.append(f"[dim]{entry}[/dim]")
+    boot_lines.append(f"[green]System ready[/green] [dim]{ts}[/dim]")
+    boot_panel = Panel(
+        "\n".join(boot_lines),
+        title="[bold dim]SYSTEM BOOT[/bold dim]",
+        border_style="bright_black",
+        padding=(0, 1),
+    )
+
+    # --- IDENTITY panel ---
+    soul_len = len(cortex._soul)
+    pers_len = len(cortex._personality)
+
+    def _bar(length: int, max_len: int = 200) -> str:
+        filled = min(10, int(length / max_len * 10))
+        return "[green]" + "#" * filled + "[/green]" + "[bright_black]" + "-" * (10 - filled) + "[/bright_black]"
+
+    identity_lines = [
+        f"  Soul         [{_bar(soul_len)}] {soul_len} chars",
+        f"  Personality  [{_bar(pers_len)}] {pers_len} chars",
+        f"  Status       [bold green]ONLINE[/bold green] [dim](Serve Modus)[/dim]",
+    ]
+    identity_panel = Panel(
+        "\n".join(identity_lines),
+        title="[bold dim]CORTEX IDENTITY[/bold dim]",
+        border_style="bright_black",
+        padding=(0, 1),
+    )
+
+    # --- CONNECTIONS panel ---
+    conn_info = manager.get_connections_info()
+    conn_lines: list[str] = []
+    for c in conn_info:
+        enabled = c.get("enabled", "True") == "True"
+        status = "[green]on[/green]" if enabled else "[red]off[/red]"
+        conn_lines.append(f"  {c['id']:<12} {c['type']:<10} {status}")
+    if not conn_lines:
+        conn_lines.append("  [dim]geen connecties[/dim]")
+    connections_panel = Panel(
+        "\n".join(conn_lines),
+        title="[bold dim]CONNECTIONS[/bold dim]",
+        border_style="bright_black",
+        padding=(0, 1),
+    )
+
+    # --- SUBSYSTEMS panel ---
+    tool_count = len(list(cortex._tools.list_tools()))
+    sub_lines = [
+        f"  Tools        [bold]{tool_count}[/bold] registered",
+    ]
+    if mcp_tool_count > 0:
+        sub_lines.append(f"  MCP          [bold]{mcp_tool_count}[/bold] external tools")
+    if extension_count > 0:
+        sub_lines.append(f"  Extensions   [bold]{extension_count}[/bold] loaded")
+    if mesh_peer_count > 0:
+        sub_lines.append(f"  Mesh         [bold]{mesh_peer_count}[/bold] peers configured")
+
+    # Budget info
+    budget = settings.daily_budget_usd
+    if budget and budget > 0:
+        sub_lines.append(f"  Budget       [bold]${budget:.2f}[/bold]/day")
+    else:
+        token_budget = settings.daily_token_budget
+        sub_lines.append(f"  Budget       [bold]{token_budget:,}[/bold] tokens/day")
+
+    subsystems_panel = Panel(
+        "\n".join(sub_lines),
+        title="[bold dim]SUBSYSTEMS[/bold dim]",
+        border_style="bright_black",
+        padding=(0, 1),
+    )
+
+    # --- HYPOTHALAMUS panel (optioneel) ---
+    hypo_panel = None
+    if hypothalamus and hypothalamus.purposes:
+        active = len([p for p in hypothalamus.purposes.values() if p.status == "active"])
+        pulse = settings.purpose_pulse_interval
+        hypo_lines = [
+            f"  Purposes     [bold]{active}[/bold] active",
+            f"  Pulse        every [bold]{pulse}s[/bold]",
+        ]
+        hypo_panel = Panel(
+            "\n".join(hypo_lines),
+            title="[bold dim]HYPOTHALAMUS[/bold dim]",
+            border_style="bright_black",
+            padding=(0, 1),
+        )
+
+    # --- MESH NETWORK panel (optioneel) ---
+    mesh_panel = None
+    if mesh_config and mesh_registry:
+        node_line = f"  [bold]{mesh_config.node.name}[/bold] [dim]({mesh_config.node.id})[/dim]  |  role: {mesh_config.node.role}  |  port: {mesh_config.node.api_port}"
+        peer_lines = []
+        for peer in mesh_config.peers:
+            node = mesh_registry.get_node(peer.id)
+            if node and node.status != "offline":
+                status = "[green]online[/green]" if node.status == "online" else "[yellow]busy[/yellow]"
+            else:
+                status = "[dim]pending[/dim]"
+            peer_lines.append(f"  {peer.id:<16} {peer.tailscale_hostname:<18} {status}")
+        separator = "  " + "[bright_black]" + "-" * 48 + "[/bright_black]"
+        mesh_lines = [node_line, separator] + (peer_lines if peer_lines else ["  [dim]geen peers geconfigureerd[/dim]"])
+        mesh_panel = Panel(
+            "\n".join(mesh_lines),
+            title="[bold dim]MESH NETWORK[/bold dim]",
+            border_style="bright_black",
+            padding=(0, 1),
+        )
+
+    # --- Render ---
+    console.print()
+    console.print(boot_panel)
+    console.print(Columns([identity_panel, connections_panel], equal=True, expand=True))
+
+    # Derde rij: subsystems + optioneel hypothalamus
+    row3 = [subsystems_panel]
+    if hypo_panel:
+        row3.append(hypo_panel)
+    console.print(Columns(row3, equal=True, expand=True))
+
+    # Mesh panel op eigen rij (volle breedte)
+    if mesh_panel:
+        console.print(mesh_panel)
+    console.print()
 
 
 async def _run_serve() -> None:
     """Start CortexBot in headless modus met stdin input."""
+    from datetime import datetime as _dt
+
     restart_event = asyncio.Event()
+    shutdown_event = asyncio.Event()
+    boot_log: list[str] = []
 
-    db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry = await _setup_core(
-        restart_event=restart_event,
-    )
+    def _boot_log(entry: str) -> None:
+        ts = _dt.now().strftime("%H:%M:%S")
+        boot_log.append(f"{ts}  {entry}")
 
-    # Serve mode: toon relevante activiteit op de console
-    def _serve_debug(mod: str, msg: str) -> None:
+    # Check of de database niet gelockt is door een ander proces
+    console.print("[dim]CortexBot starting...[/dim]")
+    _boot_log("Core subsystems laden...")
+    try:
+        (
+            db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry,
+            mesh_server, mesh_client, mesh_registry, mesh_config,
+        ) = await asyncio.wait_for(
+            _setup_core(restart_event=restart_event),
+            timeout=15.0,
+        )
+    except asyncio.TimeoutError:
+        console.print(
+            "\n[bold red]Startup timeout[/bold red] -- de database is waarschijnlijk "
+            "gelockt door een ander proces.\n"
+        )
+        # Zoek blokkerende processen
+        import subprocess
+        try:
+            result = subprocess.run(
+                ["lsof", str(settings.db_path)],
+                capture_output=True, text=True, timeout=3,
+            )
+            if result.stdout.strip():
+                console.print("[dim]Processen die de database vasthouden:[/dim]")
+                for line in result.stdout.strip().split("\n")[1:]:  # skip header
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        console.print(f"  PID [bold]{parts[1]}[/bold]  {parts[0]}")
+                console.print(f"\n[dim]Gebruik: kill <PID> om het proces te stoppen[/dim]\n")
+            else:
+                console.print("[dim]Geen blokkerende processen gevonden via lsof[/dim]\n")
+        except Exception:
+            console.print(f"[dim]Check handmatig: lsof {settings.db_path}[/dim]\n")
+        return
+
+    # Tijdens boot: stille debug (alleen loggen, niet printen)
+    def _silent_debug(mod: str, msg: str) -> None:
         logger.debug("{}: {}", mod, msg)
-        # Toon alleen interessante modules op de console
-        if mod in ("Cortex", "Amygdala", "Tools", "Cerebellum"):
-            console.print(f"  [dim]{mod:>12}[/dim] {msg}")
 
-    cortex.on_debug = _serve_debug
+    cortex.on_debug = _silent_debug
+    _boot_log("Identity & Router laden...")
     await cortex.initialize()
+    _boot_log("Identity geladen")
+
+    # Serve mode runtime debug handler met task groepering
+    _task_group_open = False
+    _last_ts = ""
+    # Prefix breedte: "  │  HH:MM:SS  MODULE_NAME  " = ~31 chars
+    _PREFIX_WIDTH = 31
+
+    def _truncate(msg: str, extra_prefix: int = 0) -> str:
+        """Kap bericht af zodat het op 1 regel past binnen de console."""
+        max_w = console.width - _PREFIX_WIDTH - extra_prefix
+        if max_w < 20:
+            max_w = 20
+        if len(msg) > max_w:
+            return msg[: max_w - 3] + "..."
+        return msg
+
+    def _ts_col() -> str:
+        """Geef timestamp terug, maar alleen als die veranderd is."""
+        nonlocal _last_ts
+        ts = _dt.now().strftime("%H:%M:%S")
+        if ts == _last_ts:
+            return "        "  # 8 spaties (zelfde breedte als HH:MM:SS)
+        _last_ts = ts
+        return f"[dim]{ts}[/dim]"
+
+    def _serve_task_start(source: str, description: str, ctx: dict) -> None:
+        """Render de header van een nieuwe taak-groep met source en sender info."""
+        nonlocal _task_group_open, _last_ts
+        if _task_group_open:
+            console.print("  [dim]╰──────────────────────────────────────────────[/dim]")
+        _task_group_open = True
+        _last_ts = ""  # Reset zodat eerste regel in groep altijd tijd toont
+
+        # Sender info samenstellen
+        sender_parts: list[str] = []
+        if source and source not in ("serve-stdin", "awakening", "hypothalamus"):
+            sender_parts.append(f"[bold cyan]{source}[/bold cyan]")
+
+        # Contact naam (voorrang boven push_name)
+        contact = ctx.get("contact", {})
+        contact_name = contact.get("name", "")
+
+        # WhatsApp: contact of push_name (niet beide)
+        if contact_name:
+            sender_parts.append(f"[green]{contact_name}[/green]")
+        elif ctx.get("whatsapp_push_name"):
+            sender_parts.append(ctx["whatsapp_push_name"])
+
+        # Discord: contact of display_name (niet beide) + channel
+        if not contact_name and ctx.get("discord_display_name"):
+            sender_parts.append(ctx["discord_display_name"])
+        if ctx.get("discord_channel"):
+            sender_parts.append(f"[dim]#{ctx['discord_channel']}[/dim]")
+
+        sender_str = " ".join(sender_parts)
+        if sender_str:
+            sender_str = f" {sender_str}"
+
+        # Taakbeschrijving
+        desc = description.strip()
+        if len(desc) > 60:
+            desc = desc[:57] + "..."
+
+        console.print(f"\n  [dim]╭─[/dim]{sender_str} [bold]{desc}[/bold]")
+
+    def _serve_debug(mod: str, msg: str) -> None:
+        nonlocal _task_group_open
+        logger.debug("{}: {}", mod, msg)
+
+        # Alleen relevante modules tonen
+        if mod not in ("Cortex", "Amygdala", "Tools", "Cerebellum", "Router", "LLM", "Strategies", "Skills", "Hippocampus", "Planner", "Mentions"):
+            return
+
+        # Taak start wordt nu via on_task_start afgehandeld
+        if mod == "Cortex" and msg.startswith("Taak ontvangen"):
+            return
+
+        # Taak klaar -> sluit groep
+        if mod == "Cortex" and msg.startswith("Antwoord ->"):
+            target = msg.split("->")[1].split(":")[0].strip() if "->" in msg else "?"
+            if target == "serve-stdin":
+                # Panel open laten -- _render_serve_response sluit het met volledige content
+                return
+            # Externe bronnen: toon preview en sluit groep
+            raw_preview = msg.split(":", 1)[1].strip() if ":" in msg.split("->", 1)[-1] else ""
+            max_preview = console.width - len(target) - 8
+            preview = raw_preview[:max_preview] if len(raw_preview) > max_preview else raw_preview
+            console.print(f"  [dim]╰─>[/dim] [bold cyan]{target}[/bold cyan] {preview}")
+            _task_group_open = False
+            return
+
+        ts = _ts_col()
+
+        # Klaar-stats
+        if mod == "Cortex" and msg.startswith("Klaar:"):
+            console.print(f"  [dim]│[/dim]  {ts}  [green]{_truncate(msg)}[/green]")
+            return
+
+        # Achtergrondnotificatie
+        if mod == "Cortex" and msg.startswith("Achtergrondnotificatie:"):
+            prefix = "  [dim]│[/dim] " if _task_group_open else "  "
+            console.print(f"{prefix} {ts}  [dim italic]{_truncate(msg)}[/dim italic]")
+            return
+
+        # Reguliere debug
+        prefix = "  [dim]│[/dim] " if _task_group_open else "  "
+        console.print(f"{prefix} {ts}  [dim]{mod:>12}[/dim]  {_truncate(msg)}")
+
+    def _serve_agent_context(name: str, trust: str, perm: str, model: str | None = None) -> None:
+        ts = _ts_col()
+        parts = [name, trust, perm]
+        if model:
+            parts.append(model)
+        ctx = " / ".join(parts)
+        prefix = "  [dim]│[/dim] " if _task_group_open else "  "
+        console.print(f"{prefix} {ts}  [bold cyan]{'Agent':>12}[/bold cyan]  [dim]{ctx}[/dim]")
 
     bus.on_inbound(cortex.handle_message)
     bus.configure_debounce(
         default_seconds=settings.debounce_default_seconds,
         overrides=settings.debounce_overrides,
-        bypass_sources={"hypothalamus"},
+        bypass_sources={"hypothalamus", "serve-stdin"},
         max_wait_seconds=settings.debounce_max_wait_seconds,
     )
     dispatch_task = asyncio.create_task(bus.dispatch_inbound())
 
+    _boot_log("Connections laden...")
     manager = ConnectionManager(bus, settings, db=db)
     manager.load_config()
     cortex._connections_info = manager.get_connections_info()
@@ -701,6 +1267,7 @@ async def _run_serve() -> None:
 
     # Koppel contact resolvers aan adapters
     manager.setup_contact_resolvers()
+    _boot_log("Connections ready")
 
     # Haal het main agent profile op voor stdin berichten
     from cortexbot.models.agents import AgentProfile, TrustLevel
@@ -788,10 +1355,30 @@ async def _run_serve() -> None:
                 logger.error("Purpose {} timeout na 300s", purpose_id)
                 await hypothalamus.record_result(purpose_id, False, 0, "Timeout")
 
+        def _pulse_feedback(pulse_nr: int, summary: list[dict[str, str]]) -> None:
+            """Toon compacte pulse samenvatting in serve console."""
+            triggered = [s for s in summary if s["status"] == "triggered"]
+            skipped = [s for s in summary if s["status"] == "skip"]
+
+            ts = _dt.now().strftime("%H:%M:%S")
+            if triggered:
+                names = ", ".join(s["id"] for s in triggered)
+                console.print(
+                    f"  [dim]{ts}[/dim]  [dim]Hypothalamus[/dim]  "
+                    f"pulse #{pulse_nr} [green]triggered:[/green] {names}"
+                )
+            else:
+                reasons = "  ".join(f"{s['id']}={s.get('reason', '?')}" for s in skipped)
+                console.print(
+                    f"  [dim]{ts}  Hypothalamus  pulse #{pulse_nr} "
+                    f"geen triggers  {reasons}[/dim]"
+                )
+
         hypothalamus = Hypothalamus(
             db=db,
             settings=settings,
             on_trigger=_purpose_trigger,
+            on_pulse=_pulse_feedback,
             known_connections=list(manager.adapters.keys()),
             error_capture=cortex.error_capture,
         )
@@ -804,26 +1391,218 @@ async def _run_serve() -> None:
         if isinstance(purposes_tool, ManagePurposes):
             purposes_tool._on_changed = hypothalamus.reload
 
-        console.print(
-            f"  [dim]Hypothalamus[/dim] {len(hypothalamus.purposes)} purposes geladen "
-            f"(pulse elke {settings.purpose_pulse_interval}s)"
+        _boot_log(f"Hypothalamus: {len(hypothalamus.purposes)} purposes")
+
+    # --- MemoWatcher (receptionist reminder systeem) ---
+    memo_watcher = None
+    # Zoek owner connectie voor notificaties (prefereer non-CLI)
+    owner_conn_id = ""
+    owner_conn_settings: dict = {}
+    config_path = Path(settings.connections_config_path)
+    if config_path.exists():
+        try:
+            _conn_data = json.loads(config_path.read_text(encoding="utf-8"))
+            _owner_agents = {
+                name for name, ad in _conn_data.get("agents", {}).items()
+                if ad.get("trust_level") == "owner"
+            }
+            _fallback_conn: dict | None = None
+            for _conn in _conn_data.get("connections", []):
+                if _conn.get("enabled", True) and _conn.get("agent") in _owner_agents:
+                    if _conn.get("adapter_type") != "cli":
+                        owner_conn_id = _conn["id"]
+                        owner_conn_settings = _conn.get("settings", {})
+                        break
+                    if _fallback_conn is None:
+                        _fallback_conn = _conn
+            if not owner_conn_id and _fallback_conn:
+                owner_conn_id = _fallback_conn["id"]
+                owner_conn_settings = _fallback_conn.get("settings", {})
+        except Exception:
+            pass
+
+    if owner_conn_id:
+        from cortexbot.brain.memo_watcher import MemoWatcher
+        memo_watcher = MemoWatcher(
+            db=db, bus=bus, settings=settings,
+            owner_connection_id=owner_conn_id,
+            owner_recipient_id=owner_conn_settings.get("owner_id", ""),
         )
+        memo_watcher.start()
+        _boot_log("MemoWatcher gestart")
+
+    # --- Mesh netwerk ---
+    mesh_heartbeat_task = None
+    if mesh_server is not None and mesh_client is not None and mesh_registry is not None and mesh_config is not None:
+        await mesh_server.start()
+        _boot_log(f"Mesh server op poort {mesh_config.node.api_port}")
+
+        # Registreer eigen node in registry
+        from cortexbot.mesh.models import NodeCapabilities as _MeshCaps, NodeInfo as _MeshInfo
+        _local_tools = [t.name for t in tools.list_tools()]
+        _local_caps = _MeshCaps(
+            hardware=list(mesh_config.capabilities.hardware),
+            tools=_local_tools,
+            services=list(mesh_config.capabilities.services),
+            tags=list(mesh_config.capabilities.tags),
+        )
+        mesh_registry.update_node(_MeshInfo(
+            id=mesh_config.node.id,
+            name=mesh_config.node.name,
+            role=mesh_config.node.role,
+            status="online",
+            capabilities=_local_caps,
+        ))
+
+        async def _mesh_heartbeat() -> None:
+            """Poll alle peers parallel, update registry."""
+            import asyncio as _aio
+
+            interval = settings.mesh_heartbeat_interval
+            peers = mesh_config.peers
+            while True:
+                await _aio.sleep(interval)
+                # Parallel health checks
+                results = await _aio.gather(
+                    *(mesh_client.health_check(peer) for peer in peers),
+                    return_exceptions=True,
+                )
+                for peer, result in zip(peers, results):
+                    if isinstance(result, Exception) or result is None:
+                        mesh_registry.mark_offline(peer.id)
+                        logger.debug("Mesh peer {} offline", peer.id)
+                    else:
+                        # Haal ook capabilities op als node nieuw of net online
+                        existing = mesh_registry.get_node(peer.id)
+                        if existing is None or existing.status == "offline":
+                            caps = await mesh_client.get_capabilities(peer)
+                            if caps:
+                                result.capabilities = caps
+                        elif existing:
+                            result.capabilities = existing.capabilities
+                        mesh_registry.update_node(result)
+
+                online = len(mesh_registry.list_online())
+                logger.debug("Mesh heartbeat: {}/{} peers online", online - 1, len(peers))
+
+        mesh_heartbeat_task = asyncio.create_task(_mesh_heartbeat())
+        _boot_log(f"Mesh heartbeat elke {settings.mesh_heartbeat_interval}s ({len(mesh_config.peers)} peers)")
+
+    # Tel MCP tools en extensions voor dashboard
+    mcp_tool_count = len([t for t in tools.list_tools() if t.name.startswith("mcp_")])
+    ext_count = len(extension_registry._manifests) if extension_registry else 0
+    mesh_peer_count = len(mesh_config.peers) if mesh_config else 0
 
     # Start externe adapters (niet CLI) + stdin loop
+    _boot_log("Adapters starten...")
     await manager.start_all(exclude_types={"cli"})
-    stdin_task = asyncio.create_task(_serve_stdin_loop(bus, cortex, main_agent))
+    _boot_log("Adapters ready")
 
-    console.print("[bold green]CortexBot serve modus gestart[/bold green]")
-    console.print("[dim]Typ een bericht of druk Ctrl+C om te stoppen[/dim]")
+    # Render boot dashboard
+    _render_boot_dashboard(
+        cortex, manager, hypothalamus, settings,
+        boot_log, mcp_tool_count=mcp_tool_count, extension_count=ext_count,
+        mesh_peer_count=mesh_peer_count,
+        mesh_config=mesh_config, mesh_registry=mesh_registry,
+    )
+
+    # Wissel naar runtime debug handler
+    cortex.on_debug = _serve_debug
+    cortex.on_agent_context = _serve_agent_context
+    cortex.on_task_start = _serve_task_start
+
+    # Response renderer: toont het volledige antwoord binnen het debug panel
+    def _render_serve_response(content: str) -> None:
+        nonlocal _task_group_open
+        if _task_group_open:
+            # Lege scheiding voor leesbaarheid
+            console.print("  [dim]│[/dim]")
+            # Wrap het antwoord en prefix elke regel met │
+            max_w = console.width - 6  # "  │  " + marge
+            if max_w < 40:
+                max_w = 40
+            import textwrap
+            lines = content.split("\n")
+            wrapped: list[str] = []
+            for line in lines:
+                if not line.strip():
+                    wrapped.append("")
+                else:
+                    wrapped.extend(textwrap.wrap(line, width=max_w) or [""])
+            # Eerste regel met ╰─, rest met inspringen
+            if wrapped:
+                console.print(f"  [dim]╰─[/dim] {wrapped[0]}")
+                for wl in wrapped[1:]:
+                    console.print(f"     {wl}")
+            else:
+                console.print("  [dim]╰─[/dim]")
+            _task_group_open = False
+        else:
+            # Geen open panel -- fallback
+            console.print(f"\n[bold]cortex>[/bold] {content}\n")
+
+    stdin_task = asyncio.create_task(
+        _serve_stdin_loop(bus, cortex, main_agent, shutdown_event, render_response=_render_serve_response)
+    )
+
+    # --- Awakening: laat CortexBot zichzelf melden na (her)start ---
+    async def _awakening() -> None:
+        from cortexbot.bus.events import InboundMessage as AwakeMsg
+        from cortexbot.models.types import Task as AwakeTask
+
+        has_restart_ctx = bool(cortex._restart_context)
+        if has_restart_ctx:
+            prompt = (
+                "Je bent zojuist herstart. Meld je kort aan en geef aan "
+                "dat je weer online bent. Houd het beknopt (1-2 zinnen)."
+            )
+        else:
+            prompt = (
+                "Je bent zojuist opgestart. Meld je kort aan en begroet. "
+                "Houd het beknopt (1-2 zinnen)."
+            )
+
+        adapter_id = "awakening"
+        bus.register_adapter(adapter_id)
+        task = AwakeTask(description=prompt, context={"awakening": True})
+        msg = AwakeMsg(
+            task=task,
+            source=adapter_id,
+            agent_profile=main_agent,
+        )
+        await bus.publish_inbound(msg)
+        try:
+            # Wacht op response (wordt al getoond via debug panel ╰─>)
+            await asyncio.wait_for(
+                bus.get_outbound(adapter_id=adapter_id),
+                timeout=30,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Awakening timeout")
+        except Exception:
+            logger.exception("Awakening fout")
+
+    awakening_task = asyncio.create_task(_awakening())
 
     try:
-        # Wacht op restart signaal OF cancellation
-        await restart_event.wait()
-        logger.info("Restart signaal ontvangen, server wordt herstart...")
+        # Wacht op restart signaal OF shutdown (Ctrl+C)
+        restart_wait = asyncio.create_task(restart_event.wait())
+        shutdown_wait = asyncio.create_task(shutdown_event.wait())
+        done, pending = await asyncio.wait(
+            [restart_wait, shutdown_wait],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for t in pending:
+            t.cancel()
+        if restart_event.is_set():
+            logger.info("Restart signaal ontvangen, server wordt herstart...")
+        else:
+            console.print("\n[dim]Ctrl+C ontvangen, afsluiten...[/dim]")
     except asyncio.CancelledError:
         pass
     finally:
         stdin_task.cancel()
+        awakening_task.cancel()
 
         # Cleanup met timeout zodat een hangende connectie de herstart niet blokkeert
         is_restart = restart_event.is_set()
@@ -837,12 +1616,22 @@ async def _run_serve() -> None:
             if hypothalamus:
                 console.print("[dim]  Purposes stoppen...[/dim]")
                 await hypothalamus.stop()
+            if memo_watcher:
+                await memo_watcher.stop()
+            if mesh_heartbeat_task:
+                mesh_heartbeat_task.cancel()
+            if mesh_server:
+                console.print("[dim]  Mesh server stoppen...[/dim]")
+                await mesh_server.stop()
+            if mesh_client:
+                await mesh_client.close()
+            # Stop adapters VOOR bus shutdown zodat reconnect loops stoppen
+            console.print("[dim]  Connecties sluiten...[/dim]")
+            await manager.stop_all()
             console.print("[dim]  Sessies afronden...[/dim]")
             await cortex.session_manager.cancel_pending_compactions()
             await bus.shutdown()
             dispatch_task.cancel()
-            console.print("[dim]  Connecties sluiten...[/dim]")
-            await manager.stop_all()
             if mcp_manager:
                 console.print("[dim]  MCP servers afsluiten...[/dim]")
                 await mcp_manager.shutdown()
@@ -856,18 +1645,8 @@ async def _run_serve() -> None:
             logger.warning("Cleanup timeout na 10s, forceer herstart")
         console.print("[dim]CortexBot gestopt.[/dim]")
 
-        # Bij restart: execv vervangt het hele proces, stdin cleanup niet nodig.
-        # Dit MOET voor stdin.close() omdat close() blokkeert op macOS
-        # zolang de readline-thread in _serve_stdin_loop wacht op input.
         if restart_event.is_set():
             _exec_restart()
-
-        # Sluit stdin zodat de blokkerende readline-thread in
-        # _serve_stdin_loop stopt (retourneert EOF).
-        try:
-            sys.stdin.close()
-        except OSError:
-            pass
 
 
 @app.command()
@@ -902,8 +1681,11 @@ def serve() -> None:
 
     try:
         asyncio.run(_run_serve())
-    except KeyboardInterrupt:
-        pass
+    except (KeyboardInterrupt, SystemExit):
+        # Terminal herstellen na raw mode
+        import subprocess
+        subprocess.run(["stty", "sane"], stderr=subprocess.DEVNULL)
+        console.print("\n[dim]CortexBot gestopt.[/dim]")
 
 
 @app.command()
@@ -1078,12 +1860,21 @@ def purposes() -> None:
 
         await db.close()
 
-        if not overview:
+        purposes = overview["purposes"]
+        if not purposes:
             console.print("\n  [dim]Geen purposes gevonden in data/purposes/[/dim]\n")
             return
 
         console.print()
-        for p in overview:
+        last_pulse = overview["last_pulse_at"]
+        pulse_count = overview["pulse_count"]
+        if last_pulse:
+            console.print(f"  [dim]Laatste pulse: {last_pulse} (#{pulse_count})[/dim]")
+        else:
+            console.print(f"  [dim]Nog geen pulse uitgevoerd[/dim]")
+        console.print()
+
+        for p in purposes:
             status_color = {
                 "active": "green", "paused": "yellow",
                 "completed": "blue", "failed": "red",
@@ -1101,6 +1892,10 @@ def purposes() -> None:
                 f"totaal: {p['total_runs']} runs  "
                 f"laatste: {p['last_run']}"
             )
+            if p["would_trigger"]:
+                console.print(f"    [green]zou nu triggeren[/green]")
+            elif p["block_reason"]:
+                console.print(f"    [dim]blokkade: {p['block_reason']}[/dim]")
             console.print()
 
     asyncio.run(_show_purposes())

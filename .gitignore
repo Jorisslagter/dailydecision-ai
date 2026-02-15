@@ -17,11 +17,26 @@ logs/*.log
 
 # Data
 data/*.db
+data/*.db-wal
+data/*.db-shm
+data/identity/
 
 # IDE
 .idea/
 .vscode/
 *.swp
+
+# Bridges
+bridges/whatsapp-baileys/auth/
+bridges/whatsapp-baileys/node_modules/
+
+# Runtime data
+data/extensions/tool_logger/data/
+workspace/
+
+# Misc
+.env.blocked
+projects/
 
 # OS
 .DS_Store
