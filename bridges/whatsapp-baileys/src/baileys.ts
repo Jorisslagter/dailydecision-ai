@@ -4,16 +4,29 @@ import {
   DisconnectReason,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
+  downloadMediaMessage,
   type WASocket,
   type BaileysEventMap,
+  type MessageUpsertEvent,
 } from "@whiskeysockets/baileys";
-// Boom is a transitive dep from Baileys, cast error to access output.statusCode
+import { writeFileSync, mkdirSync, existsSync } from "fs";
+import { join, dirname } from "path";
+import { fileURLToPath } from "url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
 
 import qrcode from "qrcode-terminal";
 import pino from "pino";
 import type { MessageEvent, ConnectionEvent, ReadyEvent } from "./protocol.js";
 
 const logger = pino({ level: "warn" });
+
+// Media directory for temporary storage
+const MEDIA_DIR = join(__dirname, "..", "media");
+if (!existsSync(MEDIA_DIR)) {
+  mkdirSync(MEDIA_DIR, { recursive: true });
+}
 
 export type BaileysCallback = (
   event: MessageEvent | ConnectionEvent | ReadyEvent
@@ -94,14 +107,18 @@ export class BaileysClient {
     });
 
     // Incoming messages
-    this.sock.ev.on("messages.upsert", ({ messages, type }) => {
+    this.sock.ev.on("messages.upsert", async ({ messages, type }) => {
       if (type !== "notify") return;
 
       for (const msg of messages) {
         if (!msg.message || msg.key.fromMe) continue;
 
         const text = this.extractText(msg);
-        if (!text) continue;
+        // Extract media info first (async)
+        const mediaInfo = await this.extractMedia(msg);
+        
+        // Skip messages without text OR media (no text + no media = ignore)
+        if (!text && !mediaInfo) continue;
 
         const jid = msg.key.remoteJid ?? "";
         const isGroup = jid.endsWith("@g.us");
@@ -113,13 +130,14 @@ export class BaileysClient {
             id: msg.key.id ?? "",
             jid: isGroup ? participant : jid,
             pushName: msg.pushName ?? "",
-            text,
+            text: text ?? "",
             timestamp: typeof msg.messageTimestamp === "number"
               ? msg.messageTimestamp
               : Date.now() / 1000,
             isGroup,
             groupJid: isGroup ? jid : null,
             groupSubject: null, // Resolved lazily if needed
+            ...mediaInfo,
           },
         });
       }
@@ -129,13 +147,93 @@ export class BaileysClient {
   private extractText(msg: BaileysEventMap["messages.upsert"]["messages"][0]): string | null {
     const m = msg.message;
     if (!m) return null;
-    return (
-      m.conversation ??
-      m.extendedTextMessage?.text ??
-      m.imageMessage?.caption ??
-      m.videoMessage?.caption ??
-      null
-    );
+    // Only extract text from conversation or extendedTextMessage (not media captions)
+    return m.conversation ?? m.extendedTextMessage?.text ?? null;
+  }
+
+  private async extractMedia(msg: BaileysEventMap["messages.upsert"]["messages"][0]): Promise<{
+    hasMedia: boolean;
+    mediaType?: "image" | "video" | "audio" | "document" | "sticker";
+    mediaMimeType?: string;
+    mediaCaption?: string;
+    mediaFileName?: string;
+    mediaData?: string; // base64 encoded
+    mediaSize?: number;
+    mediaWidth?: number;
+    mediaHeight?: number;
+    mediaDuration?: number;
+  } | null> {
+    const m = msg.message;
+    if (!m) return null;
+
+    // Check various media message types
+    const msgTypes = [
+      { key: "imageMessage", type: "image" as const },
+      { key: "videoMessage", type: "video" as const },
+      { key: "audioMessage", type: "audio" as const },
+      { key: "stickerMessage", type: "sticker" as const },
+      { key: "documentMessage", type: "document" as const },
+    ];
+
+    for (const { key, type } of msgTypes) {
+      const mediaMsg = (m as any)[key];
+      if (mediaMsg) {
+        // Download media
+        let mediaData: string | undefined;
+        let mediaSize = 0;
+        let mediaWidth = 0;
+        let mediaHeight = 0;
+        let mediaDuration = 0;
+
+        try {
+          const buffer = await downloadMediaMessage(msg, "buffer");
+          if (buffer) {
+            mediaData = buffer.toString("base64");
+            mediaSize = buffer.length;
+
+            // Get dimensions for images/video
+            if (type === "image" || type === "video" || type === "sticker") {
+              // Try to get dimensions from mediaMsg
+              mediaWidth = (mediaMsg as any).width || 0;
+              mediaHeight = (mediaMsg as any).height || 0;
+            }
+
+            // Get duration for audio/video
+            if (type === "audio" || type === "video") {
+              mediaDuration = (mediaMsg as any).seconds || 0;
+            }
+          }
+        } catch (err) {
+          console.error("[bridge] Failed to download media:", err);
+        }
+
+        return {
+          hasMedia: true,
+          mediaType: type,
+          mediaMimeType: mediaMsg.mimetype ?? "application/octet-stream",
+          mediaCaption: mediaMsg.caption ?? undefined,
+          mediaFileName: mediaMsg.fileName ?? undefined,
+          mediaData,
+          mediaSize,
+          mediaWidth: mediaWidth || undefined,
+          mediaHeight: mediaHeight || undefined,
+          mediaDuration: mediaDuration || undefined,
+        };
+      }
+    }
+
+    return null;
+  }
+
+  async downloadMedia(msg: BaileysEventMap["messages.upsert"]["messages"][0]): Promise<Buffer | null> {
+    if (!this.sock) return null;
+    try {
+      const buffer = await downloadMediaMessage(msg, "buffer");
+      return buffer;
+    } catch (err) {
+      console.error("[bridge] Failed to download media:", err);
+      return null;
+    }
   }
 
   async sendMessage(jid: string, text: string): Promise<void> {

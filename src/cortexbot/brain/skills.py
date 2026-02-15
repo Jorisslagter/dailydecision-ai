@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
-from typing import Any
 
 import yaml
 from loguru import logger
@@ -38,9 +36,19 @@ class SkillRegistry:
         logger.info("{} skills geladen uit {}", len(self._skills), self._skills_dir)
         return len(self._skills)
 
-    def match(self, user_input: str) -> Skill | None:
-        """Zoek de eerste skill die matcht op de gebruikersinvoer."""
+    def match(self, user_input: str, trust_level: str = "owner") -> Skill | None:
+        """Zoek de eerste skill die matcht op de gebruikersinvoer.
+
+        Filtert op min_trust_level: owner > trusted > external.
+        Een skill met min_trust_level="trusted" is beschikbaar voor owner en trusted.
+        """
+        trust_rank = {"owner": 0, "trusted": 1, "external": 2}
+        caller_rank = trust_rank.get(trust_level, 2)
+
         for skill in self._skills.values():
+            skill_rank = trust_rank.get(skill.min_trust_level, 0)
+            if caller_rank > skill_rank:
+                continue  # Caller heeft te weinig rechten
             if skill.trigger.matches(user_input):
                 return skill
         return None

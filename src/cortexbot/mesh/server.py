@@ -32,6 +32,7 @@ class MeshServer:
         rate_limit_per_min: int = 60,
         tls_cert_path: str = "",
         tls_key_path: str = "",
+        tls_ca_path: str = "",
     ) -> None:
         self._config = mesh_config
         self._registry = registry
@@ -42,6 +43,7 @@ class MeshServer:
         self._rate_limit_per_min = rate_limit_per_min
         self._tls_cert_path = tls_cert_path
         self._tls_key_path = tls_key_path
+        self._tls_ca_path = tls_ca_path
         self._start_time = time.monotonic()
         self._active_tasks = 0
         self._app: web.Application | None = None
@@ -143,14 +145,22 @@ class MeshServer:
         return web.json_response(caps)
 
     def _build_ssl_context(self) -> ssl.SSLContext | None:
-        """Bouw SSLContext als TLS geconfigureerd is."""
+        """Bouw SSLContext als TLS geconfigureerd is. Ondersteunt mTLS via CA cert."""
         if not self._tls_cert_path or not self._tls_key_path:
             return None
         try:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(self._tls_cert_path, self._tls_key_path)
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            logger.info("TLS geconfigureerd voor mesh server")
+
+            # mTLS: vereis client certificate als CA pad geconfigureerd is
+            if self._tls_ca_path:
+                ctx.load_verify_locations(self._tls_ca_path)
+                ctx.verify_mode = ssl.CERT_REQUIRED
+                logger.info("mTLS geconfigureerd: client certificates vereist")
+            else:
+                logger.info("TLS geconfigureerd voor mesh server (zonder mTLS)")
+
             return ctx
         except (ssl.SSLError, OSError) as e:
             logger.error("TLS configuratie mislukt: {}", e)

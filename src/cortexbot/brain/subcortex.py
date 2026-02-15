@@ -38,13 +38,19 @@ SUBAGENT_MAX_ITERATIONS = 10
 # Tools die nooit beschikbaar zijn voor subagents
 BLOCKED_TOOLS = {"spawn_agent", "spawn_agents"}
 
+# Tools die de healer rol mag gebruiken (diagnose + fix)
+HEALER_ALLOWED_TOOLS = {
+    # Read (diagnose)
+    "read_file", "list_dir", "grep_search", "glob_find",
+    # Write (fixes doorvoeren)
+    "write_file", "edit_file",
+    # State management
+    "manage_memory", "manage_contacts", "manage_session",
+    # Agents spawnen voor complexere fixes
+    "spawn_agent",
+}
+
 # --- Rol-specifieke system prompts ---
-# TODO: Vul deze aan met prompts die bij elke rol passen.
-# Trade-off: specifiekere prompts geven betere output, maar zijn minder flexibel.
-# Overweeg per rol:
-# - Wat is de kernverantwoordelijkheid?
-# - Welke output-structuur werkt het best?
-# - Welke tools zijn het meest relevant?
 ROLE_PROMPTS: dict[str, str] = {
     "researcher": (
         "Je bent een onderzoeker. Je taak is om informatie te verzamelen, "
@@ -59,6 +65,22 @@ ROLE_PROMPTS: dict[str, str] = {
         "Je bent een code reviewer. Analyseer de gegeven code op correctheid, "
         "leesbaarheid, veiligheid en mogelijke bugs. Wees specifiek en constructief. "
         "Geef concrete suggesties voor verbetering."
+    ),
+    "healer": (
+        "Je bent een self-healing agent. Je analyseert errors en warnings "
+        "die zijn opgetreden tijdens een taak, en voert fixes door.\n\n"
+        "JE TAKEN:\n"
+        "1. Diagnosticeer de root cause van de problemen\n"
+        "2. Voer de fix door als dat mogelijk is (config aanpassen, bestanden repareren, etc.)\n"
+        "3. Rapporteer wat je gedaan hebt\n\n"
+        "JE BEPERKINGEN:\n"
+        "- Je mag GEEN berichten sturen naar gebruikers\n"
+        "- Je mag GEEN shell commando's uitvoeren\n"
+        "- Maak GEEN grote refactors -- alleen gerichte fixes\n\n"
+        "BELANGRIJK:\n"
+        "- Begin je antwoord met FIX_APPLIED als je een wijziging hebt doorgevoerd\n"
+        "- Begin je antwoord met NO_FIX als je alleen diagnosticeert zonder actie\n"
+        "- Rapporteer ALTIJD je bevindingen, ook als er niets te fixen valt."
     ),
     "default": (
         "Je bent een hulpvaardige assistent. Voer de gegeven taak zo goed mogelijk uit."
@@ -125,6 +147,8 @@ class SubCortex:
             if name not in BLOCKED_TOOLS
         }
 
+        # Extra tool filtering wordt per-run toegepast (zie _get_tools_for_role)
+
         # Ingekort agent profile voor subagents
         self._agent_profile = AgentProfile(
             name="subagent",
@@ -134,9 +158,19 @@ class SubCortex:
             max_tokens_per_task=SUBAGENT_MAX_TOKENS,
         )
 
-    def _get_tool_schemas(self) -> list[dict[str, Any]]:
-        """Genereer tool schemas voor de LLM call."""
-        return [tool.to_schema() for tool in self._tools.values()]
+    def _get_tools_for_role(self, role: str) -> dict[str, Tool]:
+        """Filter tools op basis van rol. Healer krijgt alleen read tools."""
+        if role == "healer":
+            return {
+                name: tool for name, tool in self._tools.items()
+                if name in HEALER_ALLOWED_TOOLS
+            }
+        return self._tools
+
+    def _get_tool_schemas(self, role: str = "default") -> list[dict[str, Any]]:
+        """Genereer tool schemas voor de LLM call, gefilterd op rol."""
+        tools = self._get_tools_for_role(role)
+        return [tool.to_schema() for tool in tools.values()]
 
     async def _consume_budget(self, tokens: int, cost_usd: float = 0.0) -> None:
         """Consumeer tokens en kosten van parent budget (thread-safe)."""
@@ -157,11 +191,11 @@ class SubCortex:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": task},
         ]
-        tool_schemas = self._get_tool_schemas()
+        tool_schemas = self._get_tool_schemas(resolved_role)
 
         try:
             result = await asyncio.wait_for(
-                self._agent_loop(messages, tool_schemas, total_tokens),
+                self._agent_loop(messages, tool_schemas, total_tokens, resolved_role),
                 timeout=SUBAGENT_TIMEOUT_SECONDS,
             )
             response, total_tokens, iterations = result
@@ -202,6 +236,7 @@ class SubCortex:
         messages: list[dict[str, Any]],
         tool_schemas: list[dict[str, Any]],
         total_tokens: int,
+        role: str = "default",
     ) -> tuple[str, int, int]:
         """Mini agent loop: LLM -> tool calls -> herhaal."""
         for iteration in range(SUBAGENT_MAX_ITERATIONS):
@@ -238,9 +273,10 @@ class SubCortex:
                 "tool_calls": tool_calls_data,
             })
 
-            # Voer tool calls uit
+            # Voer tool calls uit (met rol-filtering)
+            role_tools = self._get_tools_for_role(role)
             for tc in response.tool_calls:
-                result = await self._execute_tool_call(tc)
+                result = await self._execute_tool_call(tc, role_tools)
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc.id,
@@ -249,8 +285,10 @@ class SubCortex:
 
         return "Maximaal aantal iteraties bereikt.", total_tokens, SUBAGENT_MAX_ITERATIONS
 
-    async def _execute_tool_call(self, tool_call: ToolCall) -> str:
+    async def _execute_tool_call(self, tool_call: ToolCall, available_tools: dict[str, Tool] | None = None) -> str:
         """Voer een tool call uit met risk check."""
+        tools = available_tools or self._tools
+
         # Extra check: blokkeer spawn tools
         if tool_call.name in BLOCKED_TOOLS:
             return f"Tool '{tool_call.name}' is niet beschikbaar voor subagents."
@@ -265,8 +303,8 @@ class SubCortex:
         if warnings:
             logger.warning("Subagent tool argument waarschuwingen: {}", warnings)
 
-        # Zoek tool
-        tool = self._tools.get(tool_call.name)
+        # Zoek tool (in rol-gefilterde set)
+        tool = tools.get(tool_call.name)
         if not tool:
             return f"Onbekende tool: {tool_call.name}"
 

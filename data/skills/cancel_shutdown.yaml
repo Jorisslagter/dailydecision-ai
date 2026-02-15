@@ -1,0 +1,13 @@
+id: cancel_shutdown
+name: Cancel Shutdown
+description: Annuleer een lopende shutdown countdown
+trigger:
+  command: "/cancel_shutdown"
+  pattern: "annuleer.*shutdown|stop.*shutdown|cancel.*shutdown"
+prompt_template: |
+  De gebruiker wil een lopende shutdown annuleren. Gebruik de cancel_shutdown tool.
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: admin

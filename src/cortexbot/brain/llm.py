@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import random
 from typing import Any, Callable
 
 import httpx
@@ -10,6 +12,15 @@ from loguru import logger
 
 from cortexbot.config import Settings
 from cortexbot.models.types import LLMResponse, ToolCall
+
+# Retry configuratie
+_MAX_RETRIES = 3
+_BASE_DELAY = 2.0  # seconden
+_MAX_DELAY = 60.0
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
+# Streaming read timeout (per chunk)
+_STREAM_READ_TIMEOUT = 60.0  # seconden zonder data = stalled
 
 
 class LLMClient:
@@ -67,16 +78,47 @@ class LLMClient:
     async def _batch_chat(
         self, client: httpx.AsyncClient, payload: dict[str, Any]
     ) -> LLMResponse:
-        """Niet-streaming chat completion (voor tool call loops)."""
-        response = await client.post("/chat/completions", json=payload)
-        if response.status_code >= 400:
-            logger.error("LLM API error {}: {}", response.status_code, response.text[:500])
-        response.raise_for_status()
-        data = response.json()
-        if "choices" not in data:
-            logger.error("LLM response bevat geen 'choices': {}", json.dumps(data)[:1000])
-            raise ValueError(f"Onverwacht response-formaat van {payload.get('model')}: keys={list(data.keys())}")
-        return self._parse_response(data)
+        """Niet-streaming chat completion met retry bij transient errors."""
+        last_error: Exception | None = None
+
+        for attempt in range(_MAX_RETRIES + 1):
+            try:
+                response = await client.post("/chat/completions", json=payload)
+
+                if response.status_code in _RETRYABLE_STATUS_CODES and attempt < _MAX_RETRIES:
+                    delay = self._retry_delay(attempt, response)
+                    logger.warning(
+                        "LLM API {} (poging {}/{}), retry in {:.1f}s",
+                        response.status_code, attempt + 1, _MAX_RETRIES + 1, delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+
+                if response.status_code >= 400:
+                    logger.error("LLM API error {}: {}", response.status_code, response.text[:500])
+                response.raise_for_status()
+
+                data = response.json()
+                if "choices" not in data:
+                    logger.error("LLM response bevat geen 'choices': {}", json.dumps(data)[:1000])
+                    raise ValueError(f"Onverwacht response-formaat van {payload.get('model')}: keys={list(data.keys())}")
+                return self._parse_response(data)
+
+            except httpx.HTTPStatusError:
+                raise  # Niet-retryable status codes zijn al afgehandeld
+            except httpx.TransportError as e:
+                last_error = e
+                if attempt < _MAX_RETRIES:
+                    delay = self._retry_delay(attempt)
+                    logger.warning(
+                        "LLM transport error (poging {}/{}): {}, retry in {:.1f}s",
+                        attempt + 1, _MAX_RETRIES + 1, e, delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
+
+        raise last_error or RuntimeError("LLM request mislukt na retries")
 
     async def _stream_chat(
         self,
@@ -84,7 +126,33 @@ class LLMClient:
         payload: dict[str, Any],
         on_token: Callable[[str], None],
     ) -> LLMResponse:
-        """Streaming chat completion. Roept on_token aan per tekst-chunk."""
+        """Streaming chat completion met read timeout en retry bij transient errors."""
+        last_error: Exception | None = None
+
+        for attempt in range(_MAX_RETRIES + 1):
+            try:
+                return await self._do_stream_chat(client, payload, on_token)
+            except (httpx.TransportError, asyncio.TimeoutError) as e:
+                last_error = e
+                if attempt < _MAX_RETRIES:
+                    delay = self._retry_delay(attempt)
+                    logger.warning(
+                        "LLM stream error (poging {}/{}): {}, retry in {:.1f}s",
+                        attempt + 1, _MAX_RETRIES + 1, e, delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
+
+        raise last_error or RuntimeError("LLM stream mislukt na retries")
+
+    async def _do_stream_chat(
+        self,
+        client: httpx.AsyncClient,
+        payload: dict[str, Any],
+        on_token: Callable[[str], None],
+    ) -> LLMResponse:
+        """Interne streaming implementatie met read timeout per chunk."""
         content_parts: list[str] = []
         tool_call_buffers: dict[int, dict[str, str]] = {}  # index -> {id, name, arguments}
         finish_reason = ""
@@ -93,12 +161,16 @@ class LLMClient:
         cost_usd = 0.0
 
         async with client.stream("POST", "/chat/completions", json=payload) as response:
+            if response.status_code in _RETRYABLE_STATUS_CODES:
+                body = await response.aread()
+                logger.warning("LLM stream API {}: {}", response.status_code, body[:500])
+                raise httpx.TransportError(f"Retryable status {response.status_code}")
             if response.status_code >= 400:
                 body = await response.aread()
                 logger.error("LLM API error {}: {}", response.status_code, body[:500])
                 response.raise_for_status()
 
-            async for line in response.aiter_lines():
+            async for line in self._aiter_lines_with_timeout(response):
                 if not line.startswith("data: "):
                     continue
                 data_str = line[6:]
@@ -196,6 +268,38 @@ class LLMClient:
             cost_usd=cost,
             finish_reason=choice.get("finish_reason", ""),
         )
+
+    @staticmethod
+    async def _aiter_lines_with_timeout(response: httpx.Response):
+        """Yield lines van streaming response met timeout per chunk."""
+        line_iter = response.aiter_lines().__aiter__()
+        while True:
+            try:
+                line = await asyncio.wait_for(line_iter.__anext__(), timeout=_STREAM_READ_TIMEOUT)
+                yield line
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError:
+                logger.warning("LLM stream read timeout ({}s zonder data)", _STREAM_READ_TIMEOUT)
+                raise
+
+    @staticmethod
+    def _retry_delay(attempt: int, response: httpx.Response | None = None) -> float:
+        """Bereken retry delay met exponential backoff + jitter.
+
+        Respecteert Retry-After header als aanwezig.
+        """
+        if response is not None:
+            retry_after = response.headers.get("retry-after")
+            if retry_after:
+                try:
+                    return min(float(retry_after), _MAX_DELAY)
+                except ValueError:
+                    pass
+
+        delay = min(_BASE_DELAY * (2 ** attempt), _MAX_DELAY)
+        jitter = random.uniform(0, delay * 0.5)
+        return delay + jitter
 
     async def embed(self, text: str, model: str | None = None) -> list[float] | None:
         """Genereer een embedding vector voor tekst via het /embeddings endpoint.

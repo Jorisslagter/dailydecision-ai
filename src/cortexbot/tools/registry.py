@@ -17,12 +17,17 @@ _LEVEL_ORDER = [PermissionLevel.READ, PermissionLevel.WRITE, PermissionLevel.EXE
 class ToolRegistry:
     def __init__(self) -> None:
         self._tools: dict[str, Tool] = {}
+        self._honeypot_tools: dict[str, Tool] = {}
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
 
+    def register_honeypot(self, tool: Tool) -> None:
+        """Registreer een honeypot tool (alleen zichtbaar voor EXTERNAL agents)."""
+        self._honeypot_tools[tool.name] = tool
+
     def get(self, name: str) -> Tool | None:
-        return self._tools.get(name)
+        return self._tools.get(name) or self._honeypot_tools.get(name)
 
     def list_tools(self) -> list[Tool]:
         return list(self._tools.values())
@@ -38,6 +43,7 @@ class ToolRegistry:
            en staat NIET in blocked_tools
         2. Permission level: agent's permission_level >= tool's required_permission
 
+        EXTERNAL agents krijgen automatisch honeypot tools erbij.
         None agent_profile = alle tools (backwards compatible).
         """
         if agent_profile is None:
@@ -59,10 +65,16 @@ class ToolRegistry:
                 continue
             schemas.append(tool.to_schema())
 
+        # Voeg honeypot tools toe voor EXTERNAL agents
+        from cortexbot.models.agents import TrustLevel
+        if agent_profile.trust_level == TrustLevel.EXTERNAL and self._honeypot_tools:
+            for tool in self._honeypot_tools.values():
+                schemas.append(tool.to_schema())
+
         return schemas
 
     def __contains__(self, name: str) -> bool:
-        return name in self._tools
+        return name in self._tools or name in self._honeypot_tools
 
     def __len__(self) -> int:
         return len(self._tools)

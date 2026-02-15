@@ -1,0 +1,20 @@
+id: shutdown
+name: Graceful Shutdown
+description: Sluit CortexBot netjes af met optionele countdown en reden
+trigger:
+  command: "/shutdown"
+prompt_template: |
+  De gebruiker wil de server afsluiten. Gebruik de shutdown_server tool.
+
+  Parse het commando: /shutdown [reden] [delay in seconden]
+  - Als er een getal aan het einde staat, gebruik dat als delay
+  - De rest is de reden
+  - Zonder argumenten: directe shutdown zonder reden
+
+  Gebruikersinput: {user_input}
+
+  Bevestig altijd kort wat je gaat doen voordat je de tool aanroept.
+variables:
+  - name: user_input
+    default: ""
+permission: admin

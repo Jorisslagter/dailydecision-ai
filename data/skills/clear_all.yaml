@@ -1,0 +1,20 @@
+id: clear_all
+name: Clear All Sessions
+description: Verwijder alle sessies en conversatiegeschiedenis (clean slate)
+trigger:
+  command: "/clear_all"
+  pattern: "wis.*alle.*sessies|clear.*all.*sessions|verwijder.*alle.*gesprekken"
+prompt_template: |
+  De gebruiker wil alle sessies en conversatiegeschiedenis wissen.
+  Dit is een clean slate operatie.
+
+  Gebruik de manage_session tool met action='clear_all'.
+  Geef een optionele reden mee als de gebruiker er een noemt.
+
+  Gebruikersinput: {user_input}
+
+  Bevestig kort wat je hebt gedaan na het uitvoeren.
+variables:
+  - name: user_input
+    default: ""
+permission: write

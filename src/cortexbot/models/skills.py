@@ -45,6 +45,7 @@ class Skill:
     prompt_template: str = ""
     variables: list[SkillVariable] = field(default_factory=list)
     permission: str = "read"
+    min_trust_level: str = "owner"  # owner/trusted/external
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Skill:
@@ -70,4 +71,5 @@ class Skill:
             prompt_template=data.get("prompt_template", ""),
             variables=variables,
             permission=data.get("permission", "read"),
+            min_trust_level=data.get("min_trust_level", "owner"),
         )

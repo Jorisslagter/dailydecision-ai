@@ -56,9 +56,11 @@ class ShellExec(Tool):
         self,
         sandbox: DockerSandbox,
         host_executor: HostExecutor | None = None,
+        process_registry: Any = None,  # ProcessRegistry | None
     ) -> None:
         self.sandbox = sandbox
         self.host_executor = host_executor
+        self.process_registry: Any = process_registry  # Wordt later geïnjecteerd
 
     def _select_executor(self) -> Executor:
         """Kies executor op basis van trust level. Veilig-by-default: Docker sandbox."""
@@ -77,7 +79,7 @@ class ShellExec(Tool):
         )
         return self.sandbox
 
-    async def execute(self, command: str = "", **kwargs: Any) -> str:
+    async def execute(self, command: str = "", background: bool = False, **kwargs: Any) -> str:
         if not command:
             return "Error: commando is vereist"
 
@@ -87,6 +89,27 @@ class ShellExec(Tool):
             return "GEBLOKKEERD: Toegang tot .env bestanden en environment secrets is niet toegestaan."
 
         executor = self._select_executor()
+
+        # Background mode: start proces via ProcessRegistry
+        if background:
+            if self.process_registry is None:
+                return "Error: achtergrondprocessen zijn niet beschikbaar (geen ProcessRegistry)"
+
+            try:
+                proc = await self.process_registry.start(
+                    command=command,
+                    executor_cwd=executor.workspace,
+                    env=getattr(executor, "_env", None),
+                )
+                return (
+                    f"Proces gestart: {proc.id} (pid={proc.pid}) -- "
+                    f"gebruik manage_processes om output te bekijken of te stoppen."
+                )
+            except ValueError as e:
+                return f"Error: {e}"
+            except RuntimeError as e:
+                return f"Error: {e}"
+
         result = executor.execute(command)
 
         output_parts: list[str] = []
@@ -112,7 +135,16 @@ class ShellExec(Tool):
                         "Draait in een Docker container of op de host, "
                         "afhankelijk van je trust level."
                     ),
-                }
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": (
+                        "Draai het commando op de achtergrond. "
+                        "Handig voor langlopende taken (builds, servers, etc.). "
+                        "Gebruik manage_processes om output te bekijken of te stoppen."
+                    ),
+                    "default": False,
+                },
             },
             "required": ["command"],
         }

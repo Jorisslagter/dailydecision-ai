@@ -22,7 +22,7 @@ from cortexbot.bus.events import InboundMessage, OutboundMessage
 from cortexbot.bus.queue import MessageBus
 from cortexbot.connections.base import ConnectionAdapter
 from cortexbot.models.agents import AgentProfile, ConnectionConfig, TrustLevel
-from cortexbot.models.types import ExecutionMode, Task
+from cortexbot.models.types import Attachment, ExecutionMode, Task
 
 # Donkere toolbar stijl met border
 _TOOLBAR_STYLE = Style.from_dict({
@@ -184,31 +184,6 @@ class ChoiceSelector:
         return self._selected
 
 
-async def _select_choice(choices: list[str]) -> str:
-    """Toon een interactief keuzemenu via gum choose (extern proces).
-
-    Gum handelt zijn eigen TTY input af, dus geen conflict met prompt_toolkit.
-    Valt terug op het eerste item als gum niet beschikbaar is.
-    """
-    import shutil
-    import subprocess
-
-    if not shutil.which("gum"):
-        logger.warning("gum niet gevonden, selecteer eerste optie als fallback")
-        return choices[0]
-
-    def _run_gum() -> str:
-        result = subprocess.run(
-            ["gum", "choose", "--cursor.foreground=6", "--header=Kies een optie:"] + choices,
-            capture_output=True,
-            text=True,
-        )
-        return result.stdout.strip() if result.returncode == 0 else choices[0]
-
-    loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, _run_gum)
-
-
 class CLIConnectionAdapter(ConnectionAdapter):
     """REPL adapter die prompt-toolkit gebruikt voor input en Rich voor output.
 
@@ -231,6 +206,7 @@ class CLIConnectionAdapter(ConnectionAdapter):
             key_bindings=self._build_key_bindings(),
             bottom_toolbar=self._bottom_toolbar,
             style=_TOOLBAR_STYLE,
+            multiline=True,
         )
         self._session_id: str = ""  # Wordt gezet in start() via SessionManager
         self._force_new_session: bool = False
@@ -243,14 +219,30 @@ class CLIConnectionAdapter(ConnectionAdapter):
         return self._mode
 
     def _build_key_bindings(self) -> KeyBindings:
-        """Maak key bindings aan met Shift+Tab voor mode cycling."""
+        """Maak key bindings aan.
+
+        - Shift+Tab: cycle execution mode
+        - Enter: submit als er tekst is (multiline via Escape+Enter of Alt+Enter)
+        """
         bindings = KeyBindings()
 
         @bindings.add("s-tab")
         def _cycle_mode(event: Any) -> None:
             self._mode = self._mode.next()
-            # Invalideer de prompt zodat de mode direct zichtbaar wordt
             event.app.invalidate()
+
+        @bindings.add("enter")
+        def _submit_or_newline(event: Any) -> None:
+            """Enter submit het bericht. In een lege buffer doet Enter niets."""
+            buf = event.current_buffer
+            if buf.text.strip():
+                buf.validate_and_handle()
+            # Lege input: negeer (voorkomt lege submits)
+
+        @bindings.add("escape", "enter")
+        def _insert_newline(event: Any) -> None:
+            """Escape+Enter (Alt+Enter) voegt een newline toe."""
+            event.current_buffer.insert_text("\n")
 
         return bindings
 
@@ -284,7 +276,7 @@ class CLIConnectionAdapter(ConnectionAdapter):
         pt_color = self._MODE_TOOLBAR_COLORS[self._mode]
         return [
             (f"bold {pt_color}", f"  {label}"),
-            ("#666666", "  shift+tab to cycle | esc to cancel"),
+            ("#666666", "  shift+tab to cycle | alt+enter for newline | esc to cancel"),
         ]
 
     async def start(self) -> None:
@@ -394,8 +386,10 @@ class CLIConnectionAdapter(ConnectionAdapter):
                 await self._handle_switch_command(user_input)
                 continue
 
-            # Gewone taak
-            task = self._parser.parse(user_input)
+            # Gewone taak -- detecteer bestandspaden als bijlagen
+            cleaned_input, file_attachments = self._extract_file_attachments(user_input)
+            task = self._parser.parse(cleaned_input or user_input)
+            task.attachments.extend(file_attachments)
             task.context["mode"] = self._mode
             message = InboundMessage(
                 task=task,
@@ -521,7 +515,7 @@ class CLIConnectionAdapter(ConnectionAdapter):
                 # ask_user met choices: interactief keuzemenu
                 choices = response.metadata.get("choices")
                 if response.metadata.get("ask_user") and response.correlation_id and choices:
-                    # Pauzeer escape listener zodat stdin vrij is voor het keuzemenu
+                    # Pauzeer escape listener zodat stdin vrij is voor de selector
                     stop_event.set()
                     escape_task.cancel()
                     await asyncio.sleep(0.05)
@@ -531,7 +525,13 @@ class CLIConnectionAdapter(ConnectionAdapter):
                     self._formatter.console.print(response.content)
                     self._formatter.console.print()
                     try:
-                        selected = await _select_choice(choices)
+                        # Gebruik ChoiceSelector (zelfde als budget choices)
+                        selector = ChoiceSelector(choices)
+                        selected_idx = await asyncio.get_event_loop().run_in_executor(
+                            None, selector.run_sync
+                        )
+                        selected = choices[selected_idx]
+
                         # Edit instructions: vraag om vrije tekst
                         if selected.lower() == "edit instructions":
                             self._formatter.console.print()
@@ -542,6 +542,12 @@ class CLIConnectionAdapter(ConnectionAdapter):
                                 ),
                             )
                             selected = edit_input.strip() if edit_input.strip() else selected
+
+                        # Toon bevestiging
+                        self._formatter.console.print(
+                            f"  [dim]Gekozen: {selected}[/dim]"
+                        )
+
                         # Stuur keuze als reply terug
                         reply_task = Task(
                             id=uuid.uuid4().hex[:12],
@@ -583,6 +589,86 @@ class CLIConnectionAdapter(ConnectionAdapter):
             escape_task.cancel()
             # Wacht kort zodat terminal settings hersteld worden
             await asyncio.sleep(0.05)
+
+    # Toegestane extensies voor CLI file attachments (veiligheidsfilter)
+    _ALLOWED_EXTENSIONS = {
+        # Afbeeldingen
+        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".heic",
+        # Documenten
+        ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".pptx", ".csv", ".txt", ".md",
+        # Audio/Video
+        ".mp3", ".wav", ".ogg", ".mp4", ".mov", ".avi", ".webm",
+    }
+    _MAX_FILE_SIZE = 20 * 1024 * 1024  # 20MB
+
+    # Regex: absoluut pad, relatief pad, of ~/pad
+    _FILE_PATH_RE = __import__("re").compile(
+        r"""(?:^|\s)((?:/[\w.\-]+)+|\.\.?/[\w.\-/]+|~/[\w.\-/]+)""",
+    )
+
+    @staticmethod
+    def _extract_file_attachments(text: str) -> tuple[str, list[Attachment]]:
+        """Detecteer bestandspaden in CLI input, lees ze in, en maak Attachments.
+
+        Returns:
+            (cleaned_text, attachments): tekst zonder paden + lijst Attachments
+        """
+        import base64
+        import mimetypes
+
+        attachments: list[Attachment] = []
+        paths_found: list[str] = []
+
+        for match in CLIConnectionAdapter._FILE_PATH_RE.finditer(text):
+            raw_path = match.group(1)
+            path = Path(raw_path).expanduser().resolve()
+
+            # Veiligheidscheck: bestand moet bestaan
+            if not path.is_file():
+                continue
+
+            # Extensie whitelist
+            if path.suffix.lower() not in CLIConnectionAdapter._ALLOWED_EXTENSIONS:
+                logger.debug("CLI: extensie {} niet toegestaan, skip {}", path.suffix, path.name)
+                continue
+
+            # Size check voor lezen
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+
+            if size > CLIConnectionAdapter._MAX_FILE_SIZE:
+                logger.warning("CLI: bestand te groot ({} bytes): {}", size, path.name)
+                continue
+
+            if size == 0:
+                continue
+
+            # Lees en encode
+            try:
+                raw = path.read_bytes()
+            except OSError as e:
+                logger.warning("CLI: kan {} niet lezen: {}", path.name, e)
+                continue
+
+            mime_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+
+            attachments.append(Attachment(
+                filename=path.name,
+                content_type=mime_type,
+                data=base64.b64encode(raw).decode(),
+                size_bytes=size,
+                metadata={"source": "cli", "original_path": str(path)},
+            ))
+            paths_found.append(raw_path)
+
+        # Vervang paden in tekst door beschrijvende tekst
+        cleaned = text
+        for raw_path in paths_found:
+            cleaned = cleaned.replace(raw_path, f"[bijlage: {Path(raw_path).name}]")
+
+        return cleaned.strip(), attachments
 
     def _thinking_stop(self) -> None:
         """Helper om thinking indicator te stoppen."""

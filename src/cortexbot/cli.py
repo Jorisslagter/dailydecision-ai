@@ -102,6 +102,7 @@ class ConnectionManager:
                 can_contact=agent_data.get("can_contact"),
                 max_iterations=agent_data.get("max_iterations", 25),
                 max_tokens_per_task=agent_data.get("max_tokens_per_task", 100_000),
+                max_cost_per_task=float(agent_data.get("max_cost_per_task", 0.0)),
             )
 
         # Parse connection configs
@@ -207,6 +208,7 @@ class ConnectionManager:
                 can_contact=agent_data.get("can_contact"),
                 max_iterations=agent_data.get("max_iterations", 25),
                 max_tokens_per_task=agent_data.get("max_tokens_per_task", 100_000),
+                max_cost_per_task=float(agent_data.get("max_cost_per_task", 0.0)),
             )
 
         # Verwijder agents die niet meer in config staan
@@ -443,7 +445,12 @@ async def _setup_core(
     tools.register(WriteFile(workspace, protected_patterns=settings.protected_patterns))
     tools.register(EditFile(workspace, protected_patterns=settings.protected_patterns))
     tools.register(ListDir(workspace))
-    tools.register(ShellExec(sandbox, host_executor=host_executor))
+    # Process registry voor achtergrondprocessen
+    from cortexbot.brain.process_registry import ProcessRegistry
+    process_registry = ProcessRegistry()
+
+    shell_exec = ShellExec(sandbox, host_executor=host_executor, process_registry=process_registry)
+    tools.register(shell_exec)
     tools.register(ManageAgents(settings.connections_config_path))
     tools.register(ManageContacts(db, settings.connections_config_path))
 
@@ -489,6 +496,11 @@ async def _setup_core(
     projects_dir = workspace / settings.projects_dir
     projects_dir.mkdir(parents=True, exist_ok=True)
 
+    # Honeypot tools: zichtbaar voor EXTERNAL agents, loggen aanvallen
+    from cortexbot.tools.honeypot import create_honeypot_tools
+    for hp_tool in create_honeypot_tools(db=db):
+        tools.register_honeypot(hp_tool)
+
     cortex = Cortex(settings, db, llm, bus, tools)
 
     # Session_manager injecteren in relay_to_owner (na Cortex creatie)
@@ -509,6 +521,11 @@ async def _setup_core(
     # ManageTasks tool (visuele takenlijst)
     from cortexbot.tools.tasks import ManageTasks
     tools.register(ManageTasks(cortex.task_tracker))
+
+    # ManageProcesses tool + process registry injectie
+    from cortexbot.tools.processes import ManageProcesses
+    tools.register(ManageProcesses(process_registry))
+    cortex._process_registry = process_registry
 
     # ManageSkills tool + SkillRegistry
     from cortexbot.brain.skills import SkillRegistry
@@ -548,6 +565,7 @@ async def _setup_core(
                 rate_limit_per_min=settings.mesh_rate_limit_per_min,
                 tls_cert_path=str(settings.mesh_tls_cert_path) if str(settings.mesh_tls_cert_path) else "",
                 tls_key_path=str(settings.mesh_tls_key_path) if str(settings.mesh_tls_key_path) else "",
+                tls_ca_path=str(settings.mesh_tls_ca_path) if str(settings.mesh_tls_ca_path) else "",
             )
             tools.register(QueryNodes(mesh_registry, local_node_id=mesh_config.node.id))
             logger.info("Mesh netwerk geconfigureerd: node={}", mesh_config.node.id)
@@ -593,6 +611,7 @@ async def _setup_core(
     return (
         db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry,
         mesh_server, mesh_client, mesh_registry, mesh_config,
+        process_registry,
     )
 
 
@@ -600,7 +619,8 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
     """Start het chat systeem."""
     from cortexbot.brain.io import TaskParser
 
-    db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry, *_mesh = await _setup_core()
+    db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry, *_mesh_and_proc = await _setup_core()
+    process_registry = _mesh_and_proc[-1]  # Laatste element is altijd process_registry
 
     if rebirth:
         console.print("[yellow]Rebirth: alle state wordt gewist...[/yellow]")
@@ -642,11 +662,13 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
         cortex.on_debug = formatter.debug
         cortex.on_agent_context = formatter.agent_context
         cortex.on_task_start = formatter.task_start
+        cortex.on_tool_display = formatter.tool_display
         cortex.on_thinking = (
             lambda label: formatter.start_thinking(label) if label else formatter.stop_thinking()
         )
         cortex.on_thinking_tokens = formatter.thinking.add_tokens
         formatter.thinking._task_tracker = cortex.task_tracker
+        formatter.thinking._process_registry = process_registry
         await cortex.initialize()
 
         if settings.streaming:
@@ -719,11 +741,13 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
         cortex.on_debug = formatter.debug
         cortex.on_agent_context = formatter.agent_context
         cortex.on_task_start = formatter.task_start
+        cortex.on_tool_display = formatter.tool_display
         cortex.on_thinking = (
             lambda label: formatter.start_thinking(label) if label else formatter.stop_thinking()
         )
         cortex.on_thinking_tokens = formatter.thinking.add_tokens
         formatter.thinking._task_tracker = cortex.task_tracker
+        formatter.thinking._process_registry = process_registry
         await cortex.initialize()
 
         if settings.streaming:
@@ -751,6 +775,7 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
     await manager.stop_all()
     if mcp_manager:
         await mcp_manager.shutdown()
+    await process_registry.cleanup()
     sandbox.stop()
     await llm.close()
     await db.close()
@@ -1168,6 +1193,7 @@ async def _run_serve() -> None:
         (
             db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry,
             mesh_server, mesh_client, mesh_registry, mesh_config,
+            process_registry,
         ) = await asyncio.wait_for(
             _setup_core(restart_event=restart_event, shutdown_event=shutdown_event),
             timeout=15.0,
@@ -1488,11 +1514,13 @@ async def _run_serve() -> None:
     cortex.on_debug = _serve_fmt.debug
     cortex.on_agent_context = _serve_fmt.agent_context
     cortex.on_task_start = _serve_fmt.task_start
+    cortex.on_tool_display = _serve_fmt.tool_display
 
     cortex.on_thinking = (
         lambda label: _serve_fmt.start_thinking(label) if label else _serve_fmt.stop_thinking()
     )
     cortex.on_thinking_tokens = _serve_fmt.thinking.add_tokens
+    _serve_fmt.thinking._process_registry = process_registry
 
     stdin_task = asyncio.create_task(
         _serve_stdin_loop(
@@ -1592,6 +1620,8 @@ async def _run_serve() -> None:
             if mcp_manager:
                 console.print("[dim]  MCP servers afsluiten...[/dim]")
                 await mcp_manager.shutdown()
+            console.print("[dim]  Achtergrondprocessen stoppen...[/dim]")
+            await process_registry.cleanup()
             sandbox.stop()
             await llm.close()
             await db.close()

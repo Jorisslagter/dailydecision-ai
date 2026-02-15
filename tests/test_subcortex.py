@@ -414,7 +414,7 @@ async def test_cortex_spawn_tools_not_injected_without_permission(
 
 async def test_cortex_spawn_agent_tool_call(httpx_mock, settings: Settings, db: Database):
     """Cortex kan spawn_agent tool call uitvoeren via de agent loop."""
-    # Reusable fallback voor embedding/insight calls
+    # Reusable fallback voor alle API calls (embedding, insight, etc.)
     httpx_mock.add_response(
         json={
             "choices": [{
@@ -423,12 +423,13 @@ async def test_cortex_spawn_agent_tool_call(httpx_mock, settings: Settings, db: 
             }],
             "usage": {"total_tokens": 5},
             "model": "test-model",
+            "data": [{"embedding": [0.1] * 256}],
         },
         is_reusable=True,
     )
 
     # Response 1: LLM vraagt om spawn_agent
-    httpx_mock.add_response(json={
+    httpx_mock.add_response(url="https://openrouter.ai/api/v1/chat/completions", json={
         "choices": [{
             "message": {
                 "content": "",
@@ -449,7 +450,7 @@ async def test_cortex_spawn_agent_tool_call(httpx_mock, settings: Settings, db: 
     })
 
     # Response 2: subagent LLM response (via SubCortex)
-    httpx_mock.add_response(json={
+    httpx_mock.add_response(url="https://openrouter.ai/api/v1/chat/completions", json={
         "choices": [{
             "message": {"content": "Onderzoek resultaat: X is goed.", "role": "assistant"},
             "finish_reason": "stop",
@@ -459,7 +460,7 @@ async def test_cortex_spawn_agent_tool_call(httpx_mock, settings: Settings, db: 
     })
 
     # Response 3: parent verwerkt subagent resultaat
-    httpx_mock.add_response(json={
+    httpx_mock.add_response(url="https://openrouter.ai/api/v1/chat/completions", json={
         "choices": [{
             "message": {"content": "Klaar met alles.", "role": "assistant"},
             "finish_reason": "stop",

@@ -71,8 +71,12 @@ class ProgressTracker:
             target = arguments.get("query", "")[:60]
         if not target:
             action = arguments.get("action", "")
-            name = arguments.get("name") or arguments.get("id", "")
-            target = f"{action}:{name}" if action else arguments.get("content", "")[:30]
+            name = (
+                arguments.get("name")
+                or arguments.get("id")
+                or arguments.get("subject", "")
+            )
+            target = f"{action}:{name[:30]}" if action else arguments.get("content", "")[:30]
         return f"{tool_name}:{target}"
 
     def reset(self) -> None:

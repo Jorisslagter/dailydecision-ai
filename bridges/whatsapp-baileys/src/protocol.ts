@@ -24,6 +24,17 @@ export interface MessageEvent {
     isGroup: boolean;
     groupJid: string | null;
     groupSubject: string | null;
+    hasMedia?: boolean;
+    mediaType?: "image" | "video" | "audio" | "document" | "sticker";
+    mediaUrl?: string;
+    mediaMimeType?: string;
+    mediaCaption?: string;
+    mediaFileName?: string;
+    mediaData?: string; // base64 encoded
+    mediaSize?: number;
+    mediaWidth?: number;
+    mediaHeight?: number;
+    mediaDuration?: number;
   };
 }
 

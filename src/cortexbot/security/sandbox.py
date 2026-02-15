@@ -184,6 +184,22 @@ class DockerSandbox:
         except OSError as e:
             return SandboxResult("", f"Uitvoeringsfout: {e}", 1)
 
+    def start_background(self, command: str) -> subprocess.Popen[str]:
+        """Start een commando op de achtergrond in de sandbox container.
+
+        Returns een Popen object dat stdout/stderr streamt.
+        """
+        if not self._running and not self.ensure_running():
+            raise RuntimeError("Sandbox container kon niet gestart worden")
+
+        return subprocess.Popen(
+            ["docker", "exec", self.container_name, "sh", "-c", command],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            preexec_fn=os.setsid,
+        )
+
     def stop(self) -> None:
         """Stop en verwijder de sandbox container."""
         try:
@@ -260,3 +276,22 @@ class HostExecutor:
             return SandboxResult("", f"Timeout na {timeout} seconden", 1, timed_out=True)
         except OSError as e:
             return SandboxResult("", f"Uitvoeringsfout: {e}", 1)
+
+    def start_background(self, command: str) -> subprocess.Popen[str]:
+        """Start een commando op de achtergrond op de host.
+
+        Returns een Popen object dat stdout/stderr streamt.
+        Raises RuntimeError als het commando .env access probeert.
+        """
+        if self._is_env_access(command):
+            raise RuntimeError("Toegang tot .env bestanden is niet toegestaan")
+
+        return subprocess.Popen(
+            ["sh", "-c", command],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=self.workspace,
+            env=self._env,
+            preexec_fn=os.setsid,
+        )

@@ -145,6 +145,7 @@ class Settings(BaseSettings):
     mesh_enable_tls: bool = False  # TLS vereist cert_path en key_path
     mesh_tls_cert_path: Path = Path("")
     mesh_tls_key_path: Path = Path("")
+    mesh_tls_ca_path: Path = Path("")  # CA cert voor mTLS (client certificate verificatie)
     mesh_rate_limit_per_min: int = 60  # Max requests per IP per minuut
 
     # Security: Rate limiting per trust level (berichten per minuut)

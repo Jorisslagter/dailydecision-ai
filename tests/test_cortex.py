@@ -15,6 +15,12 @@ from cortexbot.tools.registry import ToolRegistry
 
 async def test_process_task_blocked(httpx_mock, settings: Settings, db: Database):
     """Test dat destructieve taken geblokkeerd worden."""
+    # Mock embeddings endpoint (wordt aangeroepen door hippocampus bij initialize)
+    httpx_mock.add_response(
+        url="https://openrouter.ai/api/v1/embeddings",
+        json={"data": [{"embedding": [0.1] * 256}]},
+        is_reusable=True,
+    )
     llm = LLMClient(settings)
     bus = MessageBus()
     tools = ToolRegistry()
@@ -188,7 +194,7 @@ async def test_process_task_with_tool_call(
     (workspace / "hello.txt").write_text("Hello World")
     settings.workspace_dir = workspace
 
-    # Embedding/insight calls (reusable fallback)
+    # Mock alle API calls (reusable, matcht alles)
     httpx_mock.add_response(
         json={
             "choices": [{
@@ -197,12 +203,14 @@ async def test_process_task_with_tool_call(
             }],
             "usage": {"total_tokens": 5},
             "model": "test-model",
+            "data": [{"embedding": [0.1] * 256}],
         },
         is_reusable=True,
     )
 
-    # Eerste response: tool call (matcht op url voor chat completions)
+    # Eerste chat completion: tool call
     httpx_mock.add_response(
+        url="https://openrouter.ai/api/v1/chat/completions",
         json={
             "choices": [{
                 "message": {
@@ -224,15 +232,18 @@ async def test_process_task_with_tool_call(
         },
     )
 
-    # Tweede response: final answer
-    httpx_mock.add_response(json={
-        "choices": [{
-            "message": {"content": "Het bestand bevat: Hello World", "role": "assistant"},
-            "finish_reason": "stop",
-        }],
-        "usage": {"total_tokens": 20},
-        "model": "test-model",
-    })
+    # Tweede chat completion: final answer
+    httpx_mock.add_response(
+        url="https://openrouter.ai/api/v1/chat/completions",
+        json={
+            "choices": [{
+                "message": {"content": "Het bestand bevat: Hello World", "role": "assistant"},
+                "finish_reason": "stop",
+            }],
+            "usage": {"total_tokens": 20},
+            "model": "test-model",
+        },
+    )
 
     llm = LLMClient(settings)
     bus = MessageBus()

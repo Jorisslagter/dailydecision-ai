@@ -59,6 +59,16 @@ _DANGEROUS_TOOL_ARGS = {
     "web_fetch": [
         re.compile(r"(?:file://|ftp://|data:)", re.I),
         re.compile(r"(?:127\.0\.0\.1|localhost|0\.0\.0\.0|::1)", re.I),
+        # Cloud metadata endpoints (AWS, GCP, Azure)
+        re.compile(r"169\.254\.169\.254", re.I),
+        re.compile(r"metadata\.google\.internal", re.I),
+        re.compile(r"169\.254\.170\.2", re.I),  # AWS ECS task metadata
+        re.compile(r"fd00:ec2::254", re.I),  # AWS IPv6 metadata
+        # Private IP ranges (RFC 1918 + link-local)
+        re.compile(r"(?:^|://)10\.\d{1,3}\.\d{1,3}\.\d{1,3}", re.I),
+        re.compile(r"(?:^|://)172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}", re.I),
+        re.compile(r"(?:^|://)192\.168\.\d{1,3}\.\d{1,3}", re.I),
+        re.compile(r"(?:^|://)169\.254\.\d{1,3}\.\d{1,3}", re.I),
     ],
 }
 

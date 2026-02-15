@@ -280,6 +280,7 @@ class Cortex:
         self.on_thinking_tokens: Callable[[int], None] | None = None
         self.on_agent_context: Callable[[str, str, str, str | None], None] | None = None
         self.on_task_start: Callable[[str, str, dict], None] | None = None  # (source, description, context)
+        self.on_tool_display: Callable[[str, dict, str], None] | None = None  # (tool_name, arguments, result)
 
         # Identity
         self._identity_dir = Path(settings.identity_dir)
@@ -315,8 +316,63 @@ class Cortex:
         # Healing tracker -- backoff voor self-healing cycles
         self._healing_tracker = HealingTracker()
 
+        # Process registry -- wordt extern gezet door cli.py
+        self._process_registry: Any = None  # ProcessRegistry | None
+
         # Wire achtergrondnotificaties van SessionManager naar de MessageBus
         self._session_manager.on_background_complete = self._notify_background_complete
+
+    @staticmethod
+    def _build_user_content(task: Task) -> str | list[dict[str, Any]]:
+        """Bouw user message content, optioneel met Vision-format voor afbeeldingen.
+
+        Zonder attachments: gewoon de tekst (str).
+        Met afbeeldingen: OpenAI Vision format (list met text + image_url blokken).
+        Niet-image attachments: beschrijf als tekst metadata.
+        """
+        if not task.attachments:
+            return task.description
+
+        parts: list[dict[str, Any]] = []
+        text_parts: list[str] = [task.description] if task.description else []
+
+        for att in task.attachments:
+            content_type = att.content_type or ""
+            is_image = content_type.startswith("image/")
+
+            if is_image and att.data:
+                # OpenAI Vision format: inline base64 afbeelding
+                parts.append({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{content_type};base64,{att.data}",
+                    },
+                })
+            elif att.extracted_text:
+                # OCR/transcriptie: voeg inline toe
+                label = att.filename or "bijlage"
+                text_parts.append(f"\n[Inhoud van {label}]:\n{att.extracted_text}")
+            else:
+                # Niet-image: beschrijf als metadata
+                desc_parts = []
+                if att.filename:
+                    desc_parts.append(att.filename)
+                if att.content_type:
+                    desc_parts.append(f"type: {att.content_type}")
+                if att.size_bytes:
+                    size_kb = att.size_bytes / 1024
+                    desc_parts.append(f"{size_kb:.0f}KB")
+                if att.duration_seconds:
+                    desc_parts.append(f"duur: {att.duration_seconds:.0f}s")
+                desc = ", ".join(desc_parts) or "onbekend bestand"
+                text_parts.append(f"[Bijlage: {desc}]")
+
+        # Combineer tekst en image parts
+        combined_text = "\n".join(text_parts)
+        if combined_text:
+            parts.insert(0, {"type": "text", "text": combined_text})
+
+        return parts if parts else task.description
 
     def _debug(self, module: str, message: str) -> None:
         """Stuur debug bericht naar de CLI als callback beschikbaar is."""
@@ -401,6 +457,10 @@ class Cortex:
     @property
     def task_tracker(self) -> TaskTracker:
         return self._task_tracker
+
+    @property
+    def process_registry(self) -> Any:
+        return self._process_registry
 
     @property
     def error_capture(self) -> ErrorCapture:
@@ -673,6 +733,21 @@ class Cortex:
         self._cancel_event.clear()
         start_time = time.monotonic()
         self._router.reset_task_budget()
+
+        # Per-agent budget enforcement: gebruik agent profiel limieten als ze strikter zijn
+        if agent_profile:
+            budget = self._router.budget
+            if agent_profile.max_tokens_per_task > 0:
+                effective_token_limit = min(
+                    budget.task_limit, agent_profile.max_tokens_per_task
+                ) if budget.task_limit > 0 else agent_profile.max_tokens_per_task
+                budget.task_limit = effective_token_limit
+            if agent_profile.max_cost_per_task > 0:
+                effective_cost_limit = min(
+                    budget.task_cost_limit, agent_profile.max_cost_per_task
+                ) if budget.task_cost_limit > 0 else agent_profile.max_cost_per_task
+                budget.task_cost_limit = effective_cost_limit
+
         self._task_tracker.reset()
 
         agent_name = agent_profile.name if agent_profile else "default"
@@ -779,9 +854,9 @@ class Cortex:
         # Bewaar originele beschrijving voor de planner (na /plan strip, voor skill-rendering)
         original_description = task.description
 
-        # 1a. Skill matching -- skip voor EXTERNAL (geen skills beschikbaar)
-        if not is_external and self._skill_registry:
-            skill = self._skill_registry.match(task.description)
+        # 1a. Skill matching -- filtert op trust level van het agent profiel
+        if self._skill_registry:
+            skill = self._skill_registry.match(task.description, trust_level=agent_trust)
             if skill:
                 rendered = self._skill_registry.render(skill, task.description)
                 self._debug("Skills", f"Skill '{skill.id}' geactiveerd")
@@ -1038,9 +1113,17 @@ class Cortex:
         summary = None  # Compaction summary (gebruikt voor min_tier check)
 
         if session_id:
-            # Sla user bericht direct op (voorkomt race conditions)
+            # Sla user bericht op (tekst-only, geen base64 in de database)
+            # Voeg placeholder toe voor attachments zodat context behouden blijft
+            session_text = task.description
+            if task.attachments:
+                att_descs = []
+                for att in task.attachments:
+                    desc = att.filename or att.content_type or "bijlage"
+                    att_descs.append(desc)
+                session_text += "\n" + " ".join(f"[Bijlage: {d}]" for d in att_descs)
             await self._session_manager.add_message(
-                session_id, "user", task.description
+                session_id, "user", session_text
             )
 
             # Haal conversatiecontext op
@@ -1057,6 +1140,11 @@ class Cortex:
                 })
 
             # Voeg recente conversatieberichten toe
+            # Vervang het laatste bericht (huidig user bericht) met Vision content als er attachments zijn
+            if task.attachments and history:
+                last = history[-1]
+                if last.get("role") == "user":
+                    last["content"] = self._build_user_content(task)
             messages.extend(history)
             # Conversatie-diepte: hoeveel eerdere berichten (excl. huidig user bericht)
             history_depth = len(history) - 1 if history else 0
@@ -1082,8 +1170,8 @@ class Cortex:
                 self._debug("Cortex", "Compaction gestart op achtergrond")
                 await self._session_manager.maybe_compact(session_id, self._llm)
         else:
-            # Geen sessie -- alleen het huidige bericht
-            messages.append({"role": "user", "content": task.description})
+            # Geen sessie -- alleen het huidige bericht (met eventuele Vision content)
+            messages.append({"role": "user", "content": self._build_user_content(task)})
             history_depth = 0
 
         tool_schemas = [] if force_chat else self._tools.get_schemas_for_agent(agent_profile)
@@ -1091,6 +1179,13 @@ class Cortex:
         # EXTERNAL agents met tools krijgen minimaal MEDIUM tier --
         # light modellen kunnen complexe protocols (receptionist flow) niet volgen
         min_tier = None
+        # Afbeeldingen vereisen minimaal MEDIUM tier (Vision-capable model)
+        has_images = any(
+            att.content_type.startswith("image/") and att.data
+            for att in task.attachments
+        ) if task.attachments else False
+        if has_images:
+            min_tier = ModelTier.MEDIUM
         # Conversaties met historie OF vorige context vereisen minimaal MEDIUM tier --
         # light modellen verliezen multi-turn context te snel
         has_prior_context = history_depth >= 2 or summary is not None
@@ -1202,7 +1297,9 @@ class Cortex:
 
         # Self-healing: check of healing nodig is (skip voor EXTERNAL)
         if not is_external and self._settings.auto_heal_enabled:
-            await self._maybe_trigger_healing(result, captured_warnings, task)
+            retry_result = await self._maybe_trigger_healing(result, captured_warnings, task)
+            if retry_result is not None:
+                return retry_result
 
         # Short-term memory opslaan (ook voor EXTERNAL -- conversatie continuiteit)
         if success and final_response:
@@ -1430,6 +1527,19 @@ class Cortex:
                     "Ik stop om verdere schade te voorkomen. Kun je me meer context geven?"
                 ), total_tokens, iteration, total_cost
 
+            # Check of er achtergrondprocessen klaar zijn
+            if self._process_registry:
+                completed_procs = self._process_registry.drain_completed()
+                if completed_procs:
+                    notices = [f"{pid}: exit {code}" for pid, code in completed_procs]
+                    messages.append({
+                        "role": "system",
+                        "content": (
+                            "Achtergrondprocessen voltooid: " + ", ".join(notices) + ". "
+                            "Gebruik manage_processes met action='output' om de output te bekijken."
+                        ),
+                    })
+
             # LLM call -- strip tools als we aan het afronden zijn
             active_tools = [] if winding_down else tools
             self._debug("LLM", f"Iteratie {iteration + 1}/{max_iter} -- aanvraag naar {model}..." + (" (afronden)" if winding_down else ""))
@@ -1482,7 +1592,8 @@ class Cortex:
                     self._debug("Cortex", "Taak onderbroken door gebruiker (tijdens tool calls)")
                     return "Taak onderbroken.", total_tokens, iteration + 1, total_cost
 
-                self._debug("Tools", f"Uitvoeren: {tc.name}({', '.join(f'{k}={repr(v)[:40]}' for k, v in tc.arguments.items())})")
+                if not self.on_tool_display:
+                    self._debug("Tools", f"Uitvoeren: {tc.name}({', '.join(f'{k}={repr(v)[:40]}' for k, v in tc.arguments.items())})")
 
                 # PRE_TOOL_CALL hook
                 hook_blocked = False
@@ -1525,8 +1636,11 @@ class Cortex:
                 )
                 if is_tool_error and task_errors is not None:
                     task_errors.append(f"tools/{tc.name}: {result[:200]}")
-                result_preview = result[:80].replace("\n", " ")
-                self._debug("Tools", f"Resultaat: {result_preview}...")
+                if self.on_tool_display:
+                    self.on_tool_display(tc.name, tc.arguments, result)
+                else:
+                    result_preview = result[:80].replace("\n", " ")
+                    self._debug("Tools", f"Resultaat: {result_preview}...")
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc.id,
@@ -1740,8 +1854,11 @@ class Cortex:
         result: CycleResult,
         warnings: list,
         task: Task,
-    ) -> None:
-        """Check of self-healing nodig is en spawn een healer subagent indien ja."""
+    ) -> CycleResult | None:
+        """Check of self-healing nodig is, spawn healer, en retry bij fix.
+
+        Returns de retry CycleResult als een fix is toegepast, anders None.
+        """
         from cortexbot.brain.healing import HealingSeverity
 
         budget = self._router.budget
@@ -1756,7 +1873,7 @@ class Cortex:
         if not decision.should_heal:
             if decision.severity != HealingSeverity.SKIP:
                 logger.debug("Healing overgeslagen: {}", decision.reason)
-            return
+            return None
 
         self._debug("Healing", f"Healing getriggerd ({decision.severity.value}): {decision.reason}")
         logger.info("Self-healing gestart voor taak {}: {}", result.task_id, decision.reason)
@@ -1778,12 +1895,18 @@ class Cortex:
 
             heal_result = await subcortex.run(
                 task=(
-                    "Diagnosticeer de volgende problemen die optraden tijdens een taak:\n\n"
+                    "Diagnosticeer en repareer de volgende problemen die optraden tijdens een taak:\n\n"
                     f"{decision.context}\n\n"
-                    "Analyseer de root cause en rapporteer je bevindingen."
+                    "Analyseer de root cause, voer een fix door als dat mogelijk is, "
+                    "en rapporteer je bevindingen.\n\n"
+                    "Begin je antwoord met FIX_APPLIED als je een wijziging hebt doorgevoerd, "
+                    "of NO_FIX als je alleen diagnosticeert."
                 ),
                 role="healer",
             )
+
+            # Detecteer of de healer een fix heeft toegepast
+            fix_applied = heal_result.response.strip().startswith("FIX_APPLIED")
 
             # Log healing resultaat
             try:
@@ -1798,19 +1921,58 @@ class Cortex:
             except Exception as e:
                 logger.warning("Healing log opslaan mislukt: {}", e)
 
+            # Audit log: healing voltooid
+            await self._audit_log(
+                event_type="healing_completed",
+                task_id=result.task_id,
+                details=json.dumps({
+                    "severity": decision.severity.value,
+                    "reason": decision.reason,
+                    "fix_applied": fix_applied,
+                    "healer_success": heal_result.success,
+                    "tokens_used": heal_result.tokens_used,
+                    "response_preview": heal_result.response[:200],
+                }),
+                risk_level=decision.severity.value,
+            )
+
             self._debug(
                 "Healing",
-                f"Healer klaar: {heal_result.response[:120]}..."
+                f"Healer klaar (fix={fix_applied}): {heal_result.response[:120]}..."
                 if len(heal_result.response) > 120
-                else f"Healer klaar: {heal_result.response}",
+                else f"Healer klaar (fix={fix_applied}): {heal_result.response}",
             )
             logger.info(
-                "Self-healing voltooid: success={}, tokens={}",
-                heal_result.success, heal_result.tokens_used,
+                "Self-healing voltooid: success={}, fix={}, tokens={}",
+                heal_result.success, fix_applied, heal_result.tokens_used,
             )
+
+            # Bij een fix: retry de originele taak
+            if fix_applied and heal_result.success:
+                self._debug("Healing", "Fix toegepast -- retry originele taak")
+
+                await self._audit_log(
+                    event_type="healing_retry",
+                    task_id=result.task_id,
+                    details=json.dumps({
+                        "original_task": task.description[:200],
+                        "severity": decision.severity.value,
+                    }),
+                    risk_level=decision.severity.value,
+                )
+
+                retry_task = Task(
+                    description=task.description,
+                    context={**task.context, "is_healing_cycle": True},
+                )
+                retry_result = await self.process_task(retry_task)
+                self._debug("Healing", f"Retry voltooid: success={retry_result.success}")
+                return retry_result
 
         except Exception as e:
             logger.warning("Self-healing mislukt: {}", e)
+
+        return None
 
     _BUDGET_CHOICES = [
         "Stop -- niets doen",

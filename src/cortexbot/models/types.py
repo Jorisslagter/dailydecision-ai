@@ -55,11 +55,28 @@ class ExecutionMode(str, Enum):
 
 
 @dataclass
+class Attachment:
+    """Een bijlage bij een bericht."""
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    filename: str = ""
+    content_type: str = ""  # MIME type: image/jpeg, audio/ogg, application/pdf, etc.
+    url: str = ""  # URL naar de bijlage (indien extern)
+    data: str = ""  # Base64-encoded data (indien inline)
+    size_bytes: int = 0
+    width: int = 0  # Voor afbeeldingen
+    height: int = 0  # Voor afbeeldingen
+    duration_seconds: float = 0.0  # Voor audio/video
+    extracted_text: str = ""  # OCR/transcriptie resultaat
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class Task:
     description: str
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     intent: str = ""
     context: dict[str, Any] = field(default_factory=dict)
+    attachments: list[Attachment] = field(default_factory=list)
     created_at: datetime = field(default_factory=datetime.now)
 
 
@@ -124,6 +141,8 @@ class CycleResult:
     iterations: int = 0
     duration_ms: int = 0
     errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    is_healing_cycle: bool = False
 
 
 @dataclass

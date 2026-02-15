@@ -12,7 +12,7 @@ from loguru import logger
 from cortexbot.bus.events import InboundMessage
 from cortexbot.connections.base import ConnectionAdapter
 from cortexbot.models.agents import ConnectionScope
-from cortexbot.models.types import Task
+from cortexbot.models.types import Attachment, Task
 
 if TYPE_CHECKING:
     from cortexbot.bus.events import OutboundMessage
@@ -121,8 +121,16 @@ class DiscordAdapter(ConnectionAdapter):
                         contact_info["agent_profile"]
                     ) or self.agent_profile
 
-            # Vertaal naar InboundMessage
-            task = Task(description=message.content)
+            # Vertaal naar InboundMessage + eventuele attachments
+            task = Task(description=message.content or "")
+            for att in message.attachments:
+                task.attachments.append(await DiscordAdapter._build_attachment(att))
+
+            # Media-only bericht: genereer beschrijvende tekst
+            if not task.description and task.attachments:
+                names = ", ".join(a.filename for a in task.attachments if a.filename)
+                task.description = f"[bijlage: {names}]" if names else "[bijlage]"
+
             inbound = InboundMessage(
                 task=task,
                 session_id=str(message.author.id),
@@ -185,6 +193,51 @@ class DiscordAdapter(ConnectionAdapter):
             self._start_typing(str(message.channel.id), message.channel)
 
             await self._bus.publish_inbound(inbound)
+
+    # Max 10MB per attachment
+    _MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024
+
+    @staticmethod
+    async def _build_attachment(att: discord.Attachment) -> Attachment:
+        """Bouw een Attachment van een Discord attachment.
+
+        Bestanden groter dan 10MB worden als metadata-only opgeslagen.
+        """
+        import base64
+
+        if att.size > DiscordAdapter._MAX_ATTACHMENT_SIZE:
+            logger.warning("Discord attachment te groot: {} bytes ({})", att.size, att.filename)
+            return Attachment(
+                filename=att.filename,
+                content_type=att.content_type or "application/octet-stream",
+                url=att.url,
+                size_bytes=att.size,
+                width=att.width or 0,
+                height=att.height or 0,
+                metadata={"source": "discord", "skipped": "too_large"},
+            )
+
+        try:
+            raw = await att.read()
+            return Attachment(
+                filename=att.filename,
+                content_type=att.content_type or "application/octet-stream",
+                data=base64.b64encode(raw).decode(),
+                url=att.url,
+                size_bytes=att.size,
+                width=att.width or 0,
+                height=att.height or 0,
+                metadata={"source": "discord"},
+            )
+        except discord.HTTPException as e:
+            logger.warning("Discord attachment download mislukt ({}): {}", att.filename, e)
+            return Attachment(
+                filename=att.filename,
+                content_type=att.content_type or "application/octet-stream",
+                url=att.url,
+                size_bytes=att.size,
+                metadata={"source": "discord", "skipped": "download_failed"},
+            )
 
     def _resolve_contact_profile(self, profile_name: str) -> AgentProfile | None:
         """Resolve een agent profile naam naar een AgentProfile object."""

@@ -17,6 +17,9 @@ from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.text import Text
 
+import difflib
+from pathlib import PurePosixPath
+
 from cortexbot.bus.events import OutboundMessage
 from cortexbot.models.types import Task
 from cortexbot.security.secrets import redact_text
@@ -94,6 +97,10 @@ class ThinkingIndicator:
         # State voor toolbar mode
         self._frame_idx = 0
         self._invalidate_cb: Any = None  # prompt_toolkit app.invalidate
+        # Task tracker en process registry voor multiline rendering
+        self._task_tracker: Any = None  # TaskTracker | None
+        self._process_registry: Any = None  # ProcessRegistry | None
+        self._prev_task_lines: int = 0
 
     def set_invalidate(self, cb: Any) -> None:
         """Zet de callback om prompt_toolkit te laten herstellen (app.invalidate)."""
@@ -112,12 +119,20 @@ class ThinkingIndicator:
             self._task = asyncio.create_task(self._animate())
 
     def stop(self) -> None:
-        """Stop de spinner en wis de regel."""
+        """Stop de spinner en wis de regel (inclusief task regels eronder)."""
         if self._task and not self._task.done():
             self._task.cancel()
             self._task = None
             if not self._toolbar_mode:
-                print("\r\033[K", end="", flush=True)
+                # Wis spinner + alle task regels eronder in een keer
+                print("\r\033[K", end="")
+                for _ in range(self._prev_task_lines):
+                    print("\n\033[K", end="")
+                # Cursor terug naar spinner-regel
+                for _ in range(self._prev_task_lines):
+                    print("\033[A", end="")
+                print("\r", end="", flush=True)
+                self._prev_task_lines = 0
             elif self._invalidate_cb:
                 self._invalidate_cb()
 
@@ -127,6 +142,7 @@ class ThinkingIndicator:
         self._start_time = 0.0
         self._tokens = 0
         self._frame_idx = 0
+        self._prev_task_lines = 0
 
     def add_tokens(self, count: int) -> None:
         """Voeg tokens toe aan de teller (voor live weergave)."""
@@ -170,7 +186,14 @@ class ThinkingIndicator:
             while True:
                 self._frame_idx = i
                 if not self._toolbar_mode:
-                    # ANSI mode: schrijf direct naar stdout
+                    # Wis vorige task regels: ga omlaag, wis elke regel, ga terug
+                    if self._prev_task_lines > 0:
+                        for _ in range(self._prev_task_lines):
+                            print("\033[B\033[2K", end="")
+                        for _ in range(self._prev_task_lines):
+                            print("\033[A", end="")
+
+                    # ANSI mode: schrijf spinner direct naar stdout
                     frame = _SPINNER_FRAMES[i % len(_SPINNER_FRAMES)]
                     elapsed = self._format_elapsed()
                     stats = elapsed
@@ -179,8 +202,30 @@ class ThinkingIndicator:
                     print(
                         f"\r{self._prefix}\033[35m{frame}\033[0m \033[1m{self._label}\033[0m"
                         f" \033[2m({stats})\033[0m\033[K",
-                        end="", flush=True,
+                        end="",
                     )
+
+                    # Render task + process regels eronder
+                    task_lines: list[str] = []
+                    if self._task_tracker is not None:
+                        task_lines = self._task_tracker.get_display_lines()
+                    if self._process_registry is not None:
+                        task_lines.extend(self._process_registry.get_display_lines())
+
+                    # Render alle regels omlaag: task lines + extra lege regels
+                    # om eventuele oude content te wissen
+                    total_down = max(len(task_lines), self._prev_task_lines)
+                    for j in range(total_down):
+                        if j < len(task_lines):
+                            print(f"\n{task_lines[j]}\033[K", end="")
+                        else:
+                            print(f"\n\033[K", end="")
+                    # Cursor terug naar spinner-regel
+                    if total_down > 0:
+                        for _ in range(total_down):
+                            print("\033[A", end="")
+                    print("", end="", flush=True)
+                    self._prev_task_lines = len(task_lines)
                 else:
                     # Toolbar mode: trigger redraw van prompt_toolkit
                     if self._invalidate_cb:
@@ -244,6 +289,7 @@ class ServeFormatter:
             prefix="  \033[2m│\033[0m ",
             toolbar_mode=toolbar_mode,
         )
+        self._tool_display = ToolDisplayRenderer(self.console)
 
     def _truncate(self, msg: str, extra_prefix: int = 0) -> str:
         """Kap bericht af zodat het op 1 regel past binnen de console.
@@ -445,6 +491,11 @@ class ServeFormatter:
         prefix = "  [dim]│[/dim] " if self._task_group_open else "  "
         self.console.print(f"{prefix}[dim italic]{label}: {message.content}[/dim italic]")
 
+    def tool_display(self, tool_name: str, arguments: dict, result: str) -> None:
+        """Render een tool call als gestructureerde visuele output."""
+        self.thinking.stop()
+        self._tool_display.render(tool_name, arguments, result, self._task_group_open)
+
     def print_welcome(self) -> None:
         self.console.print()
         self.console.print(Panel(
@@ -457,6 +508,166 @@ class ServeFormatter:
 
     def print_goodbye(self) -> None:
         self.console.print("\n[dim]Tot ziens![/dim]\n")
+
+
+# --- ToolDisplayRenderer ---
+
+# Max bestandsgrootte voor diff generatie (beschermt tegen OOM bij grote bestanden)
+_MAX_DIFF_SIZE = 500_000  # 500KB
+_MAX_PREVIEW_LINES = 12
+_MAX_SHELL_OUTPUT_LINES = 15
+
+
+class ToolDisplayRenderer:
+    """Rendert tool calls als gestructureerde visuele output in de CLI.
+
+    Dispatcht op tool naam naar specifieke renderers die diffs, previews
+    en gestructureerde output tonen. Alleen de display verandert -- de
+    LLM resultaten blijven identiek.
+    """
+
+    def __init__(self, console: Console | None = None) -> None:
+        self.console = console or Console()
+
+    def render(
+        self,
+        tool_name: str,
+        arguments: dict,
+        result: str,
+        in_task_group: bool = False,
+    ) -> None:
+        """Render tool output naar de console."""
+        prefix = "  [dim]│[/dim] " if in_task_group else "  "
+
+        renderer = {
+            "edit_file": self._render_edit,
+            "write_file": self._render_write,
+            "read_file": self._render_read,
+            "list_dir": self._render_list_dir,
+            "shell_exec": self._render_shell,
+        }.get(tool_name)
+
+        if renderer:
+            renderer(arguments, result, prefix)
+        else:
+            self._render_generic(tool_name, arguments, result, prefix)
+
+    def _render_edit(self, args: dict, result: str, prefix: str) -> None:
+        path = PurePosixPath(args.get("path", args.get("file_path", "?")))
+        name = path.name
+        old = args.get("old_string", "")
+        new = args.get("new_string", "")
+
+        # Tel toevoegingen en verwijderingen
+        old_lines = old.splitlines(keepends=True) if old else []
+        new_lines = new.splitlines(keepends=True) if new else []
+        added = sum(1 for ln in new_lines if ln not in old_lines)
+        removed = sum(1 for ln in old_lines if ln not in new_lines)
+
+        stats = []
+        if added:
+            stats.append(f"+{added} regels")
+        if removed:
+            stats.append(f"-{removed} regels")
+        stats_str = ", ".join(stats) if stats else "geen wijzigingen"
+
+        self.console.print(f"{prefix} [bold yellow]Update[/bold yellow]({rich_escape(name)}) [dim]{stats_str}[/dim]")
+
+        # Diff genereren (alleen als bestanden klein genoeg zijn)
+        if len(old) > _MAX_DIFF_SIZE or len(new) > _MAX_DIFF_SIZE:
+            self.console.print(f"{prefix}   [dim](te groot voor diff weergave)[/dim]")
+            return
+
+        diff_lines = list(difflib.unified_diff(
+            old.splitlines(), new.splitlines(), lineterm="", n=1,
+        ))
+        # Skip de --- en +++ header regels
+        content_lines = [dl for dl in diff_lines if not dl.startswith(("---", "+++", "@@"))]
+        for line in content_lines[:_MAX_PREVIEW_LINES]:
+            if line.startswith("+"):
+                self.console.print(f"{prefix}   [green]{rich_escape(line)}[/green]")
+            elif line.startswith("-"):
+                self.console.print(f"{prefix}   [red]{rich_escape(line)}[/red]")
+            else:
+                self.console.print(f"{prefix}   [dim]{rich_escape(line)}[/dim]")
+        if len(content_lines) > _MAX_PREVIEW_LINES:
+            rest = len(content_lines) - _MAX_PREVIEW_LINES
+            self.console.print(f"{prefix}   [dim]... +{rest} regels[/dim]")
+
+    def _render_write(self, args: dict, result: str, prefix: str) -> None:
+        path = PurePosixPath(args.get("path", args.get("file_path", "?")))
+        name = path.name
+        content = args.get("content", "")
+        line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
+
+        self.console.print(f"{prefix} [bold green]Write[/bold green]({rich_escape(name)}) [dim]{line_count} regels[/dim]")
+
+        # Preview eerste regels
+        lines = content.splitlines()
+        for i, line in enumerate(lines[:_MAX_PREVIEW_LINES]):
+            num = f"{i + 1:>4}"
+            self.console.print(f"{prefix}   [dim]{num}[/dim]  {rich_escape(line)}")
+        if len(lines) > _MAX_PREVIEW_LINES:
+            self.console.print(f"{prefix}   [dim]  ...  (+{len(lines) - _MAX_PREVIEW_LINES} regels)[/dim]")
+
+    def _render_read(self, args: dict, result: str, prefix: str) -> None:
+        path = PurePosixPath(args.get("path", args.get("file_path", "?")))
+        name = path.name
+        line_count = result.count("\n") + 1 if result else 0
+
+        self.console.print(f"{prefix} [bold blue]Read[/bold blue]({rich_escape(name)}) [dim]{line_count} regels[/dim]")
+
+    def _render_list_dir(self, args: dict, result: str, prefix: str) -> None:
+        path = args.get("path", args.get("directory", "."))
+        self.console.print(f"{prefix} [bold blue]ListDir[/bold blue]({rich_escape(str(path))})")
+
+    def _render_shell(self, args: dict, result: str, prefix: str) -> None:
+        command = args.get("command", "?")
+        bg = args.get("background", False)
+        label = "Shell" if not bg else "Shell\\[bg]"
+
+        # Toon command (afkappen als te lang)
+        cmd_display = command if len(command) <= 60 else command[:57] + "..."
+        self.console.print(f"{prefix} [bold magenta]{label}[/bold magenta]({rich_escape(cmd_display)})")
+
+        # Toon output (skip "Exit code: X\n" prefix)
+        output = result
+        if output.startswith("Exit code:"):
+            first_nl = output.find("\n")
+            if first_nl >= 0:
+                exit_line = output[:first_nl]
+                output = output[first_nl + 1:]
+                # Toon exit code alleen als niet 0
+                if "Exit code: 0" not in exit_line:
+                    self.console.print(f"{prefix}   [red]{rich_escape(exit_line)}[/red]")
+            else:
+                output = ""
+
+        if output and output != "(geen output)":
+            lines = output.splitlines()
+            for line in lines[:_MAX_SHELL_OUTPUT_LINES]:
+                self.console.print(f"{prefix}   [dim]{rich_escape(line)}[/dim]")
+            if len(lines) > _MAX_SHELL_OUTPUT_LINES:
+                self.console.print(f"{prefix}   [dim]... +{len(lines) - _MAX_SHELL_OUTPUT_LINES} regels[/dim]")
+
+    def _render_generic(self, tool_name: str, args: dict, result: str, prefix: str) -> None:
+        # Korte args preview
+        arg_parts = []
+        for k, v in list(args.items())[:2]:
+            sv = str(v)
+            if len(sv) > 30:
+                sv = sv[:27] + "..."
+            arg_parts.append(f"{k}={sv}")
+        args_str = ", ".join(arg_parts) if arg_parts else ""
+
+        self.console.print(f"{prefix} [bold]{rich_escape(tool_name)}[/bold]({rich_escape(args_str)})")
+
+        # Korte result preview
+        if result:
+            preview = result[:100].replace("\n", " ")
+            if len(result) > 100:
+                preview += "..."
+            self.console.print(f"{prefix}   [dim]{rich_escape(preview)}[/dim]")
 
 
 class OutputFormatter(ServeFormatter):

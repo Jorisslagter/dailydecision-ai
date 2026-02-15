@@ -16,7 +16,7 @@ from loguru import logger
 from cortexbot.bus.events import InboundMessage
 from cortexbot.connections.base import ConnectionAdapter
 from cortexbot.models.agents import ConnectionScope
-from cortexbot.models.types import Task
+from cortexbot.models.types import Attachment, Task
 
 if TYPE_CHECKING:
     from cortexbot.bus.events import OutboundMessage
@@ -424,6 +424,54 @@ class WhatsAppAdapter(ConnectionAdapter):
         except asyncio.CancelledError:
             pass
 
+    # Max media grootte per type (bytes)
+    _MEDIA_SIZE_LIMITS: dict[str, int] = {
+        "image": 10 * 1024 * 1024,    # 10MB
+        "video": 5 * 1024 * 1024,     # 5MB
+        "audio": 25 * 1024 * 1024,    # 25MB
+        "document": 10 * 1024 * 1024,  # 10MB
+        "sticker": 1 * 1024 * 1024,   # 1MB
+    }
+
+    @staticmethod
+    def _build_attachment(data: dict[str, Any]) -> Attachment | None:
+        """Bouw een Attachment van bridge media velden. Returns None als data ontbreekt."""
+        media_data = data.get("mediaData")
+        if not media_data:
+            return None
+
+        media_type = data.get("mediaType", "document")
+        size = data.get("mediaSize", 0)
+
+        # Size limit check
+        limit = WhatsAppAdapter._MEDIA_SIZE_LIMITS.get(media_type, 10 * 1024 * 1024)
+        if size > limit:
+            logger.warning(
+                "WhatsApp media te groot: {} bytes (limiet {} voor {})",
+                size, limit, media_type,
+            )
+            # Metadata-only attachment (zonder base64 data)
+            return Attachment(
+                filename=data.get("mediaFileName", ""),
+                content_type=data.get("mediaMimeType", "application/octet-stream"),
+                size_bytes=size,
+                width=data.get("mediaWidth", 0),
+                height=data.get("mediaHeight", 0),
+                duration_seconds=data.get("mediaDuration", 0.0),
+                metadata={"source": "whatsapp", "skipped": "too_large"},
+            )
+
+        return Attachment(
+            filename=data.get("mediaFileName", ""),
+            content_type=data.get("mediaMimeType", "application/octet-stream"),
+            data=media_data,
+            size_bytes=size,
+            width=data.get("mediaWidth", 0),
+            height=data.get("mediaHeight", 0),
+            duration_seconds=data.get("mediaDuration", 0.0),
+            metadata={"source": "whatsapp"},
+        )
+
     async def _process_inbound(self, data: dict[str, Any]) -> None:
         """Verwerk een inbound bericht van de bridge."""
         jid = data.get("jid", "")
@@ -432,9 +480,16 @@ class WhatsAppAdapter(ConnectionAdapter):
         is_group = data.get("isGroup", False)
         group_jid = data.get("groupJid")
         msg_id = data.get("id", "")
+        has_media = data.get("hasMedia", False)
 
-        if not text or not jid:
+        if not jid:
             return
+
+        # Media-only berichten zonder tekst: gebruik caption of beschrijving
+        if not text and not has_media:
+            return
+        if not text and has_media:
+            text = data.get("mediaCaption") or f"[{data.get('mediaType', 'bestand')}]"
 
         # Filtering
         if not self._should_respond(jid, is_group, group_jid, text):
@@ -462,8 +517,13 @@ class WhatsAppAdapter(ConnectionAdapter):
                     contact_info["agent_profile"]
                 ) or self.agent_profile
 
-        # Bouw InboundMessage
+        # Bouw InboundMessage + eventuele media attachment
         task = Task(description=text)
+        if has_media:
+            attachment = self._build_attachment(data)
+            if attachment:
+                task.attachments.append(attachment)
+
         inbound = InboundMessage(
             task=task,
             session_id=phone,
