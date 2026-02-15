@@ -1,0 +1,518 @@
+"""Cross-connection messaging tools."""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from loguru import logger
+
+from cortexbot.bus.events import OutboundMessage
+from cortexbot.models.types import PermissionLevel
+from cortexbot.tools.base import Tool
+
+if TYPE_CHECKING:
+    from cortexbot.brain.session_manager import SessionManager
+    from cortexbot.bus.queue import MessageBus
+    from cortexbot.models.agents import AgentProfile
+    from cortexbot.store.database import Database
+
+# Validatie: alleen alfanumeriek, spaties, hyphens (voorkomt SQL injection)
+_RECIPIENT_NAME_RE = re.compile(r"^[\w\s\-]{1,50}$")
+
+# Max bericht lengte voor relay (voorkomt misbruik)
+_RELAY_MAX_LENGTH = 2000
+
+# SaveMemo limieten
+_MEMO_SUBJECT_MAX = 100
+_MEMO_BODY_MAX = 2000
+_VALID_URGENCIES = {"low", "normal", "high", "urgent"}
+
+
+class SendMessage(Tool):
+    """Stuur een bericht naar een specifieke connectie via de message bus."""
+
+    name = "send_message"
+    description = (
+        "Stuur een bericht naar een andere connectie (bijv. Discord, WhatsApp). "
+        "Geef de connection_id op (uit data/connections.json) en de inhoud. "
+        "Optioneel: reply_to voor een specifiek kanaal of DM, of recipient "
+        "voor een contact naam (wordt opgezocht in de database)."
+    )
+    required_permission = PermissionLevel.WRITE
+
+    def __init__(
+        self,
+        bus: MessageBus,
+        known_connections: list[str] | None = None,
+        db: Database | None = None,
+    ) -> None:
+        self._bus = bus
+        self._db = db
+        self._known_connections = known_connections or []
+        self._connection_agent_map: dict[str, str] = {}
+        # Wordt gezet per request door Cortex._execute_tool_call
+        self.active_agent_profile: AgentProfile | None = None
+        # Wordt gezet per request door Cortex.handle_message (source context)
+        self.active_source: str = ""
+        self.active_reply_to: str = ""
+
+    def update_known_connections(self, connections: list[str]) -> None:
+        """Update de lijst van bekende connecties (wordt gezet na startup)."""
+        self._known_connections = connections
+
+    def update_connection_agent_map(self, mapping: dict[str, str]) -> None:
+        """Update de mapping van connection_id -> agent profile naam."""
+        self._connection_agent_map = mapping
+
+    async def execute(
+        self,
+        connection_id: str = "",
+        content: str = "",
+        reply_to: str = "",
+        recipient: str = "",
+        **kwargs: Any,
+    ) -> str:
+        if not connection_id:
+            return f"Geef een connection_id op. Beschikbaar: {', '.join(self._known_connections) or 'geen'}"
+        if not content:
+            return "Geef een bericht op om te sturen."
+
+        if self._known_connections and connection_id not in self._known_connections:
+            return (
+                f"Onbekende connectie: {connection_id}. "
+                f"Beschikbaar: {', '.join(self._known_connections)}"
+            )
+
+        # Contact control: check of de actieve agent de doelagent mag contacteren
+        if self.active_agent_profile and self._connection_agent_map:
+            target_agent = self._connection_agent_map.get(connection_id)
+            if target_agent and self.active_agent_profile.can_contact is not None:
+                if target_agent not in self.active_agent_profile.can_contact:
+                    return (
+                        f"Agent '{self.active_agent_profile.name}' mag agent "
+                        f"'{target_agent}' niet contacteren."
+                    )
+
+        metadata: dict[str, Any] = {}
+
+        # Resolve reply_to via recipient lookup of active context
+        if not reply_to and recipient:
+            reply_to, metadata, err = await self._resolve_recipient(recipient, connection_id)
+            if err:
+                return err
+        elif not reply_to and connection_id == self.active_source:
+            # Zelfde connectie: gebruik reply_to van het inbound bericht
+            reply_to = self.active_reply_to
+
+        msg = OutboundMessage(
+            content=content,
+            source=connection_id,
+            reply_to=reply_to,
+            metadata=metadata,
+        )
+        await self._bus.publish_outbound(msg)
+        logger.info("Bericht gestuurd naar {}: {}", connection_id, content[:80])
+        return f"Bericht gestuurd naar {connection_id}."
+
+    async def _resolve_recipient(
+        self, recipient: str, connection_id: str
+    ) -> tuple[str, dict[str, Any], str]:
+        """Zoek een contact op naam en resolve naar platform_id.
+
+        Returns: (reply_to, metadata, error_message)
+        """
+        # Input validatie
+        if not _RECIPIENT_NAME_RE.match(recipient):
+            return "", {}, (
+                f"Ongeldige recipient naam '{recipient}'. "
+                "Alleen letters, cijfers, spaties en hyphens (max 50 tekens)."
+            )
+
+        if not self._db:
+            return "", {}, "Geen database beschikbaar voor contact lookup."
+
+        # Bepaal platform op basis van connection_id
+        platform = self._guess_platform(connection_id)
+
+        # Zoek contact in database (case-insensitive)
+        contacts = await self._db.query(
+            "contacts",
+            where="display_name = ? COLLATE NOCASE AND platform = ?",
+            params=(recipient, platform),
+        )
+
+        if not contacts:
+            return "", {}, (
+                f"Contact '{recipient}' niet gevonden op platform '{platform}'. "
+                "Voeg het contact eerst toe via manage_contacts."
+            )
+
+        if len(contacts) > 1:
+            names = ", ".join(c["display_name"] for c in contacts)
+            return "", {}, (
+                f"Meerdere contacten gevonden voor '{recipient}' op '{platform}': {names}. "
+                "Gebruik een exactere naam."
+            )
+
+        contact = contacts[0]
+        platform_id = contact["platform_id"]
+        logger.info(
+            "Recipient '{}' resolved naar platform_id={} ({})",
+            recipient, platform_id, platform,
+        )
+        return "", {"recipient_id": platform_id}, ""
+
+    @staticmethod
+    def _guess_platform(connection_id: str) -> str:
+        """Leid platform af uit connection_id (bijv. 'discord-main' -> 'discord')."""
+        if "discord" in connection_id.lower():
+            return "discord"
+        if "whatsapp" in connection_id.lower():
+            return "whatsapp"
+        if "cli" in connection_id.lower():
+            return "cli"
+        return connection_id.split("-")[0] if "-" in connection_id else connection_id
+
+    def parameters_schema(self) -> dict[str, Any]:
+        desc = "ID van de doelconnectie"
+        if self._known_connections:
+            desc += f" (beschikbaar: {', '.join(self._known_connections)})"
+        return {
+            "type": "object",
+            "properties": {
+                "connection_id": {
+                    "type": "string",
+                    "description": desc,
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Het bericht om te sturen.",
+                },
+                "reply_to": {
+                    "type": "string",
+                    "description": "Platform-specifieke bestemming (kanaal ID, DM ID). Laat leeg voor automatische detectie.",
+                },
+                "recipient": {
+                    "type": "string",
+                    "description": "Naam van het contact (wordt opgezocht in de database). Gebruik dit als je geen reply_to hebt.",
+                },
+            },
+            "required": ["connection_id", "content"],
+        }
+
+
+class SaveMemo(Tool):
+    """Sla een memo op voor de eigenaar met persistente tracking."""
+
+    name = "save_memo"
+    description = (
+        "Sla een memo op voor je eigenaar. Gebruik dit als iemand iets vraagt "
+        "dat je niet zelf kunt afhandelen. De memo wordt opgeslagen en je "
+        "eigenaar wordt genotificeerd. Geef een duidelijk subject (korte "
+        "samenvatting) en een gedetailleerde body."
+    )
+    required_permission = PermissionLevel.READ
+
+    def __init__(
+        self,
+        bus: MessageBus,
+        db: Database,
+        connections_config_path: str,
+    ) -> None:
+        self._bus = bus
+        self._db = db
+        self._connections_config_path = connections_config_path
+        self.active_agent_profile: AgentProfile | None = None
+        # Source context (gezet door Cortex)
+        self.active_source: str = ""
+
+    def _find_owner_connection(self) -> dict[str, Any] | None:
+        """Zoek de primaire owner connectie uit config.
+
+        Prefereert non-CLI connecties zodat notificaties in serve mode
+        (zonder CLI adapter) ook aankomen. Retourneert de volledige
+        connection config dict, of None.
+        """
+        config_path = Path(self._connections_config_path)
+        if not config_path.exists():
+            return None
+
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return None
+
+        owner_agents = {
+            name
+            for name, agent_data in data.get("agents", {}).items()
+            if agent_data.get("trust_level") == "owner"
+        }
+        if not owner_agents:
+            return None
+
+        # Verzamel alle owner connecties, prefereer non-CLI
+        fallback: dict[str, Any] | None = None
+        for conn in data.get("connections", []):
+            if conn.get("enabled", True) and conn.get("agent") in owner_agents:
+                if conn.get("adapter_type") != "cli":
+                    return conn
+                if fallback is None:
+                    fallback = conn
+
+        return fallback
+
+    async def execute(
+        self,
+        subject: str = "",
+        body: str = "",
+        urgency: str = "normal",
+        **kwargs: Any,
+    ) -> str:
+        if not subject:
+            return "Geef een subject (korte samenvatting) op voor de memo."
+        if not body:
+            return "Geef een body (gedetailleerde beschrijving) op voor de memo."
+
+        # Sanitize
+        subject = subject.strip()[:_MEMO_SUBJECT_MAX]
+        body = body.strip()[:_MEMO_BODY_MAX]
+        if urgency not in _VALID_URGENCIES:
+            urgency = "normal"
+
+        # Sender info (immutable, uit agent profile)
+        source_agent = "onbekend"
+        sender_platform_id = ""
+        sender_platform = self.active_source or "unknown"
+        sender_name = "Onbekend"
+
+        if self.active_agent_profile:
+            source_agent = self.active_agent_profile.name
+
+        # Zoek contact info uit task context (wordt gezet door Cortex)
+        contact_id = None
+        if hasattr(self, "_active_contact") and self._active_contact:
+            contact_id = self._active_contact.get("id")
+            sender_platform_id = self._active_contact.get("platform_id", "")
+            sender_platform = self._active_contact.get("platform", sender_platform)
+            sender_name = self._active_contact.get("name", "Onbekend")
+        elif hasattr(self, "_active_unknown_user") and self._active_unknown_user:
+            sender_platform_id = self._active_unknown_user.get("platform_id", "")
+            sender_platform = self._active_unknown_user.get("platform", sender_platform)
+            sender_name = self._active_unknown_user.get("display_name", "Onbekend")
+
+        memo_id = uuid.uuid4().hex[:12]
+        await self._db.insert("memos", {
+            "id": memo_id,
+            "contact_id": contact_id,
+            "sender_platform_id": sender_platform_id,
+            "sender_platform": sender_platform,
+            "sender_name": sender_name,
+            "subject": subject,
+            "body": body,
+            "urgency": urgency,
+            "status": "notified",
+            "source_channel": sender_platform,
+        })
+
+        # Stuur notificatie naar owner
+        owner_conn = self._find_owner_connection()
+        if owner_conn:
+            connection_id = owner_conn["id"]
+            settings = owner_conn.get("settings", {})
+            urgency_prefix = ""
+            if urgency == "urgent":
+                urgency_prefix = "[URGENT] "
+            elif urgency == "high":
+                urgency_prefix = "[BELANGRIJK] "
+
+            notify_content = (
+                f"{urgency_prefix}[memo van {sender_name} via {source_agent}] "
+                f"{subject}"
+            )
+
+            # Gebruik owner_id uit connection settings voor DM delivery
+            metadata: dict[str, Any] = {}
+            if settings.get("owner_id"):
+                metadata["recipient_id"] = settings["owner_id"]
+
+            msg = OutboundMessage(
+                content=notify_content,
+                source=connection_id,
+                notification_type="memo",
+                metadata=metadata,
+            )
+            await self._bus.publish_outbound(msg)
+            logger.info("Memo opgeslagen en owner genotificeerd: {}", subject[:60])
+        else:
+            logger.warning("Memo opgeslagen maar geen owner connectie gevonden voor notificatie")
+
+        return "Ik heb het bericht opgeslagen en doorgegeven aan mijn eigenaar."
+
+    def parameters_schema(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "subject": {
+                    "type": "string",
+                    "description": f"Korte samenvatting van het verzoek (max {_MEMO_SUBJECT_MAX} tekens).",
+                },
+                "body": {
+                    "type": "string",
+                    "description": f"Gedetailleerde beschrijving van het verzoek (max {_MEMO_BODY_MAX} tekens).",
+                },
+                "urgency": {
+                    "type": "string",
+                    "enum": ["low", "normal", "high", "urgent"],
+                    "description": "Urgentie van het verzoek. Default: normal.",
+                },
+            },
+            "required": ["subject", "body"],
+        }
+
+
+class RelayToOwner(Tool):
+    """Stuur een direct bericht naar de eigenaar.
+
+    Anders dan SaveMemo: geen memo-opslag, geen reminders, geen expiry.
+    Het bericht verschijnt als normaal chatbericht bij de owner zodat
+    die direct kan reageren.
+    """
+
+    name = "relay_to_owner"
+    description = (
+        "Stuur een vraag of bericht direct door naar je eigenaar. "
+        "Gebruik dit als iemand iets vraagt wat je niet zelf kunt beantwoorden. "
+        "Het bericht verschijnt als normaal chatbericht zodat de eigenaar kan reageren. "
+        "Voor eenrichtingsboodschappen (bv. 'melk is op') gebruik je save_memo."
+    )
+    required_permission = PermissionLevel.READ
+
+    def __init__(
+        self,
+        bus: MessageBus,
+        connections_config_path: str,
+        save_memo: SaveMemo | None = None,
+    ) -> None:
+        self._bus = bus
+        self._connections_config_path = connections_config_path
+        self._save_memo = save_memo  # Bewaard voor backward compat, niet meer gebruikt
+        self._session_manager: SessionManager | None = None
+        self.active_agent_profile: AgentProfile | None = None
+
+    def set_session_manager(self, sm: SessionManager) -> None:
+        """Injecteer session manager (beschikbaar na Cortex creatie)."""
+        self._session_manager = sm
+
+    async def execute(self, message: str = "", **kwargs: Any) -> str:
+        if not message:
+            return "Geef een bericht op om door te geven."
+
+        message = message.strip()
+        if len(message) > _RELAY_MAX_LENGTH:
+            message = message[:_RELAY_MAX_LENGTH] + "..."
+
+        source_agent = "onbekend"
+        if self.active_agent_profile:
+            source_agent = self.active_agent_profile.name
+
+        # Sender context voor de owner
+        sender_name = "Onbekend"
+        sender_platform = getattr(self, "active_source", "unknown")
+        if hasattr(self, "_active_contact") and self._active_contact:
+            sender_name = self._active_contact.get("name", "Onbekend")
+        elif hasattr(self, "_active_unknown_user") and self._active_unknown_user:
+            sender_name = self._active_unknown_user.get("display_name", "Onbekend")
+
+        owner_conn = self._find_owner_connection()
+        if not owner_conn:
+            logger.warning("Relay mislukt: geen owner connectie gevonden")
+            return (
+                "Kon het bericht niet doorsturen: geen eigenaar connectie beschikbaar. "
+                "Het bericht is gelogd voor later."
+            )
+
+        connection_id = owner_conn["id"]
+        settings = owner_conn.get("settings", {})
+
+        relay_content = (
+            f"[{sender_name} via {sender_platform}] {message}"
+        )
+
+        # Gebruik owner_id uit connection settings voor DM delivery
+        metadata: dict[str, Any] = {}
+        if settings.get("owner_id"):
+            metadata["recipient_id"] = settings["owner_id"]
+
+        # Geen notification_type: verschijnt als normaal bericht
+        msg = OutboundMessage(
+            content=relay_content,
+            source=connection_id,
+            metadata=metadata,
+        )
+        await self._bus.publish_outbound(msg)
+
+        # Injecteer relay in owner sessie zodat Cortex context heeft bij antwoord
+        if self._session_manager:
+            try:
+                owner_session_id = await self._session_manager.get_or_create(
+                    source=connection_id,
+                    user_id=settings.get("owner_id", ""),
+                )
+                await self._session_manager.add_message(
+                    owner_session_id,
+                    role="user",
+                    content=f"[Relay van {sender_name} via {sender_platform}] {message}",
+                )
+                logger.debug("Relay geïnjecteerd in owner sessie {}", owner_session_id)
+            except Exception as e:
+                logger.warning("Kon relay niet injecteren in owner sessie: {}", e)
+
+        logger.info("Relay naar owner via {}: {}", connection_id, message[:80])
+        return "Bericht is doorgegeven aan mijn eigenaar."
+
+    def _find_owner_connection(self) -> dict[str, Any] | None:
+        """Zoek de primaire owner connectie uit config.
+
+        Prefereert non-CLI connecties zodat notificaties in serve mode
+        ook aankomen.
+        """
+        config_path = Path(self._connections_config_path)
+        if not config_path.exists():
+            return None
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return None
+
+        owner_agents = {
+            name
+            for name, agent_data in data.get("agents", {}).items()
+            if agent_data.get("trust_level") == "owner"
+        }
+        if not owner_agents:
+            return None
+
+        fallback: dict[str, Any] | None = None
+        for conn in data.get("connections", []):
+            if conn.get("enabled", True) and conn.get("agent") in owner_agents:
+                if conn.get("adapter_type") != "cli":
+                    return conn
+                if fallback is None:
+                    fallback = conn
+        return fallback
+
+    def parameters_schema(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "message": {
+                    "type": "string",
+                    "description": "Het bericht om door te geven aan de eigenaar.",
+                },
+            },
+            "required": ["message"],
+        }

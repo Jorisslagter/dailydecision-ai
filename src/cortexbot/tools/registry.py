@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from cortexbot.models.types import PermissionLevel
 from cortexbot.tools.base import Tool
+
+if TYPE_CHECKING:
+    from cortexbot.models.agents import AgentProfile
+
+# Hogere index = meer rechten
+_LEVEL_ORDER = [PermissionLevel.READ, PermissionLevel.WRITE, PermissionLevel.EXECUTE, PermissionLevel.ADMIN]
 
 
 class ToolRegistry:
@@ -22,6 +29,37 @@ class ToolRegistry:
 
     def get_schemas(self) -> list[dict[str, Any]]:
         return [tool.to_schema() for tool in self._tools.values()]
+
+    def get_schemas_for_agent(self, agent_profile: AgentProfile | None) -> list[dict[str, Any]]:
+        """Filter tool schemas op basis van agent profile (deny-by-default).
+
+        Een tool wordt alleen opgenomen als BEIDE checks slagen:
+        1. Whitelist/blacklist: tool staat in allowed_tools (of allowed_tools is None)
+           en staat NIET in blocked_tools
+        2. Permission level: agent's permission_level >= tool's required_permission
+
+        None agent_profile = alle tools (backwards compatible).
+        """
+        if agent_profile is None:
+            return self.get_schemas()
+
+        agent_level_idx = _LEVEL_ORDER.index(agent_profile.permission_level)
+        schemas = []
+
+        for tool in self._tools.values():
+            # Blacklist check
+            if agent_profile.blocked_tools and tool.name in agent_profile.blocked_tools:
+                continue
+            # Whitelist check (None = alles toegestaan, lijst = alleen die tools)
+            if agent_profile.allowed_tools is not None and tool.name not in agent_profile.allowed_tools:
+                continue
+            # Permission level check
+            tool_level_idx = _LEVEL_ORDER.index(tool.required_permission)
+            if agent_level_idx < tool_level_idx:
+                continue
+            schemas.append(tool.to_schema())
+
+        return schemas
 
     def __contains__(self, name: str) -> bool:
         return name in self._tools
