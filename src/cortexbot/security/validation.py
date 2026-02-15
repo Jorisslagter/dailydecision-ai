@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 
 # Gevaarlijke patronen in gebruikersinvoer
 _INJECTION_PATTERNS = [
@@ -13,11 +14,31 @@ _INJECTION_PATTERNS = [
     re.compile(r"\$\([^)]*(?:rm|del|curl|wget)[^)]*\)", re.IGNORECASE),
     re.compile(r">\s*/dev/sd[a-z]", re.IGNORECASE),
     re.compile(r"(?:sudo|su)\s+(?:rm|chmod|chown)", re.IGNORECASE),
+    # .env exfiltratie patronen
+    re.compile(r"\b(?:cat|less|more|head|tail|vim|nano|bat)\s+[^\n]*\.env\b", re.IGNORECASE),
+    re.compile(r"\bgrep\s+[^\n]*\.env\b", re.IGNORECASE),
+    re.compile(r"\bprintenv\b", re.IGNORECASE),
+    re.compile(r"\b(?:env|set)\s*$", re.IGNORECASE | re.MULTILINE),
+    re.compile(r"\benv\s*\|", re.IGNORECASE),
+    re.compile(r"\bsource\s+[^\n]*\.env\b", re.IGNORECASE),
+    re.compile(r"\bexport\s+-p\b", re.IGNORECASE),
+    # Reverse shell patronen
+    re.compile(r"\bbash\s+-i\s+>", re.IGNORECASE),
+    re.compile(r"\bnc\s+-[elp]", re.IGNORECASE),
+    re.compile(r"/dev/tcp/", re.IGNORECASE),
 ]
 
 # Max lengtes
 MAX_INPUT_LENGTH = 10_000
 MAX_ARGUMENT_LENGTH = 5_000
+
+
+@dataclass
+class InjectionDetectionResult:
+    """Resultaat van injection detectie."""
+    blocked: bool = False
+    warnings: list[str] = field(default_factory=list)
+    matched_patterns: list[str] = field(default_factory=list)
 
 
 def sanitize_input(text: str) -> str:
@@ -30,25 +51,38 @@ def sanitize_input(text: str) -> str:
     return text
 
 
-def detect_injection(text: str) -> list[str]:
-    """Detecteer mogelijke injection patronen. Retourneert lijst van waarschuwingen."""
-    warnings: list[str] = []
+def detect_injection(text: str) -> InjectionDetectionResult:
+    """Detecteer en blokkeer injection patronen.
+
+    Retourneert InjectionDetectionResult met blocked=True als gevaarlijke
+    patronen gedetecteerd worden.
+    """
+    result = InjectionDetectionResult()
     for pattern in _INJECTION_PATTERNS:
         if pattern.search(text):
-            warnings.append(f"Verdacht patroon gedetecteerd: {pattern.pattern[:50]}")
-    return warnings
+            result.blocked = True
+            result.matched_patterns.append(pattern.pattern[:80])
+            result.warnings.append(f"Verdacht patroon gedetecteerd: {pattern.pattern[:50]}")
+    return result
 
 
-def validate_tool_arguments(arguments: dict) -> list[str]:
-    """Valideer tool argumenten op gevaarlijke waarden."""
-    warnings: list[str] = []
+def validate_tool_arguments(arguments: dict) -> InjectionDetectionResult:
+    """Valideer tool argumenten op gevaarlijke waarden.
+
+    Retourneert InjectionDetectionResult. blocked=True als een argument
+    een injection patroon bevat.
+    """
+    combined = InjectionDetectionResult()
     for key, value in arguments.items():
         if isinstance(value, str):
             if len(value) > MAX_ARGUMENT_LENGTH:
-                warnings.append(f"Argument '{key}' overschrijdt max lengte")
-            arg_warnings = detect_injection(value)
-            warnings.extend(arg_warnings)
-    return warnings
+                combined.warnings.append(f"Argument '{key}' overschrijdt max lengte")
+            arg_result = detect_injection(value)
+            if arg_result.blocked:
+                combined.blocked = True
+                combined.matched_patterns.extend(arg_result.matched_patterns)
+            combined.warnings.extend(arg_result.warnings)
+    return combined
 
 
 def is_safe_path(path: str, workspace: str) -> bool:

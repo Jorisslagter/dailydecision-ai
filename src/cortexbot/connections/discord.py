@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from cortexbot.bus.events import OutboundMessage
     from cortexbot.bus.queue import MessageBus
     from cortexbot.models.agents import AgentProfile, ConnectionConfig
+    from cortexbot.security.rate_limiter import ConnectionRateLimiter
 
 
 # Discord berichten zijn max 2000 tekens
@@ -59,6 +60,9 @@ class DiscordAdapter(ConnectionAdapter):
 
         # Agent profile resolver: naam -> AgentProfile
         self.agent_resolver: Callable[[str], AgentProfile | None] | None = None
+
+        # Rate limiter: wordt extern gezet door ConnectionManager
+        self.rate_limiter: ConnectionRateLimiter | None = None
 
         # Cache voor DM kanalen: user_id -> DMChannel (voorkomt herhaalde API calls)
         self._dm_cache: dict[int, Any] = {}
@@ -164,6 +168,17 @@ class DiscordAdapter(ConnectionAdapter):
                     "display_name": display_name,
                     "username": str(message.author),
                 }
+
+            # Rate limit check VOOR processing
+            if self.rate_limiter:
+                trust = resolved_profile.trust_level.value if resolved_profile else "external"
+                rl_result = self.rate_limiter.check(str(message.author.id), trust)
+                if not rl_result.allowed:
+                    logger.warning(
+                        "[{}] Rate limit hit voor {} (trust={})",
+                        self.adapter_id, message.author.display_name, trust,
+                    )
+                    return
 
             # Start typing indicator terwijl Cortex verwerkt
             self._start_typing(str(message.channel.id), message.channel)

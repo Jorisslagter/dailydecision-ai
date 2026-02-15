@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from cortexbot.bus.events import OutboundMessage
     from cortexbot.bus.queue import MessageBus
     from cortexbot.models.agents import AgentProfile, ConnectionConfig
+    from cortexbot.security.rate_limiter import ConnectionRateLimiter
 
 # WhatsApp berichten: max 4096 tekens, split op newline/spatie
 _WHATSAPP_MAX_LENGTH = 4096
@@ -31,6 +32,7 @@ _BRIDGE_STARTUP_TIMEOUT = 10  # Wacht max 10s op bridge opstart
 _SEND_ACK_TIMEOUT = 10  # Wacht max 10s op send ack
 _BRIDGE_STOP_TIMEOUT = 5  # Wacht max 5s op bridge shutdown
 _RECONNECT_MAX_DELAY = 60  # Max reconnect delay in seconden
+_HEARTBEAT_TIMEOUT = 90  # Seconden zonder heartbeat = dode verbinding
 
 
 class WhatsAppAdapter(ConnectionAdapter):
@@ -76,9 +78,14 @@ class WhatsAppAdapter(ConnectionAdapter):
         self._send_queue: asyncio.Queue[tuple[str, str, str]] = asyncio.Queue()
         self._send_worker_task: asyncio.Task[None] | None = None
         self._typing_jids: set[str] = set()
+        self._last_heartbeat: float = 0.0
+        self._heartbeat_monitor_task: asyncio.Task[None] | None = None
 
         # Agent profile resolver
         self.agent_resolver: Callable[[str], AgentProfile | None] | None = None
+
+        # Rate limiter: wordt extern gezet door ConnectionManager
+        self.rate_limiter: ConnectionRateLimiter | None = None
 
         # Atexit handler: kill bridge als Python crasht
         atexit.register(self._atexit_cleanup)
@@ -110,9 +117,11 @@ class WhatsAppAdapter(ConnectionAdapter):
             logger.error("WhatsApp adapter '{}' kon niet verbinden met bridge", self.adapter_id)
             return
 
-        # Start outbound listener + send worker
+        # Start outbound listener + send worker + heartbeat monitor
         self.start_outbound_listener()
         self._send_worker_task = asyncio.create_task(self._send_worker())
+        self._last_heartbeat = asyncio.get_event_loop().time()
+        self._heartbeat_monitor_task = asyncio.create_task(self._heartbeat_monitor())
 
         logger.info("WhatsApp adapter '{}' gestart", self.adapter_id)
 
@@ -121,10 +130,12 @@ class WhatsAppAdapter(ConnectionAdapter):
         self._running = False
         self._stop_event.set()
 
-        # Stop outbound listener + send worker
+        # Stop outbound listener + send worker + heartbeat monitor
         self.stop_outbound_listener()
         if self._send_worker_task and not self._send_worker_task.done():
             self._send_worker_task.cancel()
+        if self._heartbeat_monitor_task and not self._heartbeat_monitor_task.done():
+            self._heartbeat_monitor_task.cancel()
 
         # Stuur shutdown command naar bridge (via WS)
         try:
@@ -320,6 +331,8 @@ class WhatsAppAdapter(ConnectionAdapter):
 
     async def _handle_bridge_event(self, event: dict[str, Any]) -> None:
         """Verwerk een event van de bridge."""
+        # Elk event telt als teken van leven
+        self._last_heartbeat = asyncio.get_event_loop().time()
         event_type = event.get("type")
 
         if event_type == "ready":
@@ -359,7 +372,7 @@ class WhatsAppAdapter(ConnectionAdapter):
             logger.error("Bridge error: {}", event.get("message", "?"))
 
         elif event_type == "heartbeat":
-            pass  # Keep-alive, niets te doen
+            self._last_heartbeat = asyncio.get_event_loop().time()
 
     async def _reconnect(self) -> None:
         """Reconnect naar de bridge met exponential backoff."""
@@ -388,6 +401,28 @@ class WhatsAppAdapter(ConnectionAdapter):
                 return
             if await self._connect_ws():
                 return
+
+    async def _heartbeat_monitor(self) -> None:
+        """Monitor de bridge heartbeat en trigger reconnect bij timeout."""
+        try:
+            while self._running:
+                await asyncio.sleep(30)  # Check elke 30 seconden
+                if not self._running or not self._ws:
+                    continue
+
+                elapsed = asyncio.get_event_loop().time() - self._last_heartbeat
+                if elapsed > _HEARTBEAT_TIMEOUT:
+                    logger.warning(
+                        "Bridge heartbeat timeout ({:.0f}s zonder activiteit), reconnecting...",
+                        elapsed,
+                    )
+                    # Cancel de WS listener zodat die de reconnect triggert
+                    if self._ws_listener_task and not self._ws_listener_task.done():
+                        self._ws_listener_task.cancel()
+                    # Reset timer zodat we niet herhaaldelijk reconnecten
+                    self._last_heartbeat = asyncio.get_event_loop().time()
+        except asyncio.CancelledError:
+            pass
 
     async def _process_inbound(self, data: dict[str, Any]) -> None:
         """Verwerk een inbound bericht van de bridge."""
@@ -480,6 +515,17 @@ class WhatsAppAdapter(ConnectionAdapter):
                 "display_name": display_name,
                 "username": phone,
             }
+
+        # Rate limit check VOOR processing
+        if self.rate_limiter:
+            trust = resolved_profile.trust_level.value if resolved_profile else "external"
+            rl_result = self.rate_limiter.check(phone, trust)
+            if not rl_result.allowed:
+                logger.warning(
+                    "[{}] Rate limit hit voor {} (trust={})",
+                    self.adapter_id, push_name or phone, trust,
+                )
+                return
 
         # Typing indicator + mark as read
         await self._send_presence(jid, "composing")

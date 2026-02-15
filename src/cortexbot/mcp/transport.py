@@ -50,10 +50,19 @@ class StdioTransport(MCPTransport):
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._reader_task: asyncio.Task | None = None
 
+    # Veilige env vars die naar MCP subprocessen mogen.
+    # Voorkomt dat API keys, tokens etc. uitlekken.
+    _ENV_WHITELIST = frozenset({
+        "PATH", "HOME", "USER", "TMPDIR", "NODE_ENV",
+        "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+    })
+
     async def start(self) -> None:
         """Start het subprocess en begin met lezen van stdout."""
         import os
-        proc_env = dict(os.environ)
+        # Gefilterde environment: alleen whitelisted vars
+        proc_env = {k: v for k, v in os.environ.items() if k in self._ENV_WHITELIST}
+        # Server-specifieke env vars mogen wel (expliciet geconfigureerd in mcp.json)
         if self._env:
             proc_env.update(self._env)
 

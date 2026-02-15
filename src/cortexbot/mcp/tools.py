@@ -12,13 +12,17 @@ from cortexbot.tools.base import Tool
 class MCPTool(Tool):
     """Wrapper: vertaalt een MCP server tool naar een CortexBot Tool instantie."""
 
-    required_permission = PermissionLevel.EXECUTE
-
-    def __init__(self, client: MCPClient, tool_spec: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        client: MCPClient,
+        tool_spec: dict[str, Any],
+        permission_level: PermissionLevel = PermissionLevel.READ,
+    ) -> None:
         self._client = client
         self._tool_spec = tool_spec
         self.name = f"mcp_{client.server_id}_{tool_spec['name']}"
         self.description = tool_spec.get("description", f"MCP tool: {tool_spec['name']}")
+        self.required_permission = permission_level
 
     async def execute(self, **kwargs: Any) -> str:
         """Roep de onderliggende MCP tool aan."""

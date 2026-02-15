@@ -52,6 +52,7 @@ class ConnectionManager:
 
     def __init__(self, bus: Any, settings: Any, db: Any = None) -> None:
         from cortexbot.bus.queue import MessageBus
+        from cortexbot.security.rate_limiter import ConnectionRateLimiter
         self._bus: MessageBus = bus
         self._settings = settings
         self._db = db
@@ -59,6 +60,11 @@ class ConnectionManager:
         self._agents: dict[str, Any] = {}
         self._tasks: list[asyncio.Task] = []
         self._contact_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
+        self._rate_limiter = ConnectionRateLimiter(
+            owner_limit=settings.rate_limit_owner,
+            trusted_limit=settings.rate_limit_trusted,
+            external_limit=settings.rate_limit_external,
+        )
 
     def load_config(self) -> None:
         """Laad connections.json en bouw agent profiles en adapter configs."""
@@ -138,10 +144,14 @@ class ConnectionManager:
             return CLIConnectionAdapter(config, self._bus, agent_profile)
         elif config.adapter_type == "discord":
             from cortexbot.connections.discord import DiscordAdapter
-            return DiscordAdapter(config, self._bus, agent_profile)
+            adapter = DiscordAdapter(config, self._bus, agent_profile)
+            adapter.rate_limiter = self._rate_limiter
+            return adapter
         elif config.adapter_type == "whatsapp":
             from cortexbot.connections.whatsapp import WhatsAppAdapter
-            return WhatsAppAdapter(config, self._bus, agent_profile)
+            adapter = WhatsAppAdapter(config, self._bus, agent_profile)
+            adapter.rate_limiter = self._rate_limiter
+            return adapter
         else:
             logger.error("Onbekend adapter type: {}", config.adapter_type)
             return None
@@ -359,6 +369,7 @@ class ConnectionManager:
 
 async def _setup_core(
     restart_event: asyncio.Event | None = None,
+    shutdown_event: asyncio.Event | None = None,
 ) -> tuple:
     """Initialiseer de kern-componenten (db, llm, bus, tools, sandbox, cortex)."""
     from cortexbot.brain.cortex import Cortex
@@ -388,6 +399,8 @@ async def _setup_core(
         container_name=settings.sandbox_container_name,
         memory_mb=settings.sandbox_memory_mb,
         timeout=settings.sandbox_timeout,
+        src_readonly=settings.sandbox_src_readonly,
+        network_mode=settings.sandbox_network_mode,
     )
 
     host_executor = (
@@ -418,8 +431,10 @@ async def _setup_core(
     tools.register(ask_user)
 
     if restart_event is not None:
-        from cortexbot.tools.server import RestartServer
+        from cortexbot.tools.server import CancelShutdown, RestartServer, ShutdownServer
         tools.register(RestartServer(restart_event, db=db))
+        tools.register(ShutdownServer(shutdown_event=shutdown_event, bus=bus, db=db))
+        tools.register(CancelShutdown())
 
     # Cross-connection messaging
     from cortexbot.tools.messaging import RelayToOwner, SaveMemo, SendMessage
@@ -452,7 +467,7 @@ async def _setup_core(
 
     # ManageSession tool: heeft session_manager nodig, dus na Cortex creatie
     from cortexbot.tools.session import ManageSession
-    tools.register(ManageSession(cortex.session_manager, llm))
+    tools.register(ManageSession(cortex.session_manager, llm, db=db))
 
     # ManageMemory tool: heeft hippocampus nodig, dus na Cortex creatie
     from cortexbot.tools.memory import ManageMemory
@@ -461,6 +476,10 @@ async def _setup_core(
     # ManagePurposes tool (callback wordt later gezet na Hypothalamus init)
     from cortexbot.tools.purposes import ManagePurposes
     tools.register(ManagePurposes(settings.purposes_dir))
+
+    # ManageTasks tool (visuele takenlijst)
+    from cortexbot.tools.tasks import ManageTasks
+    tools.register(ManageTasks(cortex.task_tracker))
 
     # ManageSkills tool + SkillRegistry
     from cortexbot.brain.skills import SkillRegistry
@@ -496,6 +515,10 @@ async def _setup_core(
                 registry=mesh_registry,
                 tool_registry=tools,
                 secret=mesh_secret,
+                bind_host=settings.mesh_bind_host,
+                rate_limit_per_min=settings.mesh_rate_limit_per_min,
+                tls_cert_path=str(settings.mesh_tls_cert_path) if str(settings.mesh_tls_cert_path) else "",
+                tls_key_path=str(settings.mesh_tls_key_path) if str(settings.mesh_tls_key_path) else "",
             )
             tools.register(QueryNodes(mesh_registry, local_node_id=mesh_config.node.id))
             logger.info("Mesh netwerk geconfigureerd: node={}", mesh_config.node.id)
@@ -593,6 +616,7 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
             lambda label: formatter.start_thinking(label) if label else formatter.stop_thinking()
         )
         cortex.on_thinking_tokens = formatter.thinking.add_tokens
+        formatter.thinking._task_tracker = cortex.task_tracker
         await cortex.initialize()
 
         if settings.streaming:
@@ -669,6 +693,7 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
             lambda label: formatter.start_thinking(label) if label else formatter.stop_thinking()
         )
         cortex.on_thinking_tokens = formatter.thinking.add_tokens
+        formatter.thinking._task_tracker = cortex.task_tracker
         await cortex.initialize()
 
         if settings.streaming:
@@ -1114,7 +1139,7 @@ async def _run_serve() -> None:
             db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry,
             mesh_server, mesh_client, mesh_registry, mesh_config,
         ) = await asyncio.wait_for(
-            _setup_core(restart_event=restart_event),
+            _setup_core(restart_event=restart_event, shutdown_event=shutdown_event),
             timeout=15.0,
         )
     except asyncio.TimeoutError:

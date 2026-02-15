@@ -140,6 +140,25 @@ class Settings(BaseSettings):
     mesh_secret: SecretStr = SecretStr("")
     mesh_heartbeat_interval: int = 30  # seconden tussen peer polls
     mesh_task_timeout: int = 300  # max seconden voor gedelegeerde taak
+    mesh_bind_host: str = "127.0.0.1"  # Bind adres (127.0.0.1 = alleen lokaal)
+    mesh_enable_tls: bool = False  # TLS vereist cert_path en key_path
+    mesh_tls_cert_path: Path = Path("")
+    mesh_tls_key_path: Path = Path("")
+    mesh_rate_limit_per_min: int = 60  # Max requests per IP per minuut
+
+    # Security: Rate limiting per trust level (berichten per minuut)
+    rate_limit_owner: int = 0  # 0 = onbeperkt
+    rate_limit_trusted: int = 10
+    rate_limit_external: int = 3
+
+    # Sandbox security
+    sandbox_src_readonly: bool = True  # src/ en tests/ read-only mounten
+    sandbox_network_mode: str = "none"  # none, bridge, of custom network naam
+
+    # Self-healing
+    auto_heal_enabled: bool = True
+    auto_heal_min_budget: int = 5000  # Minimum tokens over voor healing
+    auto_heal_model: str = ""  # Leeg = gebruikt model_light
 
     # Runtime settings (kunnen on-the-fly veranderen)
     streaming: bool = True

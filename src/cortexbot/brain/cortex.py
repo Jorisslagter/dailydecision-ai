@@ -14,6 +14,7 @@ from cortexbot.brain.amygdala import Amygdala
 from cortexbot.brain.cerebellum import Cerebellum
 from cortexbot.brain.consultation import ConsultationEngine
 from cortexbot.brain.error_capture import ErrorCapture
+from cortexbot.brain.healing import HealingTracker, assess_healing
 from cortexbot.brain.hippocampus import Hippocampus
 from cortexbot.brain.llm import LLMClient
 from cortexbot.brain.mentions import MentionResolver
@@ -22,6 +23,8 @@ from cortexbot.brain.progress import ProgressTracker
 from cortexbot.brain.router import Router
 from cortexbot.brain.session_manager import SessionManager
 from cortexbot.brain.strategies import StrategySelector
+from cortexbot.brain.task_tracker import TaskTracker
+from cortexbot.brain.warning_capture import WarningCapture
 from cortexbot.bus.events import InboundMessage, OutboundMessage
 from cortexbot.bus.queue import MessageBus
 from cortexbot.config import Settings
@@ -62,6 +65,12 @@ ORCHESTRATOR:
 Je bent een orchestrator. Bij complexe taken (meerdere stappen, bestandsbewerkingen,
 onderzoek) delegeer je naar sub-agents via spawn_agent. Simpele vragen beantwoord je zelf.
 Vuistregel: als een taak meer dan 2 tool calls nodig heeft, delegeer.
+
+TAKENLIJST:
+Bij complexe taken (meerdere stappen, bestanden, sub-taken) gebruik je manage_tasks
+om een visuele checklist bij te houden. Maak taken aan met 'create', markeer ze als
+'in_progress' wanneer je begint, en 'completed' wanneer ze klaar zijn.
+Gebruik dit NIET voor simpele vragen -- alleen bij taken met 3+ stappen.
 
 SESSIEBEHEER:
 Je hebt de tool 'manage_session' beschikbaar. Gebruik deze actief:
@@ -252,7 +261,7 @@ class Cortex:
         self._tools = tools
 
         self._amygdala = Amygdala()
-        self._hippocampus = Hippocampus(settings, db)
+        self._hippocampus = Hippocampus(settings, db, llm=llm)
         self._router = Router(settings, db)
         self._strategies = StrategySelector(db)
         self._cerebellum = Cerebellum(db, llm, settings.model_light)
@@ -299,6 +308,12 @@ class Cortex:
 
         # Periodieke insight cleanup counter
         self._tasks_since_cleanup = 0
+
+        # Task tracker -- visuele takenlijst voor CLI
+        self._task_tracker = TaskTracker()
+
+        # Healing tracker -- backoff voor self-healing cycles
+        self._healing_tracker = HealingTracker()
 
         # Wire achtergrondnotificaties van SessionManager naar de MessageBus
         self._session_manager.on_background_complete = self._notify_background_complete
@@ -361,6 +376,10 @@ class Cortex:
     @property
     def session_manager(self) -> SessionManager:
         return self._session_manager
+
+    @property
+    def task_tracker(self) -> TaskTracker:
+        return self._task_tracker
 
     @property
     def error_capture(self) -> ErrorCapture:
@@ -607,7 +626,7 @@ class Cortex:
                       "conversation_history", "compaction_summaries", "session_summaries",
                       "sessions", "insights", "feedback", "restart_context",
                       "purpose_runs", "purpose_state", "contacts", "error_log",
-                      "memos"]:
+                      "memos", "healing_log"]:
             await self._db.execute(f"DELETE FROM {table}")
         # Verwijder identity bestanden
         for f in ["soul.md", "personality.md"]:
@@ -633,6 +652,7 @@ class Cortex:
         self._cancel_event.clear()
         start_time = time.monotonic()
         self._router.reset_task_budget()
+        self._task_tracker.reset()
 
         agent_name = agent_profile.name if agent_profile else "default"
         agent_trust = agent_profile.trust_level.value if agent_profile else "owner"
@@ -688,6 +708,32 @@ class Cortex:
             agent_profile is not None
             and agent_profile.trust_level == TrustLevel.EXTERNAL
         )
+
+        # 1b. Prompt injection detectie (alleen EXTERNAL)
+        if is_external:
+            from cortexbot.security.prompt import detect_prompt_injection
+            pi_result = detect_prompt_injection(task.description)
+            if pi_result.detected:
+                self._debug("Security", f"Prompt injection gedetecteerd: {pi_result.category}")
+                logger.warning(
+                    "Prompt injection geblokkeerd: agent={}, category={}, patterns={}",
+                    agent_name, pi_result.category, pi_result.matched_patterns,
+                )
+                await self._db.insert("audit_log", {
+                    "event_type": "prompt_injection_blocked",
+                    "task_id": task.id,
+                    "details": str({
+                        "category": pi_result.category,
+                        "patterns": pi_result.matched_patterns[:3],
+                        "agent": agent_name,
+                    }),
+                })
+                return CycleResult(
+                    task_id=task.id,
+                    success=True,
+                    response="Ik kan je hiermee niet helpen. Kan ik iets anders voor je doen?",
+                    risk_level=risk.level.value,
+                )
 
         # 0b. Check /plan prefix vroeg (voor skill matching de beschrijving vervangt)
         cli_mode = task.context.get("mode")
@@ -1036,6 +1082,10 @@ class Cortex:
         final_response = ""
         task_errors: list[str] = []
 
+        # Start warning capture voor deze cycle
+        warning_capture = WarningCapture(task.id)
+        warning_capture.start()
+
         try:
             final_response, total_tokens, iterations, total_cost = await self._run_agent_loop(
                 messages=routed.messages,
@@ -1078,9 +1128,17 @@ class Cortex:
                 session_id, "assistant", final_response,
             )
 
+        # Stop warning capture
+        captured_warnings = warning_capture.stop()
+        warning_messages = [f"[{w.level}] {w.subsystem}: {w.message}" for w in captured_warnings]
+        if warning_messages:
+            self._debug("Cortex", f"{len(warning_messages)} warning(s) gevangen tijdens cycle")
+
         duration_ms = int((time.monotonic() - start_time) * 1000)
         cost_str = f", ${total_cost:.4f}" if total_cost > 0 else ""
         self._debug("Cortex", f"Klaar: {iterations} iteraties, {total_tokens} tokens{cost_str}, {duration_ms}ms")
+
+        is_healing = task.context.get("is_healing_cycle", False)
 
         # 7. Opslaan
         result = CycleResult(
@@ -1095,6 +1153,8 @@ class Cortex:
             iterations=iterations,
             duration_ms=duration_ms,
             errors=task_errors,
+            warnings=warning_messages,
+            is_healing_cycle=is_healing,
         )
 
         await self._save_cycle(result, task)
@@ -1106,6 +1166,10 @@ class Cortex:
             await self._hook_registry.emit(
                 HookPoint.POST_TASK, cycle_result=result, task=task, data=result,
             )
+
+        # Self-healing: check of healing nodig is (skip voor EXTERNAL)
+        if not is_external and self._settings.auto_heal_enabled:
+            await self._maybe_trigger_healing(result, captured_warnings, task)
 
         # Short-term memory opslaan (ook voor EXTERNAL -- conversatie continuiteit)
         if success and final_response:
@@ -1465,10 +1529,22 @@ class Cortex:
             self._debug("Amygdala", f"HOOG RISICO: {tool_call.name}({args_preview}) -- {risk.reasons}")
             logger.warning("Hoog risico tool call: {}({}) - {}", tool_call.name, args_preview, risk.reasons)
 
-        # Valideer argumenten
-        warnings = validate_tool_arguments(tool_call.arguments)
-        if warnings:
-            logger.warning("Tool argument waarschuwingen: {}", warnings)
+        # Valideer argumenten op injection patronen
+        injection_result = validate_tool_arguments(tool_call.arguments)
+        if injection_result.blocked:
+            self._debug("Amygdala", f"INJECTION GEBLOKKEERD: {tool_call.name} -- {injection_result.matched_patterns}")
+            logger.warning("Injection geblokkeerd: {}({}) - {}", tool_call.name, args_preview, injection_result.matched_patterns)
+            await self._db.insert("audit_log", {
+                "event_type": "injection_blocked",
+                "task_id": task.id,
+                "details": str({
+                    "tool": tool_call.name,
+                    "patterns": injection_result.matched_patterns[:3],
+                }),
+            })
+            return f"GEBLOKKEERD: Injection patroon gedetecteerd in argumenten van {tool_call.name}"
+        if injection_result.warnings:
+            logger.warning("Tool argument waarschuwingen: {}", injection_result.warnings)
 
         # Zoek tool: eerst in loop_tools, dan in registry
         tool = (loop_tools or {}).get(tool_call.name) or self._tools.get(tool_call.name)
@@ -1611,6 +1687,83 @@ class Cortex:
             "success": 1 if result.success else 0,
             "duration_ms": result.duration_ms,
         })
+
+    async def _maybe_trigger_healing(
+        self,
+        result: CycleResult,
+        warnings: list,
+        task: Task,
+    ) -> None:
+        """Check of self-healing nodig is en spawn een healer subagent indien ja."""
+        from cortexbot.brain.healing import HealingSeverity
+
+        budget = self._router.budget
+        decision = assess_healing(
+            result=result,
+            warnings=warnings,
+            min_budget=self._settings.auto_heal_min_budget,
+            budget_remaining=budget.effective_remaining,
+            tracker=self._healing_tracker,
+        )
+
+        if not decision.should_heal:
+            if decision.severity != HealingSeverity.SKIP:
+                logger.debug("Healing overgeslagen: {}", decision.reason)
+            return
+
+        self._debug("Healing", f"Healing getriggerd ({decision.severity.value}): {decision.reason}")
+        logger.info("Self-healing gestart voor taak {}: {}", result.task_id, decision.reason)
+
+        try:
+            from cortexbot.brain.subcortex import SubCortex
+
+            all_tools = {tool.name: tool for tool in self._tools.list_tools()}
+            healer_model = self._settings.auto_heal_model or self._settings.model_light
+
+            subcortex = SubCortex(
+                llm=self._llm,
+                tools=all_tools,
+                amygdala=self._amygdala,
+                parent_budget=budget,
+                model=healer_model,
+                depth=0,
+            )
+
+            heal_result = await subcortex.run(
+                task=(
+                    "Diagnosticeer de volgende problemen die optraden tijdens een taak:\n\n"
+                    f"{decision.context}\n\n"
+                    "Analyseer de root cause en rapporteer je bevindingen."
+                ),
+                role="healer",
+            )
+
+            # Log healing resultaat
+            try:
+                await self._db.insert("healing_log", {
+                    "task_id": result.task_id,
+                    "severity": decision.severity.value,
+                    "trigger_reason": decision.reason,
+                    "healing_response": heal_result.response[:1000],
+                    "success": 1 if heal_result.success else 0,
+                    "tokens_used": heal_result.tokens_used,
+                })
+            except Exception as e:
+                logger.warning("Healing log opslaan mislukt: {}", e)
+
+            self._debug(
+                "Healing",
+                f"Healer klaar: {heal_result.response[:120]}..."
+                if len(heal_result.response) > 120
+                else f"Healer klaar: {heal_result.response}",
+            )
+            logger.info(
+                "Self-healing voltooid: success={}, tokens={}",
+                heal_result.success, heal_result.tokens_used,
+            )
+
+        except Exception as e:
+            logger.warning("Self-healing mislukt: {}", e)
 
     _BUDGET_CHOICES = [
         "Stop -- niets doen",

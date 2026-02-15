@@ -51,15 +51,25 @@ class MCPManager:
             env = server_config.get("env")
             timeout = float(server_config.get("timeout", 30))
 
+            # Permission level per server (default: READ voor veiligheid)
+            perm_str = server_config.get("permission_level", "read")
+            try:
+                from cortexbot.models.types import PermissionLevel
+                server_permission = PermissionLevel(perm_str)
+            except ValueError:
+                logger.warning("Onbekend permission_level '{}' voor MCP server '{}', fallback naar READ", perm_str, server_id)
+                from cortexbot.models.types import PermissionLevel
+                server_permission = PermissionLevel.READ
+
             try:
                 transport = StdioTransport(command, args, env=env, timeout=timeout)
                 client = MCPClient(server_id, transport)
                 await client.connect()
                 self._clients[server_id] = client
 
-                # Registreer tools in de ToolRegistry
+                # Registreer tools in de ToolRegistry met server-specifieke permissions
                 for tool_spec in client.tools:
-                    mcp_tool = MCPTool(client, tool_spec)
+                    mcp_tool = MCPTool(client, tool_spec, permission_level=server_permission)
                     registry.register(mcp_tool)
                     total_tools += 1
 

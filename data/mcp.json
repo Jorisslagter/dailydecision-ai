@@ -5,7 +5,8 @@
       "command": "npx",
       "args": ["-y", "@playwright/mcp@latest"],
       "enabled": true,
-      "timeout": 300
+      "timeout": 300,
+      "permission_level": "execute"
     }
   ]
 }

@@ -62,24 +62,34 @@ class DockerSandbox:
         container_name: str = "cortexbot-sandbox",
         memory_mb: int = 512,
         timeout: int = 30,
+        src_readonly: bool = True,
+        network_mode: str = "none",
     ) -> None:
         self.workspace = workspace.resolve()
         self.image = image
         self.container_name = container_name
         self.memory_mb = memory_mb
         self.timeout = timeout
+        self._src_readonly = src_readonly
+        self._network_mode = network_mode
         self._running = False
 
     def _build_mounts(self) -> list[str]:
         """Bouw de volume mounts. Gevoelige bestanden worden uitgesloten."""
         mounts: list[str] = []
         ws = self.workspace
+        ro_suffix = ":ro" if self._src_readonly else ""
 
-        # src/, tests/, projects/ read-write (agent kan code wijzigen en projecten bouwen)
-        for rw_dir in ["src", "tests", "projects"]:
-            path = ws / rw_dir
+        # src/ en tests/ zijn read-only by default (beschermt broncode)
+        # projects/ blijft altijd read-write (agent bouwt projecten)
+        for code_dir in ["src", "tests"]:
+            path = ws / code_dir
             if path.exists():
-                mounts.extend(["-v", f"{path}:/workspace/{rw_dir}"])
+                mounts.extend(["-v", f"{path}:/workspace/{code_dir}{ro_suffix}"])
+
+        projects_path = ws / "projects"
+        if projects_path.exists():
+            mounts.extend(["-v", f"{projects_path}:/workspace/projects"])
 
         # Config bestanden read-only
         for ro_file in ["pyproject.toml", "uv.lock", ".python-version", "README.md"]:
@@ -122,7 +132,7 @@ class DockerSandbox:
                 "--name", self.container_name,
                 f"--memory={self.memory_mb}m",
                 "--cpus=1",
-                "--network=bridge",
+                f"--network={self._network_mode}",
                 *self._build_mounts(),
                 "-w", "/workspace",
                 self.image,
