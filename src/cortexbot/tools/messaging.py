@@ -402,6 +402,9 @@ class RelayToOwner(Tool):
         self._save_memo = save_memo  # Bewaard voor backward compat, niet meer gebruikt
         self._session_manager: SessionManager | None = None
         self.active_agent_profile: AgentProfile | None = None
+        # Context attributen (gezet door Cortex.handle_message per request)
+        self.active_reply_to: str = ""
+        self._active_session_id: str = ""
 
     def set_session_manager(self, sm: SessionManager) -> None:
         """Injecteer session manager (beschikbaar na Cortex creatie)."""
@@ -455,24 +458,90 @@ class RelayToOwner(Tool):
         )
         await self._bus.publish_outbound(msg)
 
-        # Injecteer relay in owner sessie zodat Cortex context heeft bij antwoord
+        # Injecteer verrijkte relay in owner sessie zodat Cortex context heeft bij antwoord
         if self._session_manager:
             try:
                 owner_session_id = await self._session_manager.get_or_create(
                     source=connection_id,
                     user_id=settings.get("owner_id", ""),
                 )
+
+                # Bouw verrijkt bericht met reply-instructies en gesprekscontext
+                parts = [f"[RELAY van {sender_name} via {sender_platform}]"]
+
+                # Sessie-ID en reply-instructies
+                session_id = getattr(self, "_active_session_id", "")
+                reply_to = getattr(self, "active_reply_to", "")
+                if session_id:
+                    parts.append(f"Bron sessie: {session_id[:12]}")
+                if reply_to and sender_platform:
+                    parts.append(
+                        f"Antwoord via: send_message("
+                        f"connection_id=\"{sender_platform}\", "
+                        f"reply_to=\"{reply_to}\")"
+                    )
+
+                # Gesprekscontext uit bron-sessie
+                preview = await self._get_session_preview(session_id)
+                if preview:
+                    parts.append(f"\nGesprekscontext:\n{preview}")
+
+                parts.append(f"\nBericht: {message}")
+                enriched_content = "\n".join(parts)
+
                 await self._session_manager.add_message(
                     owner_session_id,
                     role="user",
-                    content=f"[Relay van {sender_name} via {sender_platform}] {message}",
+                    content=enriched_content,
                 )
-                logger.debug("Relay geïnjecteerd in owner sessie {}", owner_session_id)
+                logger.debug("Verrijkte relay geïnjecteerd in owner sessie {}", owner_session_id)
             except Exception as e:
                 logger.warning("Kon relay niet injecteren in owner sessie: {}", e)
 
         logger.info("Relay naar owner via {}: {}", connection_id, message[:80])
         return "Bericht is doorgegeven aan mijn eigenaar."
+
+    async def _get_session_preview(self, session_id: str) -> str:
+        """Haal laatste berichten uit bron-sessie als context-preview.
+
+        Returns geformatteerde preview string, of lege string bij falen.
+        Individuele berichten worden op 500 tekens afgekapt, totaal op 2000.
+        """
+        if not self._session_manager or not session_id:
+            return ""
+
+        try:
+            messages, _ = await self._session_manager.get_context(
+                session_id, max_tokens=1000,
+            )
+        except Exception as e:
+            logger.warning("Kon sessie-preview niet ophalen: {}", e)
+            return ""
+
+        if not messages:
+            return ""
+
+        # Neem laatste 5 user/assistant berichten (skip tool/system)
+        preview_msgs = [
+            m for m in messages
+            if m.get("role") in ("user", "assistant")
+        ][-5:]
+
+        if not preview_msgs:
+            return ""
+
+        lines: list[str] = []
+        total_len = 0
+        for m in preview_msgs:
+            role = "Gebruiker" if m["role"] == "user" else "Cortex"
+            content = (m.get("content") or "")[:500]
+            line = f"  {role}: {content}"
+            if total_len + len(line) > 2000:
+                break
+            lines.append(line)
+            total_len += len(line)
+
+        return "\n".join(lines)
 
     def _find_owner_connection(self) -> dict[str, Any] | None:
         """Zoek de primaire owner connectie uit config.

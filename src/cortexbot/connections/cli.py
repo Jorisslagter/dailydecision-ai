@@ -16,12 +16,19 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.formatted_text import HTML
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.styles import Style
 
 from cortexbot.bus.events import InboundMessage, OutboundMessage
 from cortexbot.bus.queue import MessageBus
 from cortexbot.connections.base import ConnectionAdapter
 from cortexbot.models.agents import AgentProfile, ConnectionConfig, TrustLevel
 from cortexbot.models.types import ExecutionMode, Task
+
+# Donkere toolbar stijl met border
+_TOOLBAR_STYLE = Style.from_dict({
+    "bottom-toolbar": "noreverse bg:default #666666",
+    "bottom-toolbar.text": "noreverse bg:default #666666",
+})
 
 
 def _listen_for_escape(stop_event: threading.Event) -> bool:
@@ -48,6 +55,133 @@ def _listen_for_escape(stop_event: threading.Event) -> bool:
         return False
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+
+
+class ChoiceSelector:
+    """Interactieve keuze-UI met pijltoetsen en directe nummerselectie.
+
+    Rendert choices inline met ANSI escape codes. Scheidt logica (state)
+    van IO (rendering) voor testbaarheid.
+    """
+
+    # ANSI codes
+    _BOLD = "\033[1m"
+    _DIM = "\033[2m"
+    _BLUE = "\033[34;1m"
+    _RESET = "\033[0m"
+    _CLEAR_LINE = "\033[2K"
+    _CURSOR_UP = "\033[A"
+    _HIDE_CURSOR = "\033[?25l"
+    _SHOW_CURSOR = "\033[?25h"
+
+    def __init__(self, choices: list[str]) -> None:
+        self._choices = choices
+        self._selected = 0
+        self._num_lines = len(choices)
+
+    @property
+    def selected_index(self) -> int:
+        return self._selected
+
+    def handle_key(self, key: str) -> str | None:
+        """Verwerk een toetsaanslag. Returns 'confirm', 'cancel', of None (doorluisteren).
+
+        Dit is de pure logica, zonder IO. Testbaar met mock inputs.
+        """
+        if key == "up":
+            self._selected = (self._selected - 1) % self._num_lines
+        elif key == "down":
+            self._selected = (self._selected + 1) % self._num_lines
+        elif key == "enter":
+            return "confirm"
+        elif key == "escape":
+            self._selected = 0  # Stop
+            return "cancel"
+        elif key in ("1", "2", "3", "4", "5"):
+            idx = int(key) - 1
+            if idx < self._num_lines:
+                self._selected = idx
+                return "confirm"
+        return None
+
+    def render(self) -> str:
+        """Render de huidige state als string (voor de terminal)."""
+        lines: list[str] = []
+        for i, choice in enumerate(self._choices):
+            num = f" {i + 1}. "
+            if i == self._selected:
+                lines.append(f"  {self._BLUE}>{num}{choice}{self._RESET}")
+            else:
+                lines.append(f"  {self._DIM} {num}{choice}{self._RESET}")
+        lines.append(f"\n  {self._DIM}pijltoetsen/nummers om te kiezen, enter om te bevestigen{self._RESET}")
+        return "\n".join(lines)
+
+    def _draw(self) -> None:
+        """Teken de choices naar stdout."""
+        sys.stdout.write(self.render())
+        sys.stdout.flush()
+
+    def _clear(self) -> None:
+        """Wis de getekende regels (num_lines + 2 voor hint + lege regel)."""
+        total_lines = self._num_lines + 2
+        for _ in range(total_lines):
+            sys.stdout.write(f"{self._CURSOR_UP}{self._CLEAR_LINE}\r")
+        sys.stdout.flush()
+
+    def _redraw(self) -> None:
+        """Wis en herteken."""
+        self._clear()
+        self._draw()
+
+    def _read_key(self, fd: int) -> str:
+        """Lees een toets in cbreak mode en vertaal naar een actie-string."""
+        ch = sys.stdin.read(1)
+        if ch == "\x1b":
+            # Escape sequence: check of het een arrow key is
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if ready:
+                seq = sys.stdin.read(1)
+                if seq == "[":
+                    code = sys.stdin.read(1)
+                    if code == "A":
+                        return "up"
+                    elif code == "B":
+                        return "down"
+                # Geen bekende sequence, behandel als escape
+            return "escape"
+        elif ch in ("\r", "\n"):
+            return "enter"
+        elif ch in "12345":
+            return ch
+        return ""
+
+    def run_sync(self) -> int:
+        """Draai de interactieve selector (blocking). Returns gekozen index."""
+        fd = sys.stdin.fileno()
+        old_settings = termios.tcgetattr(fd)
+        try:
+            sys.stdout.write(self._HIDE_CURSOR)
+            self._draw()
+            tty.setcbreak(fd)
+
+            while True:
+                ready, _, _ = select.select([fd], [], [], 0.1)
+                if not ready:
+                    continue
+                key = self._read_key(fd)
+                if not key:
+                    continue
+                action = self.handle_key(key)
+                if action in ("confirm", "cancel"):
+                    self._clear()
+                    break
+                self._redraw()
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+            sys.stdout.write(self._SHOW_CURSOR)
+            sys.stdout.flush()
+
+        return self._selected
 
 
 async def _select_choice(choices: list[str]) -> str:
@@ -96,10 +230,12 @@ class CLIConnectionAdapter(ConnectionAdapter):
             history=InMemoryHistory(),
             key_bindings=self._build_key_bindings(),
             bottom_toolbar=self._bottom_toolbar,
+            style=_TOOLBAR_STYLE,
         )
         self._session_id: str = ""  # Wordt gezet in start() via SessionManager
+        self._force_new_session: bool = False
         self._cortex: Any = None  # Wordt gezet vanuit cli.py
-        self._formatter: Any = None  # OutputFormatter, gezet vanuit cli.py
+        self._formatter: Any = None  # ServeFormatter, gezet vanuit cli.py
         self._parser: Any = None  # TaskParser, gezet vanuit cli.py
 
     @property
@@ -118,15 +254,17 @@ class CLIConnectionAdapter(ConnectionAdapter):
 
         return bindings
 
-    def _get_prompt(self) -> HTML:
-        """Dynamische prompt met mode indicator."""
-        mode_colors = {
-            ExecutionMode.AUTO: "ansigreen",
-            ExecutionMode.PLAN: "ansiyellow",
-            ExecutionMode.CHAT: "ansicyan",
-        }
-        color = mode_colors[self._mode]
-        return HTML(f"\n<b>cortex</b> <{color}>[{self._mode.value}]</{color}>> ")
+    def _get_prompt(self) -> list[tuple[str, str]]:
+        """Prompt met border erboven — spinner boven de border, mode in footer."""
+        parts: list[tuple[str, str]] = []
+        # Spinner boven de border (als actief)
+        if self._formatter and self._formatter.thinking.is_active:
+            parts.extend(self._formatter.thinking.get_toolbar_fragments())
+            parts.append(("", "\n"))
+        parts.append(("#333333", "─" * 70))
+        parts.append(("", "\n"))
+        parts.append(("#666666", " ❯ "))
+        return parts
 
     _MODE_TOOLBAR = {
         ExecutionMode.AUTO: ("ansigreen", "auto mode on"),
@@ -134,18 +272,28 @@ class CLIConnectionAdapter(ConnectionAdapter):
         ExecutionMode.CHAT: ("ansicyan", "chat mode on"),
     }
 
-    def _bottom_toolbar(self) -> HTML:
-        """Toon actieve mode onder de input balk."""
+    _MODE_TOOLBAR_COLORS = {
+        ExecutionMode.AUTO: "ansigreen",
+        ExecutionMode.PLAN: "ansiyellow",
+        ExecutionMode.CHAT: "ansicyan",
+    }
+
+    def _bottom_toolbar(self) -> list[tuple[str, str]]:
+        """Toon mode en shortcuts onder het input veld."""
         color, label = self._MODE_TOOLBAR[self._mode]
-        return HTML(
-            f"  <{color}>{label}</{color}>"
-            "  <style bg='' fg='ansigray'>shift+tab to cycle | esc to cancel</style>"
-        )
+        pt_color = self._MODE_TOOLBAR_COLORS[self._mode]
+        return [
+            (f"bold {pt_color}", f"  {label}"),
+            ("#666666", "  shift+tab to cycle | esc to cancel"),
+        ]
 
     async def start(self) -> None:
         """Start de CLI REPL. Blokkeert tot de gebruiker stopt."""
         # Stabiele sessie-ID via SessionManager (hervat bij herstart)
-        if self._cortex:
+        if self._force_new_session:
+            self._session_id = uuid.uuid4().hex[:8]
+            logger.info("Nieuwe sessie geforceerd: {}", self._session_id)
+        elif self._cortex:
             self._session_id = await self._cortex.session_manager.get_or_create(
                 source="cli", reply_to="", user_id="cli-user"
             )
@@ -299,6 +447,75 @@ class CLIConnectionAdapter(ConnectionAdapter):
                 # Achtergrondnotificaties subtiel tonen en doorwachten
                 if response.notification_type:
                     self._formatter.print_notification(response)
+                    continue
+
+                # Budget choices: interactieve keuze-UI
+                budget_choices = response.metadata.get("budget_choices")
+                if budget_choices:
+                    # Pauzeer escape listener zodat stdin vrij is voor de selector
+                    stop_event.set()
+                    escape_task.cancel()
+                    await asyncio.sleep(0.05)
+
+                    self._thinking_stop()
+                    # Toon de budget info tekst
+                    self._formatter.format_response(response)
+                    self._formatter.console.print()
+
+                    # Draai de interactieve selector
+                    selector = ChoiceSelector(budget_choices)
+                    selected_idx = await asyncio.get_event_loop().run_in_executor(
+                        None, selector.run_sync
+                    )
+
+                    # Keuze 5 (vrije tekst): vraag om input
+                    if selected_idx == 4:
+                        user_text = await asyncio.get_event_loop().run_in_executor(
+                            None,
+                            lambda: self._session.prompt(
+                                HTML("<b>instructie&gt;</b> "),
+                            ),
+                        )
+                        choice_input = f"vrije_tekst:{user_text.strip()}" if user_text.strip() else "1"
+                    else:
+                        # Stuur het nummer als input (1-indexed)
+                        choice_input = str(selected_idx + 1)
+
+                    # Toon bevestiging
+                    chosen_label = budget_choices[selected_idx].split(" -- ")[0]
+                    self._formatter.console.print(
+                        f"  [dim]Gekozen: {chosen_label}[/dim]"
+                    )
+
+                    # Stuur keuze als gewone user input
+                    reply_task = Task(
+                        id=uuid.uuid4().hex[:12],
+                        description=choice_input,
+                        intent="budget_response",
+                    )
+                    reply_msg = InboundMessage(
+                        task=reply_task,
+                        session_id=self._session_id,
+                        source=self.adapter_id,
+                        agent_profile=self.agent_profile,
+                    )
+                    await self._bus.publish_inbound(reply_msg)
+
+                    # Herstart escape listener
+                    stop_event = threading.Event()
+
+                    async def _restart_escape_budget() -> None:
+                        escaped = await loop.run_in_executor(
+                            None, _listen_for_escape, stop_event
+                        )
+                        if escaped and self._cortex:
+                            self._cortex.request_cancel()
+                            self._thinking_stop()
+                            self._formatter.console.print(
+                                "\n  [yellow]Onderbroken (Esc)[/yellow]"
+                            )
+
+                    escape_task = asyncio.create_task(_restart_escape_budget())
                     continue
 
                 # ask_user met choices: interactief keuzemenu

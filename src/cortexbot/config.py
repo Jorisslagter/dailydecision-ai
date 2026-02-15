@@ -19,9 +19,9 @@ class Settings(BaseSettings):
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
 
     # Model tiers
-    model_heavy: str = "z-ai/glm-5"
-    model_medium: str = "z-ai/glm-4.7-flash"
-    model_light: str = "meta-llama/llama-4-maverick"
+    model_heavy: str = "minimax/minimax-m2.5"
+    model_medium: str = "minimax/minimax-m2.5"
+    model_light: str = "minimax/minimax-m2.5"
 
     # Compaction model (samenvatten van context -- vereist goed taalbegrip)
     # Leeg = gebruikt model_medium (aanbevolen: minimaal flash-tier model)
@@ -75,8 +75,8 @@ class Settings(BaseSettings):
 
     # Session & Compaction
     session_min_messages: int = 6  # Minimum berichten in context (3 user/assistant pairs)
-    session_context_max_tokens: int = 8000
-    compaction_token_threshold: int = 8000
+    session_context_max_tokens: int = 32000
+    compaction_token_threshold: int = 32000
     compaction_message_threshold: int = 40
     compaction_recent_keep: int = 10
     compaction_summary_max_tokens: int = 800

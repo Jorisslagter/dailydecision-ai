@@ -138,7 +138,11 @@ class Cerebellum:
                 temperature=0.3,
                 max_tokens=256,
             )
-            data = json.loads(response.content.strip())
+            raw = response.content.strip()
+            if not raw:
+                logger.debug("Cerebellum: leeg antwoord van LLM, skip reflectie")
+                return None
+            data = json.loads(raw)
             if data.get("skip"):
                 logger.debug("Cerebellum: geen nieuwe insight nodig (skip)")
                 return None
@@ -152,7 +156,7 @@ class Cerebellum:
             logger.info("Insight gegenereerd: [{}] {}", insight.category, insight.content[:80])
             return insight
         except (json.JSONDecodeError, KeyError) as e:
-            logger.warning("Reflectie parse fout: {}", e)
+            logger.warning("Reflectie parse fout: {} (raw={!r})", e, response.content[:200])
             return None
         except Exception as e:
             logger.error("Reflectie fout: {}", e)

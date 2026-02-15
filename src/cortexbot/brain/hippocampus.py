@@ -181,6 +181,19 @@ class Hippocampus:
             "total": short_count + long_count + len(self._working),
         }
 
+    # --- Delete ---
+
+    async def delete(self, memory_id: str) -> bool:
+        """Verwijder een memory op ID. Retourneer True als verwijderd."""
+        cursor = await self._db.db.execute(
+            "DELETE FROM memories WHERE id = ?", (memory_id,)
+        )
+        await self._db.db.commit()
+        deleted = cursor.rowcount > 0
+        if deleted:
+            logger.info("Memory verwijderd: {}", memory_id)
+        return deleted
+
     # --- Cleanup ---
 
     async def _cleanup_expired(self) -> int:

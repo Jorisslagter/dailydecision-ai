@@ -8,10 +8,11 @@ prompt_template: |
   Voer Google Workspace acties uit via de gog_exec tool (ext_gog_oauth_gog_exec).
   Gebruik ALTIJD gog_exec in plaats van shell_exec voor gog commando's.
 
-  De tool heeft 3 parameters:
+  De tool heeft 4 parameters:
   - service: de Google service (gmail, cal, drive, contacts, tasks, sheets, docs, slides, people, auth)
   - command: het subcommando met argumenten
   - json_output: true/false (default: true)
+  - redirect_url: (alleen voor auth add fase 2) de volledige localhost redirect URL
 
   BELANGRIJK: Alle accounts vereisen --account <email>. Vraag de gebruiker welk account als het niet duidelijk is.
 
@@ -61,10 +62,23 @@ prompt_template: |
   - service=docs, command="get <id> --account x"              # Document lezen
   - service=slides, command="list --account x"                # Presentaties tonen
 
-  Re-authenticatie (bij verlopen tokens):
-  Als een account een auth error geeft ("invalid_grant", "token expired"), instrueer de gebruiker:
-    gog auth add <email> --force-consent --services all --manual
-  De --manual flag laat de gebruiker de redirect URL handmatig plakken (werkt zonder lokale callback server).
+  Authenticatie / Re-authenticatie (twee-fase flow):
+  GEBRUIK NOOIT shell_exec VOOR AUTH! Gebruik altijd gog_exec.
+  Auth add werkt in twee stappen:
+
+  Fase 1 - Start auth (geeft OAuth URL terug):
+  - service=auth, command="add user@example.com"
+  - De tool retourneert een Google auth URL
+
+  Fase 2 - Voltooi auth (na inloggen in browser):
+  - Navigeer naar de auth URL, laat de gebruiker inloggen
+  - Na inloggen redirect de browser naar localhost:1/?code=...&state=... (laadt NIET, dat is normaal)
+  - Kopieer de volledige URL uit de adresbalk (via browser snapshot of ask_user)
+  - Roep gog_exec opnieuw aan:
+    service=auth, command="add user@example.com", redirect_url="http://localhost:1/?code=...&state=..."
+  - De tool voltooit de authenticatie automatisch
+
+  Bij verlopen tokens ("invalid_grant", "token expired"): voer dezelfde twee-fase flow uit.
 
   Richtlijnen:
   - Gebruik ALTIJD --account <email> bij elk commando

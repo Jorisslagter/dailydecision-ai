@@ -148,6 +148,9 @@ class BudgetState:
     task_cost_limit: float = 0.0
     task_cost_used: float = 0.0
 
+    # Budget volledig uitgeschakeld voor huidige taak
+    suspended: bool = False
+
     @property
     def daily_remaining(self) -> int:
         return max(0, self.daily_limit - self.daily_used) if self.daily_limit > 0 else 999_999_999
@@ -188,6 +191,8 @@ class BudgetState:
         return min(ratios) if ratios else 1.0
 
     def can_afford(self, tokens: int) -> bool:
+        if self.suspended:
+            return True
         if self.cost_exhausted:
             return False
         if self.daily_limit > 0 or self.task_limit > 0:

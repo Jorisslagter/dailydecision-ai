@@ -72,7 +72,11 @@ class LLMClient:
         if response.status_code >= 400:
             logger.error("LLM API error {}: {}", response.status_code, response.text[:500])
         response.raise_for_status()
-        return self._parse_response(response.json())
+        data = response.json()
+        if "choices" not in data:
+            logger.error("LLM response bevat geen 'choices': {}", json.dumps(data)[:1000])
+            raise ValueError(f"Onverwacht response-formaat van {payload.get('model')}: keys={list(data.keys())}")
+        return self._parse_response(data)
 
     async def _stream_chat(
         self,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import subprocess
 import sys
 from pathlib import Path
@@ -228,7 +229,207 @@ class TestGogExec:
         assert "service" in schema["properties"]
         assert "command" in schema["properties"]
         assert "json_output" in schema["properties"]
+        assert "redirect_url" in schema["properties"]
         assert schema["required"] == ["service", "command"]
+
+
+# --- Auth add twee-fase tests ---
+
+
+class TestGogAuthFlow:
+    """Tests voor de twee-fase auth add flow."""
+
+    def setup_method(self):
+        gog_runner._gog_path = "/usr/bin/gog"
+        gog_runner._allowed_services = {"auth", "gmail"}
+        gog_tools._auth_processes.clear()
+        self.tool = gog_tools.GogExec()
+
+    def teardown_method(self):
+        # Ruim eventuele processen op
+        for proc in gog_tools._auth_processes.values():
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
+        gog_tools._auth_processes.clear()
+        gog_runner._gog_path = None
+        gog_runner._allowed_services = set()
+
+    @pytest.mark.asyncio
+    async def test_auth_add_fase1_returns_url(self):
+        """Fase 1: start auth, retourneer OAuth URL."""
+        auth_output = (
+            "Visit this URL to authorize:\n"
+            "https://accounts.google.com/o/oauth2/auth?client_id=123&state=abc\n\n"
+            "Paste redirect URL (Enter or Ctrl-D): "
+        )
+        mock_proc = MagicMock()
+        mock_proc.stdout = io.StringIO(auth_output)
+        mock_proc.stderr = MagicMock()
+        mock_proc.poll.return_value = None  # Proces leeft
+
+        with patch("tools.subprocess.Popen", return_value=mock_proc):
+            result = await self.tool.execute(
+                service="auth", command="add user@test.nl"
+            )
+
+        assert "https://accounts.google.com/o/oauth2/auth" in result
+        assert "user@test.nl" in result
+        assert "user@test.nl" in gog_tools._auth_processes
+
+    @pytest.mark.asyncio
+    async def test_auth_add_fase2_completes(self):
+        """Fase 2: voltooi auth met redirect URL."""
+        mock_proc = MagicMock()
+        mock_proc.poll.return_value = None  # Proces leeft
+        mock_proc.stdin = MagicMock()
+        mock_proc.communicate.return_value = ("Token stored for user@test.nl", "")
+        mock_proc.returncode = 0
+
+        gog_tools._auth_processes["user@test.nl"] = mock_proc
+
+        result = await self.tool.execute(
+            service="auth",
+            command="add user@test.nl",
+            redirect_url="http://localhost:1/?code=4/0Abc&state=xyz",
+        )
+
+        assert "voltooid" in result
+        assert "user@test.nl" in result
+        mock_proc.stdin.write.assert_called_once()
+        assert "user@test.nl" not in gog_tools._auth_processes
+
+    @pytest.mark.asyncio
+    async def test_auth_add_fase2_no_active_process(self):
+        """Fase 2 zonder actief proces geeft duidelijke foutmelding."""
+        result = await self.tool.execute(
+            service="auth",
+            command="add user@test.nl",
+            redirect_url="http://localhost:1/?code=123",
+        )
+
+        assert "geen actief auth proces" in result
+        assert "user@test.nl" in result
+
+    @pytest.mark.asyncio
+    async def test_auth_add_fase2_process_already_dead(self):
+        """Fase 2 met een al beeindigd proces geeft foutmelding."""
+        mock_proc = MagicMock()
+        mock_proc.poll.return_value = 1  # Proces al gestopt
+        mock_proc.returncode = 1
+        mock_proc.stdout = io.StringIO("some output")
+        mock_proc.stderr = io.StringIO("some error")
+
+        gog_tools._auth_processes["user@test.nl"] = mock_proc
+
+        result = await self.tool.execute(
+            service="auth",
+            command="add user@test.nl",
+            redirect_url="http://localhost:1/?code=123",
+        )
+
+        assert "al beeindigd" in result
+
+    @pytest.mark.asyncio
+    async def test_auth_add_fase1_cleans_old_process(self):
+        """Fase 1 ruimt een oud proces op voordat een nieuw wordt gestart."""
+        old_proc = MagicMock()
+        old_proc.kill.return_value = None
+        old_proc.wait.return_value = None
+        gog_tools._auth_processes["user@test.nl"] = old_proc
+
+        auth_output = (
+            "Visit this URL to authorize:\n"
+            "https://accounts.google.com/o/oauth2/auth?client_id=123\n\n"
+            "Paste redirect URL (Enter or Ctrl-D): "
+        )
+        new_proc = MagicMock()
+        new_proc.stdout = io.StringIO(auth_output)
+        new_proc.stderr = MagicMock()
+        new_proc.poll.return_value = None
+
+        with patch("tools.subprocess.Popen", return_value=new_proc):
+            await self.tool.execute(service="auth", command="add user@test.nl")
+
+        old_proc.kill.assert_called_once()
+        assert gog_tools._auth_processes["user@test.nl"] is new_proc
+
+    @pytest.mark.asyncio
+    async def test_auth_add_injects_manual_flag(self):
+        """Verifieert dat --manual altijd wordt toegevoegd."""
+        auth_output = (
+            "Visit this URL to authorize:\n"
+            "https://accounts.google.com/o/oauth2/auth?client_id=123\n\n"
+            "Paste redirect URL (Enter or Ctrl-D): "
+        )
+        mock_proc = MagicMock()
+        mock_proc.stdout = io.StringIO(auth_output)
+        mock_proc.stderr = MagicMock()
+
+        with patch("tools.subprocess.Popen", return_value=mock_proc) as mock_popen:
+            await self.tool.execute(service="auth", command="add user@test.nl")
+            cmd = mock_popen.call_args[0][0]
+            assert "--manual" in cmd
+
+    @pytest.mark.asyncio
+    async def test_auth_add_no_email_returns_error(self):
+        """Auth add zonder email geeft foutmelding."""
+        result = await self.tool.execute(service="auth", command="add")
+        assert "email" in result.lower()
+
+    @pytest.mark.asyncio
+    async def test_auth_add_fase2_broken_pipe(self):
+        """Fase 2 met broken pipe (proces crashed) geeft foutmelding."""
+        mock_proc = MagicMock()
+        mock_proc.poll.return_value = None
+        mock_proc.stdin = MagicMock()
+        mock_proc.stdin.write.side_effect = BrokenPipeError
+
+        gog_tools._auth_processes["user@test.nl"] = mock_proc
+
+        result = await self.tool.execute(
+            service="auth",
+            command="add user@test.nl",
+            redirect_url="http://localhost:1/?code=123",
+        )
+
+        assert "onverwacht gestopt" in result
+
+    @pytest.mark.asyncio
+    async def test_auth_add_fase1_no_url_in_output(self):
+        """Fase 1 waarbij geen auth URL in de output staat."""
+        mock_proc = MagicMock()
+        mock_proc.stdout = io.StringIO("Error: invalid credentials\n")
+        mock_proc.stderr = io.StringIO("")
+        mock_proc.kill.return_value = None
+        mock_proc.wait.return_value = None
+
+        with patch("tools.subprocess.Popen", return_value=mock_proc):
+            result = await self.tool.execute(
+                service="auth", command="add user@test.nl"
+            )
+
+        assert "kon geen auth URL vinden" in result
+        assert "user@test.nl" not in gog_tools._auth_processes
+
+
+# --- Helper function tests ---
+
+
+class TestAuthHelpers:
+    def test_extract_email_from_parts(self):
+        assert gog_tools._extract_email_from_parts(["add", "user@test.nl"]) == "user@test.nl"
+        assert gog_tools._extract_email_from_parts(["add", "user@test.nl", "--manual"]) == "user@test.nl"
+        assert gog_tools._extract_email_from_parts(["add", "--manual"]) is None
+        assert gog_tools._extract_email_from_parts(["add"]) is None
+
+    def test_extract_auth_url(self):
+        output = "Visit this URL:\nhttps://accounts.google.com/o/oauth2/auth?client_id=123&scope=email\nPaste:"
+        url = gog_tools._extract_auth_url(output)
+        assert url == "https://accounts.google.com/o/oauth2/auth?client_id=123&scope=email"
+
+        assert gog_tools._extract_auth_url("no url here") is None
 
 
 # --- Extension setup tests ---

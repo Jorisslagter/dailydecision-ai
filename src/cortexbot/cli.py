@@ -13,6 +13,7 @@ from typing import Any
 import typer
 from loguru import logger
 from rich.console import Console
+from rich.markup import escape as rich_escape
 
 from cortexbot.config import settings
 
@@ -453,6 +454,10 @@ async def _setup_core(
     from cortexbot.tools.session import ManageSession
     tools.register(ManageSession(cortex.session_manager, llm))
 
+    # ManageMemory tool: heeft hippocampus nodig, dus na Cortex creatie
+    from cortexbot.tools.memory import ManageMemory
+    tools.register(ManageMemory(cortex.hippocampus))
+
     # ManagePurposes tool (callback wordt later gezet na Hypothalamus init)
     from cortexbot.tools.purposes import ManagePurposes
     tools.register(ManagePurposes(settings.purposes_dir))
@@ -538,9 +543,9 @@ async def _setup_core(
     )
 
 
-async def _run_chat(message: str | None = None, rebirth: bool = False) -> None:
+async def _run_chat(message: str | None = None, rebirth: bool = False, new_session: bool = False) -> None:
     """Start het chat systeem."""
-    from cortexbot.brain.io import OutputFormatter, TaskParser
+    from cortexbot.brain.io import TaskParser
 
     db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry, *_mesh = await _setup_core()
 
@@ -576,12 +581,14 @@ async def _run_chat(message: str | None = None, rebirth: bool = False) -> None:
     manager.setup_contact_resolvers()
 
     if message:
-        # Enkel bericht modus
+        # Enkel bericht modus -- serve-stijl formatting
+        from cortexbot.brain.io import ServeFormatter
         parser = TaskParser()
-        formatter = OutputFormatter()
+        formatter = ServeFormatter()
 
-        cortex.on_debug = formatter.print_debug
-        cortex.on_agent_context = formatter.print_agent_context
+        cortex.on_debug = formatter.debug
+        cortex.on_agent_context = formatter.agent_context
+        cortex.on_task_start = formatter.task_start
         cortex.on_thinking = (
             lambda label: formatter.start_thinking(label) if label else formatter.stop_thinking()
         )
@@ -601,7 +608,9 @@ async def _run_chat(message: str | None = None, rebirth: bool = False) -> None:
 
         task = parser.parse(message)
         from cortexbot.bus.events import InboundMessage
-        msg = InboundMessage(task=task, source="cli")
+        import uuid
+        session_id = f"new-{uuid.uuid4().hex[:8]}" if new_session else ""
+        msg = InboundMessage(task=task, source="cli", session_id=session_id)
         bus.register_adapter("cli")
         await bus.publish_inbound(msg)
 
@@ -643,16 +652,19 @@ async def _run_chat(message: str | None = None, rebirth: bool = False) -> None:
             cli_adapter = CLIConnectionAdapter(config, bus, agent)
             manager._adapters["cli"] = cli_adapter
 
-        # Configureer CLI adapter
-        formatter = OutputFormatter()
+        # Configureer CLI adapter met serve-stijl formatting
+        from cortexbot.brain.io import ServeFormatter
+        formatter = ServeFormatter()
         parser = TaskParser()
         cli_adapter._formatter = formatter
         cli_adapter._parser = parser
         cli_adapter._cortex = cortex
         cli_adapter._settings = settings
+        cli_adapter._force_new_session = new_session
 
-        cortex.on_debug = formatter.print_debug
-        cortex.on_agent_context = formatter.print_agent_context
+        cortex.on_debug = formatter.debug
+        cortex.on_agent_context = formatter.agent_context
+        cortex.on_task_start = formatter.task_start
         cortex.on_thinking = (
             lambda label: formatter.start_thinking(label) if label else formatter.stop_thinking()
         )
@@ -703,6 +715,7 @@ async def _serve_stdin_loop(
     agent_profile: Any,
     shutdown_event: asyncio.Event | None = None,
     render_response: Any = None,
+    thinking_indicator: Any = None,
 ) -> None:
     """Lees berichten van stdin en toon responses in serve modus.
 
@@ -714,6 +727,7 @@ async def _serve_stdin_loop(
     from prompt_toolkit.history import InMemoryHistory
     from prompt_toolkit.key_binding import KeyBindings
     from prompt_toolkit.patch_stdout import patch_stdout
+    from prompt_toolkit.styles import Style
 
     from cortexbot.brain.io import TaskParser
     from cortexbot.bus.events import InboundMessage
@@ -754,24 +768,45 @@ async def _serve_stdin_loop(
         ExecutionMode.CHAT: "ansicyan",
     }
 
-    def _get_prompt() -> HTML:
-        mode = current_mode[0]
-        color = _mode_colors[mode]
-        return HTML(f"<b>cortex</b> <{color}>[{mode.value}]</{color}>> ")
+    def _get_prompt() -> list[tuple[str, str]]:
+        parts: list[tuple[str, str]] = []
+        # Spinner boven de border (als actief)
+        if thinking_indicator and thinking_indicator.is_active:
+            parts.extend(thinking_indicator.get_toolbar_fragments())
+            parts.append(("", "\n"))
+        parts.append(("#333333", "─" * 70))
+        parts.append(("", "\n"))
+        parts.append(("#666666", " ❯ "))
+        return parts
 
-    def _toolbar() -> HTML:
+    def _toolbar() -> list[tuple[str, str]]:
         mode = current_mode[0]
         color = _mode_colors[mode]
-        return HTML(
-            f"  <{color}>{mode.value} mode</{color}>"
-            "  <style bg='' fg='ansigray'>shift+tab to cycle | esc to cancel</style>"
-        )
+        parts: list[tuple[str, str]] = []
+        parts.append((f"bold {color}", f"  {mode.value} mode"))
+        parts.append(("#666666", "  shift+tab to cycle | esc to cancel"))
+        return parts
 
     pt_session = PromptSession(
         history=InMemoryHistory(),
         key_bindings=bindings,
         bottom_toolbar=_toolbar,
+        style=Style.from_dict({
+            "bottom-toolbar": "noreverse bg:default",
+            "bottom-toolbar.text": "noreverse bg:default",
+        }),
     )
+
+    # Koppel invalidate callback zodat spinner de toolbar kan herstellen
+    if thinking_indicator:
+        def _invalidate() -> None:
+            try:
+                app = pt_session.app
+                if app and app.is_running:
+                    app.invalidate()
+            except Exception:
+                pass
+        thinking_indicator.set_invalidate(_invalidate)
 
     # Pending ask_user correlation ID -- als gezet, wordt het volgende
     # stdin-antwoord als reply gestuurd i.p.v. als nieuwe taak.
@@ -1116,121 +1151,9 @@ async def _run_serve() -> None:
     await cortex.initialize()
     _boot_log("Identity geladen")
 
-    # Serve mode runtime debug handler met task groepering
-    _task_group_open = False
-    _last_ts = ""
-    # Prefix breedte: "  │  HH:MM:SS  MODULE_NAME  " = ~31 chars
-    _PREFIX_WIDTH = 31
-
-    def _truncate(msg: str, extra_prefix: int = 0) -> str:
-        """Kap bericht af zodat het op 1 regel past binnen de console."""
-        max_w = console.width - _PREFIX_WIDTH - extra_prefix
-        if max_w < 20:
-            max_w = 20
-        if len(msg) > max_w:
-            return msg[: max_w - 3] + "..."
-        return msg
-
-    def _ts_col() -> str:
-        """Geef timestamp terug, maar alleen als die veranderd is."""
-        nonlocal _last_ts
-        ts = _dt.now().strftime("%H:%M:%S")
-        if ts == _last_ts:
-            return "        "  # 8 spaties (zelfde breedte als HH:MM:SS)
-        _last_ts = ts
-        return f"[dim]{ts}[/dim]"
-
-    def _serve_task_start(source: str, description: str, ctx: dict) -> None:
-        """Render de header van een nieuwe taak-groep met source en sender info."""
-        nonlocal _task_group_open, _last_ts
-        if _task_group_open:
-            console.print("  [dim]╰──────────────────────────────────────────────[/dim]")
-        _task_group_open = True
-        _last_ts = ""  # Reset zodat eerste regel in groep altijd tijd toont
-
-        # Sender info samenstellen
-        sender_parts: list[str] = []
-        if source and source not in ("serve-stdin", "awakening", "hypothalamus"):
-            sender_parts.append(f"[bold cyan]{source}[/bold cyan]")
-
-        # Contact naam (voorrang boven push_name)
-        contact = ctx.get("contact", {})
-        contact_name = contact.get("name", "")
-
-        # WhatsApp: contact of push_name (niet beide)
-        if contact_name:
-            sender_parts.append(f"[green]{contact_name}[/green]")
-        elif ctx.get("whatsapp_push_name"):
-            sender_parts.append(ctx["whatsapp_push_name"])
-
-        # Discord: contact of display_name (niet beide) + channel
-        if not contact_name and ctx.get("discord_display_name"):
-            sender_parts.append(ctx["discord_display_name"])
-        if ctx.get("discord_channel"):
-            sender_parts.append(f"[dim]#{ctx['discord_channel']}[/dim]")
-
-        sender_str = " ".join(sender_parts)
-        if sender_str:
-            sender_str = f" {sender_str}"
-
-        # Taakbeschrijving
-        desc = description.strip()
-        if len(desc) > 60:
-            desc = desc[:57] + "..."
-
-        console.print(f"\n  [dim]╭─[/dim]{sender_str} [bold]{desc}[/bold]")
-
-    def _serve_debug(mod: str, msg: str) -> None:
-        nonlocal _task_group_open
-        logger.debug("{}: {}", mod, msg)
-
-        # Alleen relevante modules tonen
-        if mod not in ("Cortex", "Amygdala", "Tools", "Cerebellum", "Router", "LLM", "Strategies", "Skills", "Hippocampus", "Planner", "Mentions"):
-            return
-
-        # Taak start wordt nu via on_task_start afgehandeld
-        if mod == "Cortex" and msg.startswith("Taak ontvangen"):
-            return
-
-        # Taak klaar -> sluit groep
-        if mod == "Cortex" and msg.startswith("Antwoord ->"):
-            target = msg.split("->")[1].split(":")[0].strip() if "->" in msg else "?"
-            if target == "serve-stdin":
-                # Panel open laten -- _render_serve_response sluit het met volledige content
-                return
-            # Externe bronnen: toon preview en sluit groep
-            raw_preview = msg.split(":", 1)[1].strip() if ":" in msg.split("->", 1)[-1] else ""
-            max_preview = console.width - len(target) - 8
-            preview = raw_preview[:max_preview] if len(raw_preview) > max_preview else raw_preview
-            console.print(f"  [dim]╰─>[/dim] [bold cyan]{target}[/bold cyan] {preview}")
-            _task_group_open = False
-            return
-
-        ts = _ts_col()
-
-        # Klaar-stats
-        if mod == "Cortex" and msg.startswith("Klaar:"):
-            console.print(f"  [dim]│[/dim]  {ts}  [green]{_truncate(msg)}[/green]")
-            return
-
-        # Achtergrondnotificatie
-        if mod == "Cortex" and msg.startswith("Achtergrondnotificatie:"):
-            prefix = "  [dim]│[/dim] " if _task_group_open else "  "
-            console.print(f"{prefix} {ts}  [dim italic]{_truncate(msg)}[/dim italic]")
-            return
-
-        # Reguliere debug
-        prefix = "  [dim]│[/dim] " if _task_group_open else "  "
-        console.print(f"{prefix} {ts}  [dim]{mod:>12}[/dim]  {_truncate(msg)}")
-
-    def _serve_agent_context(name: str, trust: str, perm: str, model: str | None = None) -> None:
-        ts = _ts_col()
-        parts = [name, trust, perm]
-        if model:
-            parts.append(model)
-        ctx = " / ".join(parts)
-        prefix = "  [dim]│[/dim] " if _task_group_open else "  "
-        console.print(f"{prefix} {ts}  [bold cyan]{'Agent':>12}[/bold cyan]  [dim]{ctx}[/dim]")
+    # Geunificeerde formatter voor serve-stijl output (toolbar_mode: spinner via toolbar)
+    from cortexbot.brain.io import ServeFormatter
+    _serve_fmt = ServeFormatter(console, toolbar_mode=True)
 
     bus.on_inbound(cortex.handle_message)
     bus.configure_debounce(
@@ -1507,42 +1430,21 @@ async def _run_serve() -> None:
     )
 
     # Wissel naar runtime debug handler
-    cortex.on_debug = _serve_debug
-    cortex.on_agent_context = _serve_agent_context
-    cortex.on_task_start = _serve_task_start
+    cortex.on_debug = _serve_fmt.debug
+    cortex.on_agent_context = _serve_fmt.agent_context
+    cortex.on_task_start = _serve_fmt.task_start
 
-    # Response renderer: toont het volledige antwoord binnen het debug panel
-    def _render_serve_response(content: str) -> None:
-        nonlocal _task_group_open
-        if _task_group_open:
-            # Lege scheiding voor leesbaarheid
-            console.print("  [dim]│[/dim]")
-            # Wrap het antwoord en prefix elke regel met │
-            max_w = console.width - 6  # "  │  " + marge
-            if max_w < 40:
-                max_w = 40
-            import textwrap
-            lines = content.split("\n")
-            wrapped: list[str] = []
-            for line in lines:
-                if not line.strip():
-                    wrapped.append("")
-                else:
-                    wrapped.extend(textwrap.wrap(line, width=max_w) or [""])
-            # Eerste regel met ╰─, rest met inspringen
-            if wrapped:
-                console.print(f"  [dim]╰─[/dim] {wrapped[0]}")
-                for wl in wrapped[1:]:
-                    console.print(f"     {wl}")
-            else:
-                console.print("  [dim]╰─[/dim]")
-            _task_group_open = False
-        else:
-            # Geen open panel -- fallback
-            console.print(f"\n[bold]cortex>[/bold] {content}\n")
+    cortex.on_thinking = (
+        lambda label: _serve_fmt.start_thinking(label) if label else _serve_fmt.stop_thinking()
+    )
+    cortex.on_thinking_tokens = _serve_fmt.thinking.add_tokens
 
     stdin_task = asyncio.create_task(
-        _serve_stdin_loop(bus, cortex, main_agent, shutdown_event, render_response=_render_serve_response)
+        _serve_stdin_loop(
+            bus, cortex, main_agent, shutdown_event,
+            render_response=_serve_fmt.render_response,
+            thinking_indicator=_serve_fmt.thinking,
+        )
     )
 
     # --- Awakening: laat CortexBot zichzelf melden na (her)start ---
@@ -1653,6 +1555,7 @@ async def _run_serve() -> None:
 def chat(
     message: str = typer.Argument(None, help="Optioneel: enkel bericht (geen REPL)"),
     rebirth: bool = typer.Option(False, "--rebirth", "--reset", help="Wis alle state en start opnieuw"),
+    new_session: bool = typer.Option(False, "--new", help="Start een verse sessie zonder history"),
 ) -> None:
     """Start een interactieve chat sessie, of stuur een enkel bericht."""
     _setup_logging()
@@ -1664,7 +1567,7 @@ def chat(
         )
         raise typer.Exit(1)
 
-    asyncio.run(_run_chat(message, rebirth=rebirth))
+    asyncio.run(_run_chat(message, rebirth=rebirth, new_session=new_session))
 
 
 @app.command()
@@ -1939,7 +1842,7 @@ def purpose_history(
                 f"{tokens:,} tokens"
             )
             if preview:
-                console.print(f"    {preview}")
+                console.print(f"    {rich_escape(preview)}")
             console.print()
 
     asyncio.run(_show_history())

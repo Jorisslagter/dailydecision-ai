@@ -170,6 +170,8 @@ async def test_relay_sends_direct_message(bus: MessageBus, db: Database, config_
         permission_level=PermissionLevel.READ,
     )
     relay.active_source = "whatsapp"
+    relay.active_reply_to = "316xxx@s.whatsapp.net"
+    relay._active_session_id = "test-session-123"
     relay._active_unknown_user = {"display_name": "Joris", "platform": "whatsapp"}
     result = await relay.execute(message="Hoi, ik wil een afspraak maken")
     assert "doorgegeven" in result
@@ -185,12 +187,17 @@ async def test_relay_sends_direct_message(bus: MessageBus, db: Database, config_
     assert msg.notification_type == ""
     assert msg.metadata.get("recipient_id") == "768393988079353866"
 
-    # Relay is geïnjecteerd in owner sessie als system message
+    # Relay is geïnjecteerd in owner sessie met verrijkte context
     owner_session_id = await sm.get_or_create(
         source="discord-main", user_id="768393988079353866",
     )
     history, _ = await sm.get_context(owner_session_id, max_tokens=10000)
-    assert any("Joris" in m["content"] and "afspraak" in m["content"] for m in history)
+    relay_msg = next(m for m in history if "RELAY" in m["content"])
+    assert "Joris" in relay_msg["content"]
+    assert "afspraak" in relay_msg["content"]
+    # Verrijkte context: reply-instructies aanwezig
+    assert "send_message" in relay_msg["content"]
+    assert "whatsapp" in relay_msg["content"]
 
 
 async def test_relay_without_save_memo(bus: MessageBus, config_path: Path):
@@ -202,6 +209,105 @@ async def test_relay_without_save_memo(bus: MessageBus, config_path: Path):
     bus.register_adapter("discord-main")
     result = await relay.execute(message="Fallback test")
     assert "doorgegeven" in result
+
+
+async def test_relay_includes_session_preview(bus: MessageBus, db: Database, config_path: Path):
+    """Relay bevat gesprekscontext uit de bron-sessie."""
+    from cortexbot.brain.session_manager import SessionManager
+    from cortexbot.config import Settings
+
+    sm = SessionManager(db, Settings(_env_file=None))
+    bus.register_adapter("discord-main")
+
+    # Maak een bron-sessie met berichten
+    source_session = await sm.get_or_create(source="whatsapp", reply_to="316xxx@s.whatsapp.net", user_id="user1")
+    await sm.add_message(source_session, role="user", content="Hey Iris")
+    await sm.add_message(source_session, role="assistant", content="Hoi Joris, wat kan ik voor je doen?")
+    await sm.add_message(source_session, role="user", content="Hoe laat is hij thuis?")
+
+    relay = RelayToOwner(bus, str(config_path))
+    relay.set_session_manager(sm)
+    relay.active_source = "whatsapp"
+    relay.active_reply_to = "316xxx@s.whatsapp.net"
+    relay._active_session_id = source_session
+    relay._active_contact = {"name": "Joris", "platform": "whatsapp"}
+
+    result = await relay.execute(message="Hoe laat is hij thuis?")
+    assert "doorgegeven" in result
+
+    # Check owner sessie bevat verrijkte context
+    owner_session_id = await sm.get_or_create(
+        source="discord-main", user_id="768393988079353866",
+    )
+    history, _ = await sm.get_context(owner_session_id, max_tokens=10000)
+    relay_msg = next(m for m in history if "RELAY" in m["content"])
+
+    # Sessie-preview met gesprekscontext
+    assert "Gesprekscontext:" in relay_msg["content"]
+    assert "Hey Iris" in relay_msg["content"]
+    assert "Hoi Joris" in relay_msg["content"]
+
+    # Reply-instructies
+    assert "316xxx@s.whatsapp.net" in relay_msg["content"]
+    assert "send_message" in relay_msg["content"]
+
+    # Bron sessie ID
+    assert source_session[:12] in relay_msg["content"]
+
+
+async def test_relay_without_session_context(bus: MessageBus, db: Database, config_path: Path):
+    """Relay werkt graceful als er geen sessie-context beschikbaar is."""
+    from cortexbot.brain.session_manager import SessionManager
+    from cortexbot.config import Settings
+
+    sm = SessionManager(db, Settings(_env_file=None))
+    bus.register_adapter("discord-main")
+
+    relay = RelayToOwner(bus, str(config_path))
+    relay.set_session_manager(sm)
+    relay.active_source = "whatsapp"
+    relay.active_reply_to = "316xxx@s.whatsapp.net"
+    relay._active_session_id = ""  # Geen sessie
+    relay._active_unknown_user = {"display_name": "Onbekend", "platform": "whatsapp"}
+
+    result = await relay.execute(message="Test zonder context")
+    assert "doorgegeven" in result
+
+    # Check dat relay toch geïnjecteerd is, maar zonder preview
+    owner_session_id = await sm.get_or_create(
+        source="discord-main", user_id="768393988079353866",
+    )
+    history, _ = await sm.get_context(owner_session_id, max_tokens=10000)
+    relay_msg = next(m for m in history if "RELAY" in m["content"])
+    assert "Test zonder context" in relay_msg["content"]
+    assert "Gesprekscontext:" not in relay_msg["content"]
+
+
+async def test_relay_missing_reply_to(bus: MessageBus, db: Database, config_path: Path):
+    """Relay werkt graceful als reply_to leeg is (bijv. systeem-notificaties)."""
+    from cortexbot.brain.session_manager import SessionManager
+    from cortexbot.config import Settings
+
+    sm = SessionManager(db, Settings(_env_file=None))
+    bus.register_adapter("discord-main")
+
+    relay = RelayToOwner(bus, str(config_path))
+    relay.set_session_manager(sm)
+    relay.active_source = "whatsapp"
+    relay.active_reply_to = ""  # Geen reply_to
+    relay._active_session_id = ""
+    relay._active_unknown_user = {"display_name": "Systeem", "platform": "whatsapp"}
+
+    result = await relay.execute(message="Systeem notificatie")
+    assert "doorgegeven" in result
+
+    # Geen reply-instructies in de injectie
+    owner_session_id = await sm.get_or_create(
+        source="discord-main", user_id="768393988079353866",
+    )
+    history, _ = await sm.get_context(owner_session_id, max_tokens=10000)
+    relay_msg = next(m for m in history if "RELAY" in m["content"])
+    assert "Antwoord via:" not in relay_msg["content"]
 
 
 # --- VerifyContact tests ---

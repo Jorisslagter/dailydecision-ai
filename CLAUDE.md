@@ -81,6 +81,7 @@ Beschikbare tools:
 | manage_agents | tools/agents.py | WRITE | CRUD op agent profiles |
 | manage_contacts | tools/contacts.py | WRITE | CRUD op contacten |
 | manage_session | tools/session.py | WRITE | Sessiebeheer (reset, end) |
+| manage_memory | tools/memory.py | WRITE | Geheugen opslaan, zoeken, bekijken, verwijderen |
 | manage_purposes | tools/purposes.py | WRITE | CRUD op purpose YAML-bestanden |
 | manage_skills | tools/skills.py | WRITE | CRUD op skill YAML-bestanden |
 | spawn_agent | tools/spawn.py | EXECUTE | Sub-agent spawning |
