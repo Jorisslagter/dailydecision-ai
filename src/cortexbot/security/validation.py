@@ -5,16 +5,23 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-# Gevaarlijke patronen in gebruikersinvoer
+# Gevaarlijke patronen in gebruikersinvoer (alle tools)
 _INJECTION_PATTERNS = [
     re.compile(r";\s*(?:rm|del|format|mkfs|dd)\s", re.IGNORECASE),
     re.compile(r"\|\s*(?:rm|del)\s", re.IGNORECASE),
     re.compile(r"&&\s*(?:rm|del|format)\s", re.IGNORECASE),
-    re.compile(r"`[^`]*(?:rm|del|curl|wget)[^`]*`", re.IGNORECASE),
-    re.compile(r"\$\([^)]*(?:rm|del|curl|wget)[^)]*\)", re.IGNORECASE),
+    re.compile(r"`[^`]*\b(?:rm|del|curl|wget)\b[^`]*`", re.IGNORECASE),
+    re.compile(r"\$\([^)]*\b(?:rm|del|curl|wget)\b[^)]*\)", re.IGNORECASE),
     re.compile(r">\s*/dev/sd[a-z]", re.IGNORECASE),
     re.compile(r"(?:sudo|su)\s+(?:rm|chmod|chown)", re.IGNORECASE),
-    # .env exfiltratie patronen
+    # Reverse shell patronen
+    re.compile(r"\bbash\s+-i\s+>", re.IGNORECASE),
+    re.compile(r"\bnc\s+-[elp]", re.IGNORECASE),
+    re.compile(r"/dev/tcp/", re.IGNORECASE),
+]
+
+# Shell-specifieke patronen: alleen voor shell_exec (niet voor file tools)
+_SHELL_INJECTION_PATTERNS = [
     re.compile(r"\b(?:cat|less|more|head|tail|vim|nano|bat)\s+[^\n]*\.env\b", re.IGNORECASE),
     re.compile(r"\bgrep\s+[^\n]*\.env\b", re.IGNORECASE),
     re.compile(r"\bprintenv\b", re.IGNORECASE),
@@ -22,10 +29,6 @@ _INJECTION_PATTERNS = [
     re.compile(r"\benv\s*\|", re.IGNORECASE),
     re.compile(r"\bsource\s+[^\n]*\.env\b", re.IGNORECASE),
     re.compile(r"\bexport\s+-p\b", re.IGNORECASE),
-    # Reverse shell patronen
-    re.compile(r"\bbash\s+-i\s+>", re.IGNORECASE),
-    re.compile(r"\bnc\s+-[elp]", re.IGNORECASE),
-    re.compile(r"/dev/tcp/", re.IGNORECASE),
 ]
 
 # Max lengtes
@@ -51,14 +54,20 @@ def sanitize_input(text: str) -> str:
     return text
 
 
-def detect_injection(text: str) -> InjectionDetectionResult:
+def detect_injection(text: str, *, shell_context: bool = False) -> InjectionDetectionResult:
     """Detecteer en blokkeer injection patronen.
+
+    Als shell_context=True worden ook shell-specifieke patronen
+    (.env exfiltratie) gecheckt.
 
     Retourneert InjectionDetectionResult met blocked=True als gevaarlijke
     patronen gedetecteerd worden.
     """
     result = InjectionDetectionResult()
-    for pattern in _INJECTION_PATTERNS:
+    patterns = _INJECTION_PATTERNS
+    if shell_context:
+        patterns = _INJECTION_PATTERNS + _SHELL_INJECTION_PATTERNS
+    for pattern in patterns:
         if pattern.search(text):
             result.blocked = True
             result.matched_patterns.append(pattern.pattern[:80])
@@ -66,18 +75,22 @@ def detect_injection(text: str) -> InjectionDetectionResult:
     return result
 
 
-def validate_tool_arguments(arguments: dict) -> InjectionDetectionResult:
+def validate_tool_arguments(arguments: dict, *, tool_name: str = "") -> InjectionDetectionResult:
     """Valideer tool argumenten op gevaarlijke waarden.
+
+    Shell-specifieke patronen (.env exfiltratie) worden alleen gecheckt
+    voor shell_exec. File tools hebben al protected_patterns bescherming.
 
     Retourneert InjectionDetectionResult. blocked=True als een argument
     een injection patroon bevat.
     """
+    is_shell = tool_name in ("shell_exec",)
     combined = InjectionDetectionResult()
     for key, value in arguments.items():
         if isinstance(value, str):
             if len(value) > MAX_ARGUMENT_LENGTH:
                 combined.warnings.append(f"Argument '{key}' overschrijdt max lengte")
-            arg_result = detect_injection(value)
+            arg_result = detect_injection(value, shell_context=is_shell)
             if arg_result.blocked:
                 combined.blocked = True
                 combined.matched_patterns.extend(arg_result.matched_patterns)

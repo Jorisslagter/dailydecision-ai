@@ -97,10 +97,15 @@ class DockerSandbox:
             if path.exists():
                 mounts.extend(["-v", f"{path}:/workspace/{ro_file}:ro"])
 
-        # logs/ read-write (agent kan logs bekijken)
+        # logs/ read-only (agent kan logs bekijken)
         logs_path = ws / "logs"
         if logs_path.exists():
             mounts.extend(["-v", f"{logs_path}:/workspace/logs:ro"])
+
+        # data/attachments/ read-only (bestanden verwerken in sandbox)
+        attachments_path = ws / "data" / "attachments"
+        if attachments_path.exists():
+            mounts.extend(["-v", f"{attachments_path}:/workspace/data/attachments:ro"])
 
         return mounts
 
