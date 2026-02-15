@@ -6,6 +6,7 @@ De CLIAdapter is verplaatst naar cortexbot.connections.cli.
 from __future__ import annotations
 
 import asyncio
+import re
 import textwrap
 from datetime import datetime
 from typing import Any
@@ -219,7 +220,7 @@ class ThinkingIndicator:
                         if j < len(task_lines):
                             print(f"\n{task_lines[j]}\033[K", end="")
                         else:
-                            print(f"\n\033[K", end="")
+                            print("\n\033[K", end="")
                     # Cursor terug naar spinner-regel
                     if total_down > 0:
                         for _ in range(total_down):
@@ -257,6 +258,8 @@ MODULE_COLORS: dict[str, str] = {
     "Planner": "bold yellow",
     "Mentions": "bold cyan",
     "Cerebellum": "bold magenta",
+    "SubCortex": "bold cyan",
+    "Healing": "bold red",
 }
 
 # Backwards compat alias
@@ -266,6 +269,7 @@ _MODULE_COLORS = MODULE_COLORS
 _VISIBLE_MODULES = frozenset({
     "Cortex", "Amygdala", "Tools", "Cerebellum", "Router", "LLM",
     "Strategies", "Skills", "Hippocampus", "Planner", "Mentions",
+    "SubCortex", "Healing",
 })
 
 
@@ -289,7 +293,7 @@ class ServeFormatter:
             prefix="  \033[2m│\033[0m ",
             toolbar_mode=toolbar_mode,
         )
-        self._tool_display = ToolDisplayRenderer(self.console)
+        self._tool_display = ToolDisplayRenderer(self.console, ts_fn=self._ts_col)
 
     def _truncate(self, msg: str, extra_prefix: int = 0) -> str:
         """Kap bericht af zodat het op 1 regel past binnen de console.
@@ -348,7 +352,24 @@ class ServeFormatter:
         if len(desc) > 60:
             desc = desc[:57] + "..."
 
-        self.console.print(f"\n  [dim]╭─[/dim]{sender_str} [bold]{desc}[/bold]")
+        # Attachment indicators
+        att_str = ""
+        attachments = ctx.get("_attachments", [])
+        if attachments:
+            icons = []
+            for att in attachments:
+                ct = att.get("content_type", "")
+                if ct.startswith("image/"):
+                    icons.append("image")
+                elif ct.startswith("audio/"):
+                    icons.append("audio")
+                elif ct.startswith("video/"):
+                    icons.append("video")
+                else:
+                    icons.append("file")
+            att_str = " [magenta]+" + ", ".join(icons) + "[/magenta]"
+
+        self.console.print(f"\n  [dim]╭─[/dim]{sender_str} [bold]{desc}[/bold]{att_str}")
 
     def debug(self, mod: str, msg: str) -> None:
         """Toon een debug regel met module kleuren en task groepering."""
@@ -422,14 +443,14 @@ class ServeFormatter:
                 else:
                     wrapped.extend(textwrap.wrap(line, width=max_w) or [""])
             if wrapped:
-                self.console.print(f"  [dim]╰─[/dim] {wrapped[0]}")
+                self.console.print(f"  [dim]╰─[/dim] {rich_escape(wrapped[0])}")
                 for wl in wrapped[1:]:
-                    self.console.print(f"     {wl}")
+                    self.console.print(f"     {rich_escape(wl)}")
             else:
                 self.console.print("  [dim]╰─[/dim]")
             self._task_group_open = False
         else:
-            self.console.print(f"\n[bold]cortex>[/bold] {content}\n")
+            self.console.print(f"\n[bold]cortex>[/bold] {rich_escape(content)}\n")
 
     def format_response(self, message: OutboundMessage) -> None:
         """Toon het antwoord in serve-stijl (voor chat modus single-message)."""
@@ -449,6 +470,15 @@ class ServeFormatter:
                 print()
             self.console.print()
             self.console.print(Panel(content, title="Fout", border_style="red"))
+
+        # Attachments indicator (CLI: toon bestandspad)
+        if message.attachments:
+            for att in message.attachments:
+                path_info = att.file_path or att.filename or "bijlage"
+                size_kb = att.size_bytes // 1024 if att.size_bytes else 0
+                self.console.print(
+                    f"  [dim]📎 {path_info} ({att.content_type}, {size_kb}KB)[/dim]"
+                )
 
         # Metadata footer
         meta = message.metadata
@@ -521,13 +551,79 @@ _MAX_SHELL_OUTPUT_LINES = 15
 class ToolDisplayRenderer:
     """Rendert tool calls als gestructureerde visuele output in de CLI.
 
+    Gebruikt dezelfde kolom-layout als debug regels (prefix + timestamp-breedte + label).
     Dispatcht op tool naam naar specifieke renderers die diffs, previews
-    en gestructureerde output tonen. Alleen de display verandert -- de
-    LLM resultaten blijven identiek.
+    en gestructureerde output tonen.
     """
 
-    def __init__(self, console: Console | None = None) -> None:
+    # Tool-naam naar display label en kleur
+    _TOOL_LABELS: dict[str, tuple[str, str]] = {
+        "edit_file": ("Update", "bold yellow"),
+        "write_file": ("Write", "bold green"),
+        "read_file": ("Read", "bold blue"),
+        "list_dir": ("ListDir", "bold blue"),
+        "shell_exec": ("Shell", "bold magenta"),
+        "grep_search": ("Grep", "bold cyan"),
+        "glob_find": ("Glob", "bold cyan"),
+        "web_search": ("WebSearch", "bold cyan"),
+        "web_fetch": ("WebFetch", "bold cyan"),
+        "manage_processes": ("Processes", "bold magenta"),
+        "manage_tasks": ("Tasks", "bold yellow"),
+        "manage_memory": ("Memory", "bold green"),
+        "manage_session": ("Session", "bold blue"),
+        "spawn_agent": ("Spawn", "bold cyan"),
+        "ask_user": ("Vraag", "bold yellow"),
+    }
+
+    def __init__(self, console: Console | None = None, ts_fn: Any = None) -> None:
         self.console = console or Console()
+        self._ts_fn = ts_fn  # Callback naar ServeFormatter._ts_col()
+
+    @staticmethod
+    def _pluralize(count: int, singular: str = "regel") -> str:
+        """Geef 'regel' of 'regels' terug op basis van count."""
+        return singular if count == 1 else f"{singular}s"
+
+    @staticmethod
+    def _display_path(raw_path: str) -> str:
+        """Maak een pad leesbaar voor display.
+
+        Absolute paden worden afgekapt: /Users/.../workspace/src/foo.py -> src/foo.py
+        Relatieve paden blijven ongewijzigd.
+        """
+        p = PurePosixPath(raw_path)
+        parts = p.parts
+        # Zoek 'src', 'tests', 'projects', 'data' als startpunt voor relatief pad
+        for anchor in ("src", "tests", "projects", "data", "bridges"):
+            if anchor in parts:
+                idx = parts.index(anchor)
+                return str(PurePosixPath(*parts[idx:]))
+        # Fallback: als het een absoluut pad is, geef de laatste 3 delen
+        if p.is_absolute() and len(parts) > 3:
+            return str(PurePosixPath(*parts[-3:]))
+        return raw_path
+
+    @staticmethod
+    def _sanitize_diff_content(text: str) -> str:
+        """Maak escape sequences leesbaar in diff output."""
+        return (
+            text
+            .replace("\033", "\\033")
+            .replace("\x1b", "\\x1b")
+            .replace("\r", "\\r")
+        )
+
+    def _header_prefix(self, in_task_group: bool) -> str:
+        """Geef prefix met timestamp, uitgelijnd zoals debug regels."""
+        ts = self._ts_fn() if self._ts_fn else "        "
+        pipe = "  [dim]│[/dim] " if in_task_group else "  "
+        return f"{pipe} {ts} "
+
+    def _detail_prefix(self, in_task_group: bool) -> str:
+        """Geef prefix voor detail-regels (diff, preview, output)."""
+        pipe = "  [dim]│[/dim] " if in_task_group else "  "
+        # 8 spaties voor timestamp + extra indentatie
+        return f"{pipe} {'':8s}  "
 
     def render(
         self,
@@ -537,98 +633,135 @@ class ToolDisplayRenderer:
         in_task_group: bool = False,
     ) -> None:
         """Render tool output naar de console."""
-        prefix = "  [dim]│[/dim] " if in_task_group else "  "
-
         renderer = {
             "edit_file": self._render_edit,
             "write_file": self._render_write,
             "read_file": self._render_read,
             "list_dir": self._render_list_dir,
             "shell_exec": self._render_shell,
+            "spawn_agent": self._render_spawn,
+            "spawn_agents": self._render_spawn_multi,
         }.get(tool_name)
 
         if renderer:
-            renderer(arguments, result, prefix)
+            renderer(arguments, result, in_task_group)
         else:
-            self._render_generic(tool_name, arguments, result, prefix)
+            self._render_generic(tool_name, arguments, result, in_task_group)
 
-    def _render_edit(self, args: dict, result: str, prefix: str) -> None:
-        path = PurePosixPath(args.get("path", args.get("file_path", "?")))
-        name = path.name
+    def _tool_header(self, label: str, color: str, detail: str, in_tg: bool) -> None:
+        """Print een tool header-regel in dezelfde kolom-layout als debug regels."""
+        hp = self._header_prefix(in_tg)
+        # Bereken padding op basis van zichtbare tekst (zonder markup)
+        visible_len = len(label.replace("\\[", "["))
+        pad = max(12 - visible_len, 0)
+        self.console.print(f"{hp} {' ' * pad}[{color}]{label}[/{color}]  {rich_escape(detail)}")
+
+    def _detail_line(self, content: str, in_tg: bool) -> None:
+        """Print een detail-regel (diff, preview) met juiste indentatie."""
+        dp = self._detail_prefix(in_tg)
+        self.console.print(f"{dp} {'':>12}  {rich_escape(content)}")
+
+    def _render_edit(self, args: dict, result: str, in_tg: bool) -> None:
+        raw_path = args.get("path", args.get("file_path", "?"))
+        display = self._display_path(raw_path)
         old = args.get("old_string", "")
         new = args.get("new_string", "")
 
         # Tel toevoegingen en verwijderingen
-        old_lines = old.splitlines(keepends=True) if old else []
-        new_lines = new.splitlines(keepends=True) if new else []
-        added = sum(1 for ln in new_lines if ln not in old_lines)
-        removed = sum(1 for ln in old_lines if ln not in new_lines)
+        old_set = set(old.splitlines()) if old else set()
+        new_set = set(new.splitlines()) if new else set()
+        added = len(new_set - old_set)
+        removed = len(old_set - new_set)
 
         stats = []
         if added:
-            stats.append(f"+{added} regels")
+            stats.append(f"+{added} {self._pluralize(added)}")
         if removed:
-            stats.append(f"-{removed} regels")
+            stats.append(f"-{removed} {self._pluralize(removed)}")
         stats_str = ", ".join(stats) if stats else "geen wijzigingen"
 
-        self.console.print(f"{prefix} [bold yellow]Update[/bold yellow]({rich_escape(name)}) [dim]{stats_str}[/dim]")
+        self._tool_header("Update", "bold yellow", f"{rich_escape(display)} [dim]{stats_str}[/dim]", in_tg)
 
         # Diff genereren (alleen als bestanden klein genoeg zijn)
         if len(old) > _MAX_DIFF_SIZE or len(new) > _MAX_DIFF_SIZE:
-            self.console.print(f"{prefix}   [dim](te groot voor diff weergave)[/dim]")
+            self._detail_line("[dim](te groot voor diff weergave)[/dim]", in_tg)
             return
 
         diff_lines = list(difflib.unified_diff(
             old.splitlines(), new.splitlines(), lineterm="", n=1,
         ))
-        # Skip de --- en +++ header regels
         content_lines = [dl for dl in diff_lines if not dl.startswith(("---", "+++", "@@"))]
         for line in content_lines[:_MAX_PREVIEW_LINES]:
+            safe = rich_escape(self._sanitize_diff_content(line))
             if line.startswith("+"):
-                self.console.print(f"{prefix}   [green]{rich_escape(line)}[/green]")
+                self._detail_line(f"[green]{safe}[/green]", in_tg)
             elif line.startswith("-"):
-                self.console.print(f"{prefix}   [red]{rich_escape(line)}[/red]")
+                self._detail_line(f"[red]{safe}[/red]", in_tg)
             else:
-                self.console.print(f"{prefix}   [dim]{rich_escape(line)}[/dim]")
+                self._detail_line(f"[dim]{safe}[/dim]", in_tg)
         if len(content_lines) > _MAX_PREVIEW_LINES:
             rest = len(content_lines) - _MAX_PREVIEW_LINES
-            self.console.print(f"{prefix}   [dim]... +{rest} regels[/dim]")
+            self._detail_line(f"[dim]... +{rest} {self._pluralize(rest)}[/dim]", in_tg)
 
-    def _render_write(self, args: dict, result: str, prefix: str) -> None:
-        path = PurePosixPath(args.get("path", args.get("file_path", "?")))
-        name = path.name
+    def _render_write(self, args: dict, result: str, in_tg: bool) -> None:
+        raw_path = args.get("path", args.get("file_path", "?"))
+        display = self._display_path(raw_path)
         content = args.get("content", "")
         line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
 
-        self.console.print(f"{prefix} [bold green]Write[/bold green]({rich_escape(name)}) [dim]{line_count} regels[/dim]")
+        self._tool_header(
+            "Write", "bold green",
+            f"{rich_escape(display)} [dim]{line_count} {self._pluralize(line_count)}[/dim]",
+            in_tg,
+        )
 
-        # Preview eerste regels
         lines = content.splitlines()
         for i, line in enumerate(lines[:_MAX_PREVIEW_LINES]):
             num = f"{i + 1:>4}"
-            self.console.print(f"{prefix}   [dim]{num}[/dim]  {rich_escape(line)}")
+            self._detail_line(f"[dim]{num}[/dim]  {rich_escape(line)}", in_tg)
         if len(lines) > _MAX_PREVIEW_LINES:
-            self.console.print(f"{prefix}   [dim]  ...  (+{len(lines) - _MAX_PREVIEW_LINES} regels)[/dim]")
+            rest = len(lines) - _MAX_PREVIEW_LINES
+            self._detail_line(f"[dim]  ...  (+{rest} {self._pluralize(rest)})[/dim]", in_tg)
 
-    def _render_read(self, args: dict, result: str, prefix: str) -> None:
-        path = PurePosixPath(args.get("path", args.get("file_path", "?")))
-        name = path.name
-        line_count = result.count("\n") + 1 if result else 0
+    # Regex voor metadata header: [bestand: N regels totaal, toon regels X-Y]
+    _READ_META_RE = re.compile(
+        r"\[bestand: (\d+) regels totaal(?:, toon regels (\d+)-(\d+))?\]"
+    )
 
-        self.console.print(f"{prefix} [bold blue]Read[/bold blue]({rich_escape(name)}) [dim]{line_count} regels[/dim]")
+    def _render_read(self, args: dict, result: str, in_tg: bool) -> None:
+        raw_path = args.get("path", args.get("file_path", "?"))
+        display = self._display_path(raw_path)
 
-    def _render_list_dir(self, args: dict, result: str, prefix: str) -> None:
+        # Parse metadata header als die aanwezig is
+        m = self._READ_META_RE.search(result[:120] if result else "")
+        if m:
+            total = int(m.group(1))
+            if m.group(2) and m.group(3):
+                start, end = int(m.group(2)), int(m.group(3))
+                detail = f"regels {start}-{end} van {total}"
+            else:
+                detail = f"{total} {self._pluralize(total)}"
+        else:
+            line_count = result.count("\n") + 1 if result else 0
+            detail = f"{line_count} {self._pluralize(line_count)}"
+
+        self._tool_header(
+            "Read", "bold blue",
+            f"{rich_escape(display)} [dim]{detail}[/dim]",
+            in_tg,
+        )
+
+    def _render_list_dir(self, args: dict, result: str, in_tg: bool) -> None:
         path = args.get("path", args.get("directory", "."))
-        self.console.print(f"{prefix} [bold blue]ListDir[/bold blue]({rich_escape(str(path))})")
+        self._tool_header("ListDir", "bold blue", rich_escape(str(path)), in_tg)
 
-    def _render_shell(self, args: dict, result: str, prefix: str) -> None:
+    def _render_shell(self, args: dict, result: str, in_tg: bool) -> None:
         command = args.get("command", "?")
         bg = args.get("background", False)
-        label = "Shell" if not bg else "Shell\\[bg]"
+        label = "Shell\\[bg]" if bg else "Shell"
 
-        # Toon command (afkappen als te lang)
         cmd_display = command if len(command) <= 60 else command[:57] + "..."
-        self.console.print(f"{prefix} [bold magenta]{label}[/bold magenta]({rich_escape(cmd_display)})")
+        self._tool_header(label, "bold magenta", rich_escape(cmd_display), in_tg)
 
         # Toon output (skip "Exit code: X\n" prefix)
         output = result
@@ -637,20 +770,58 @@ class ToolDisplayRenderer:
             if first_nl >= 0:
                 exit_line = output[:first_nl]
                 output = output[first_nl + 1:]
-                # Toon exit code alleen als niet 0
                 if "Exit code: 0" not in exit_line:
-                    self.console.print(f"{prefix}   [red]{rich_escape(exit_line)}[/red]")
+                    self._detail_line(f"[red]{rich_escape(exit_line)}[/red]", in_tg)
             else:
                 output = ""
 
         if output and output != "(geen output)":
             lines = output.splitlines()
             for line in lines[:_MAX_SHELL_OUTPUT_LINES]:
-                self.console.print(f"{prefix}   [dim]{rich_escape(line)}[/dim]")
+                self._detail_line(f"[dim]{rich_escape(line)}[/dim]", in_tg)
             if len(lines) > _MAX_SHELL_OUTPUT_LINES:
-                self.console.print(f"{prefix}   [dim]... +{len(lines) - _MAX_SHELL_OUTPUT_LINES} regels[/dim]")
+                rest = len(lines) - _MAX_SHELL_OUTPUT_LINES
+                self._detail_line(f"[dim]... +{rest} {self._pluralize(rest)}[/dim]", in_tg)
 
-    def _render_generic(self, tool_name: str, args: dict, result: str, prefix: str) -> None:
+    def _render_spawn(self, args: dict, result: str, in_tg: bool) -> None:
+        role = args.get("role", "default")
+        task = args.get("task", "?")
+        task_preview = task if len(task) <= 60 else task[:57] + "..."
+        self._tool_header("SubAgent", "bold cyan", f"[bold]{role}[/bold]  {rich_escape(task_preview)}", in_tg)
+
+        # Toon resultaat status
+        if result:
+            success = "FAILED" not in result[:50]
+            status_color = "green" if success else "red"
+            # Extract token count uit "[SubAgent resultaat (rol: X, Y tokens)]"
+            tokens_info = ""
+            if "tokens)" in result:
+                try:
+                    tokens_part = result.split("tokens)")[0].rsplit(",", 1)[-1].strip()
+                    tokens_info = f" ({tokens_part} tokens)"
+                except (IndexError, ValueError):
+                    pass
+            status = "voltooid" if success else "mislukt"
+            self._detail_line(f"[{status_color}]{status}{tokens_info}[/{status_color}]", in_tg)
+
+    def _render_spawn_multi(self, args: dict, result: str, in_tg: bool) -> None:
+        agents = args.get("agents", [])
+        count = len(agents) if isinstance(agents, list) else "?"
+        roles = ", ".join(a.get("role", "default") for a in agents) if isinstance(agents, list) else "?"
+        self._tool_header("SubAgents", "bold cyan", f"[bold]{count}x[/bold] ({roles})", in_tg)
+
+        if result:
+            ok_count = result.count("OK:")
+            fail_count = result.count("FAILED:")
+            parts = []
+            if ok_count:
+                parts.append(f"[green]{ok_count} voltooid[/green]")
+            if fail_count:
+                parts.append(f"[red]{fail_count} mislukt[/red]")
+            if parts:
+                self._detail_line(", ".join(parts), in_tg)
+
+    def _render_generic(self, tool_name: str, args: dict, result: str, in_tg: bool) -> None:
         # Korte args preview
         arg_parts = []
         for k, v in list(args.items())[:2]:
@@ -660,14 +831,15 @@ class ToolDisplayRenderer:
             arg_parts.append(f"{k}={sv}")
         args_str = ", ".join(arg_parts) if arg_parts else ""
 
-        self.console.print(f"{prefix} [bold]{rich_escape(tool_name)}[/bold]({rich_escape(args_str)})")
+        # Gebruik bekende labels of val terug op tool naam
+        label, color = self._TOOL_LABELS.get(tool_name, (tool_name, "bold white"))
+        self._tool_header(label, color, rich_escape(args_str), in_tg)
 
-        # Korte result preview
         if result:
             preview = result[:100].replace("\n", " ")
             if len(result) > 100:
                 preview += "..."
-            self.console.print(f"{prefix}   [dim]{rich_escape(preview)}[/dim]")
+            self._detail_line(f"[dim]{rich_escape(preview)}[/dim]", in_tg)
 
 
 class OutputFormatter(ServeFormatter):

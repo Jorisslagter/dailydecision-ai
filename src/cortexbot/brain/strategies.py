@@ -55,6 +55,9 @@ class TestFirst(Strategy):
 
     def should_use(self, task: Task) -> float:
         desc = task.description.lower()
+        # Discovery/search taken zijn geen test-first kandidaten
+        if any(kw in desc for kw in ("doorzoek", "zoek in", "vind alle", "toon alle", "overzicht")):
+            return 0.1
         if any(kw in desc for kw in ("test", "tdd", "bug", "fix", "fout")):
             return 0.8
         if any(kw in desc for kw in ("code", "functie", "function", "implement")):

@@ -47,7 +47,7 @@ _DANGEROUS_TOOL_ARGS = {
     "shell_exec": [
         re.compile(r"\brm\s+-[rf]", re.I),
         re.compile(r"\b(?:sudo|su)\b", re.I),
-        re.compile(r">\s*/dev/", re.I),
+        re.compile(r">\s*/dev/(?!null\b)", re.I),
         re.compile(r"\bkill\s+-9", re.I),
     ],
     "write_file": [

@@ -128,6 +128,9 @@ def assess_healing(
     if not result.success and (result.errors or error_warnings):
         severity = HealingSeverity.CRITICAL
         reason = f"taak mislukt met {len(result.errors)} errors, {len(error_warnings)} ERROR logs"
+    elif not result.success:
+        severity = HealingSeverity.MODERATE
+        reason = "taak mislukt zonder expliciete errors"
     elif result.success and error_warnings:
         severity = HealingSeverity.MODERATE
         reason = f"taak geslaagd maar {len(error_warnings)} ERROR-level log(s)"

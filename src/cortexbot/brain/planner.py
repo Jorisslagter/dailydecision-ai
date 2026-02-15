@@ -69,6 +69,34 @@ class Plan:
         lines.append(" | ".join(summary_parts))
         return "\n".join(lines)
 
+    def to_rich_display(self) -> str:
+        """Render plan met Rich markup voor CLI-weergave (bordered panel).
+
+        Escaped user-provided tekst om Rich markup-injectie te voorkomen.
+        Gebruik to_display() voor connections zonder Rich support (Discord/API).
+        """
+        from rich.markup import escape
+
+        lines = [f"[bold]{escape(self.task[:80])}[/bold]", ""]
+        for i, step in enumerate(self.steps, 1):
+            risk_tag = ""
+            if step.risk == "high":
+                risk_tag = " [red]\\[hoog risico][/red]"
+            elif step.risk == "medium":
+                risk_tag = " [yellow]\\[medium risico][/yellow]"
+            tools_str = f" [dim]({', '.join(step.tools)})[/dim]" if step.tools else ""
+            lines.append(f"  {i}. {escape(step.description)}{tools_str}{risk_tag}")
+        lines.append("")
+
+        # Footer
+        parts: list[str] = []
+        if self.estimated_iterations:
+            parts.append(f"Geschatte stappen: {self.estimated_iterations}")
+        risk_str = ", ".join(escape(r) for r in self.risks[:3]) if self.risks else "geen"
+        parts.append(f"Risico's: {risk_str}")
+        lines.append("[dim]" + " | ".join(parts) + "[/dim]")
+        return "\n".join(lines)
+
 
 @dataclass
 class PlanReviewResult:
@@ -149,6 +177,43 @@ class Planner:
         Args:
             context: Optionele conversatiecontext (summary, herinneringen, recente berichten).
         """
+        return await self._generate(task, available_tools, context=context)
+
+    async def improve_plan(
+        self,
+        plan: Plan,
+        feedback: str,
+        available_tools: list[str],
+        context: str = "",
+    ) -> Plan:
+        """Verbeter een plan op basis van review feedback.
+
+        Args:
+            plan: Het originele plan dat verbeterd moet worden.
+            feedback: Review feedback (max 800 chars, wordt getrimd).
+            available_tools: Beschikbare tools.
+            context: Optionele conversatiecontext.
+        """
+        # Validatie: feedback trimmen en sanitizen
+        feedback = str(feedback)[:800].strip()
+        if not feedback:
+            logger.warning("improve_plan aangeroepen zonder feedback, return origineel plan")
+            return plan
+
+        return await self._generate(
+            plan.task, available_tools, context=context,
+            previous_plan=plan, feedback=feedback,
+        )
+
+    async def _generate(
+        self,
+        task: str,
+        available_tools: list[str],
+        context: str = "",
+        previous_plan: Plan | None = None,
+        feedback: str = "",
+    ) -> Plan:
+        """Interne plan-generatie die zowel nieuw als verbeterd plan ondersteunt."""
         tools_str = ", ".join(available_tools[:20])  # Beperk voor prompt-lengte
 
         system_msg = (
@@ -158,7 +223,16 @@ class Planner:
             '"risks":["..."],"estimated_iterations":3}'
         )
 
-        user_msg = f"Maak een plan voor deze taak: {task[:500]}\n\n"
+        if previous_plan and feedback:
+            user_msg = (
+                f"Verbeter dit plan op basis van de feedback.\n\n"
+                f"Origineel plan:\n{previous_plan.to_text(max_chars=1500)}\n\n"
+                f"Feedback:\n{feedback}\n\n"
+                f"Taak: {task[:500]}\n\n"
+            )
+        else:
+            user_msg = f"Maak een plan voor deze taak: {task[:500]}\n\n"
+
         if context:
             user_msg += f"<context>\n{context[:600]}\n</context>\n\n"
         user_msg += (
@@ -195,7 +269,18 @@ class Planner:
         return self._parse_plan(task, "")
 
     async def review_plan(self, plan: Plan) -> PlanReviewResult:
-        """Laat het plan reviewen door externe modellen."""
+        """Laat het plan reviewen door externe modellen.
+
+        Laag-risico plannen (geen high-risk stappen) worden automatisch
+        goedgekeurd om onnodige kosten en vertraging te voorkomen.
+        """
+        has_high_risk = any(s.risk == "high" for s in plan.steps)
+
+        # Skip review voor plannen zonder high-risk stappen
+        if not has_high_risk:
+            logger.info("Plan review overgeslagen: geen high-risk stappen")
+            return PlanReviewResult(approved=True, feedback="Auto-goedgekeurd (geen high-risk stappen).")
+
         plan_text = plan.to_text(max_chars=2000)
 
         models = self._settings.plan_reviewer_models[:2]
@@ -210,22 +295,35 @@ class Planner:
         for i, m in enumerate(models):
             models_with_focus[m] = focus_labels[i % len(focus_labels)]
 
+        question = (
+            "Review dit plan. Is het goed genoeg om uit te voeren?\n\n"
+            "BELANGRIJK:\n"
+            "- Keur GOED tenzij er een concreet probleem is dat tot dataverlies of schade kan leiden\n"
+            "- Vraag NIET om backup stappen, version control checks, of stakeholder validatie\n"
+            "- Vraag NIET om extra veiligheidsstappen voor lokale bestandswijzigingen\n"
+            "- Focus alleen op: ontbrekende kritieke stappen, verkeerde volgorde, of onmogelijke acties\n"
+            "- Bij twijfel: approve"
+        )
+
         result = await self._consultation.consult(
             context=plan_text,
-            question="Review dit plan. Is het goed genoeg om uit te voeren? Geef approve of reject.",
+            question=question,
             models_with_focus=models_with_focus,
         )
 
         # Consensus: approved als meerderheid niet "abort" adviseert
         approved = result.recommended_action != "abort"
+
+        # Feedback met duidelijke provider labels (korte model-naam)
         feedback_parts = [result.consensus]
         for opinion in result.opinions:
             if opinion.suggestion:
-                feedback_parts.append(f"[{opinion.model}]: {opinion.suggestion[:150]}")
+                short_name = opinion.model.split("/")[-1] if "/" in opinion.model else opinion.model
+                feedback_parts.append(f"[{short_name}]: {opinion.suggestion[:200]}")
 
         return PlanReviewResult(
             approved=approved,
-            feedback="\n".join(feedback_parts)[:500],
+            feedback="\n".join(feedback_parts)[:800],
             total_tokens=result.total_tokens,
             total_cost=result.total_cost,
         )

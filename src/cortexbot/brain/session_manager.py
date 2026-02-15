@@ -44,6 +44,8 @@ class SessionManager:
         self._error_capture = error_capture
         # Callback voor achtergrondnotificaties: (session_id, message) -> None
         self.on_background_complete: Callable[[str, str], Coroutine[Any, Any, None]] | None = None
+        # Callback voor attachment cleanup bij session end
+        self.on_session_end: Callable[[str], Any] | None = None
 
     # --- Session lifecycle ---
 
@@ -189,6 +191,15 @@ class SessionManager:
             "UPDATE sessions SET status = 'closed' WHERE id = ?",
             (session_id,),
         )
+
+        # Attachment cleanup (vertraagd: bestanden blijven 5 min beschikbaar)
+        if self.on_session_end:
+            try:
+                asyncio.get_event_loop().call_later(
+                    300, lambda sid=session_id: asyncio.ensure_future(self.on_session_end(sid))
+                )
+            except Exception as e:
+                logger.warning("Attachment cleanup scheduling mislukt: {}", e)
 
         logger.info(
             "Sessie {} afgesloten: {} berichten samengevat, reden: {}",

@@ -77,6 +77,14 @@ class ProgressTracker:
                 or arguments.get("subject", "")
             )
             target = f"{action}:{name[:30]}" if action else arguments.get("content", "")[:30]
+
+        # Voeg discriminator toe voor search tools zodat verschillende
+        # zoekopdrachten op hetzelfde pad niet als herhaling tellen
+        if tool_name in ("grep_search", "glob_find"):
+            discriminator = arguments.get("pattern", "")[:40] or arguments.get("glob", "")[:40]
+            if discriminator:
+                return f"{tool_name}:{target}::{discriminator}"
+
         return f"{tool_name}:{target}"
 
     def reset(self) -> None:

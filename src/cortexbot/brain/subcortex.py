@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from typing import Any
 
@@ -26,17 +27,29 @@ from cortexbot.tools.base import Tool
 # Maximale depth -- voorkomt recursieve subagent spawning
 MAX_DEPTH = 1
 
-# Timeout per subagent executie
-SUBAGENT_TIMEOUT_SECONDS = 60
-
-# Max tokens per subagent
-SUBAGENT_MAX_TOKENS = 25_000
-
-# Max iteraties per subagent
-SUBAGENT_MAX_ITERATIONS = 10
-
 # Tools die nooit beschikbaar zijn voor subagents
 BLOCKED_TOOLS = {"spawn_agent", "spawn_agents"}
+
+# Shell metacharacters die command chaining / injection mogelijk maken
+_SHELL_META_PATTERN = re.compile(r"[;&|`$(){}]|&&|\|\|")
+
+# --- Per-rol configuratie (timeout, tokens, iteraties, command restricties) ---
+ROLE_CONFIG: dict[str, dict[str, Any]] = {
+    "developer": {
+        "timeout": 120,
+        "max_tokens": 50_000,
+        "max_iterations": 15,
+        "allowed_commands": [
+            r"^pytest\b",
+            r"^python -m pytest\b",
+            r"^ruff\b",
+            r"^uv\b",
+        ],
+    },
+    "researcher": {"timeout": 45, "max_tokens": 15_000, "max_iterations": 5},
+    "healer": {"timeout": 60, "max_tokens": 25_000, "max_iterations": 10},
+    "default": {"timeout": 60, "max_tokens": 25_000, "max_iterations": 10},
+}
 
 # Tools die de healer rol mag gebruiken (diagnose + fix)
 HEALER_ALLOWED_TOOLS = {
@@ -48,6 +61,20 @@ HEALER_ALLOWED_TOOLS = {
     "manage_memory", "manage_contacts", "manage_session",
     # Agents spawnen voor complexere fixes
     "spawn_agent",
+}
+
+# Tools die de developer rol mag gebruiken
+DEVELOPER_ALLOWED_TOOLS = {
+    # Read (diagnose)
+    "read_file", "list_dir", "grep_search", "glob_find",
+    # Write (code schrijven)
+    "write_file", "edit_file",
+    # Skills CRUD
+    "manage_skills",
+    # Tests draaien
+    "shell_exec",
+    # Inzichten opslaan
+    "manage_memory",
 }
 
 # --- Rol-specifieke system prompts ---
@@ -65,6 +92,32 @@ ROLE_PROMPTS: dict[str, str] = {
         "Je bent een code reviewer. Analyseer de gegeven code op correctheid, "
         "leesbaarheid, veiligheid en mogelijke bugs. Wees specifiek en constructief. "
         "Geef concrete suggesties voor verbetering."
+    ),
+    "developer": (
+        "Je bent een developer agent die CortexBot zelf verbetert. "
+        "Je analyseert ontbrekende features, skills of capabilities en bouwt ze.\n\n"
+        "JE WERKWIJZE (TDD):\n"
+        "1. Analyseer het probleem: wat ontbreekt en waarom?\n"
+        "2. Lees relevante bestaande code om patronen en conventies te begrijpen\n"
+        "3. Schrijf eerst een test die de gewenste functionaliteit beschrijft\n"
+        "4. Implementeer de feature/skill/fix\n"
+        "5. Draai de test om te verifiëren (shell_exec met 'pytest')\n"
+        "6. Rapporteer wat je gebouwd hebt\n\n"
+        "JE BEPERKINGEN:\n"
+        "- Je mag GEEN berichten sturen naar gebruikers\n"
+        "- Je mag GEEN andere subagents starten\n"
+        "- Maak GEEN grote refactors -- alleen gerichte toevoegingen\n"
+        "- Skills: gebruik manage_skills voor YAML skill CRUD\n"
+        "- Code: gebruik write_file/edit_file voor broncode in src/cortexbot/\n\n"
+        "CONVENTIES:\n"
+        "- Skills staan in data/skills/ als YAML (id, name, trigger, prompt_template)\n"
+        "- Tools erven van Tool (tools/base.py): execute() + parameters_schema()\n"
+        "- Tests staan in tests/ en draaien met pytest\n"
+        "- Async/await voor alle I/O\n\n"
+        "BELANGRIJK:\n"
+        "- Begin je antwoord met FEATURE_BUILT als je iets hebt toegevoegd\n"
+        "- Begin je antwoord met NO_BUILD als je alleen hebt geanalyseerd zonder actie\n"
+        "- Rapporteer ALTIJD wat je hebt gedaan en welke bestanden zijn gewijzigd."
     ),
     "healer": (
         "Je bent een self-healing agent. Je analyseert errors en warnings "
@@ -128,6 +181,7 @@ class SubCortex:
         depth: int = 0,
         parent_context: str | None = None,
         skills_summary: str | None = None,
+        on_progress: Any | None = None,
     ) -> None:
         if depth >= MAX_DEPTH:
             raise ValueError(f"Subagent depth {depth} overschrijdt maximum ({MAX_DEPTH})")
@@ -139,6 +193,7 @@ class SubCortex:
         self._depth = depth
         self._parent_context = parent_context
         self._skills_summary = skills_summary
+        self._on_progress = on_progress
         self._budget_lock = asyncio.Lock()
 
         # Filter spawn tools uit beschikbare tools
@@ -147,25 +202,64 @@ class SubCortex:
             if name not in BLOCKED_TOOLS
         }
 
-        # Extra tool filtering wordt per-run toegepast (zie _get_tools_for_role)
+        # Tool filtering en config worden per-run toegepast (zie _get_tools_for_role, _get_role_config)
 
-        # Ingekort agent profile voor subagents
+        # Default agent profile; run() past config aan per rol
+        default_cfg = ROLE_CONFIG["default"]
         self._agent_profile = AgentProfile(
             name="subagent",
             permission_level=PermissionLevel.EXECUTE,
             blocked_tools=list(BLOCKED_TOOLS),
-            max_iterations=SUBAGENT_MAX_ITERATIONS,
-            max_tokens_per_task=SUBAGENT_MAX_TOKENS,
+            max_iterations=default_cfg["max_iterations"],
+            max_tokens_per_task=default_cfg["max_tokens"],
         )
 
     def _get_tools_for_role(self, role: str) -> dict[str, Tool]:
-        """Filter tools op basis van rol. Healer krijgt alleen read tools."""
+        """Filter tools op basis van rol."""
+        allowed: set[str] | None = None
         if role == "healer":
+            allowed = HEALER_ALLOWED_TOOLS
+        elif role == "developer":
+            allowed = DEVELOPER_ALLOWED_TOOLS
+        if allowed is not None:
             return {
                 name: tool for name, tool in self._tools.items()
-                if name in HEALER_ALLOWED_TOOLS
+                if name in allowed
             }
         return self._tools
+
+    @staticmethod
+    def _get_role_config(role: str) -> dict[str, Any]:
+        """Haal per-rol configuratie op (timeout, max_tokens, max_iterations)."""
+        return ROLE_CONFIG.get(role, ROLE_CONFIG["default"])
+
+    @staticmethod
+    def _check_shell_command(command: str, role: str) -> str | None:
+        """Check of een shell commando is toegestaan voor deze rol.
+
+        Returns None als OK, of een foutmelding als geblokkeerd.
+        """
+        config = ROLE_CONFIG.get(role, ROLE_CONFIG["default"])
+        patterns: list[str] | None = config.get("allowed_commands")
+        if patterns is None:
+            return None  # Geen restricties voor deze rol
+
+        command = command.strip()
+
+        # Blokkeer shell metacharacters die command chaining mogelijk maken
+        if _SHELL_META_PATTERN.search(command):
+            logger.warning(
+                "Shell metacharacters gedetecteerd in commando van rol '{}': {}",
+                role, command,
+            )
+            return "Commando bevat niet-toegestane shell operators."
+
+        for pattern in patterns:
+            if re.match(pattern, command):
+                return None
+
+        logger.info("Commando geblokkeerd voor rol '{}': {}", role, command)
+        return f"Commando niet toegestaan voor rol '{role}'."
 
     def _get_tool_schemas(self, role: str = "default") -> list[dict[str, Any]]:
         """Genereer tool schemas voor de LLM call, gefilterd op rol."""
@@ -183,6 +277,16 @@ class SubCortex:
         total_tokens = 0
         iterations = 0
         resolved_role = role if role in ROLE_PROMPTS else "default"
+        config = self._get_role_config(resolved_role)
+
+        # Pas agent profile aan voor deze rol
+        self._agent_profile = AgentProfile(
+            name=f"subagent-{resolved_role}",
+            permission_level=PermissionLevel.EXECUTE,
+            blocked_tools=list(BLOCKED_TOOLS),
+            max_iterations=config["max_iterations"],
+            max_tokens_per_task=config["max_tokens"],
+        )
 
         system_prompt = _build_subagent_system_prompt(
             resolved_role, self._parent_context, self._skills_summary
@@ -195,8 +299,11 @@ class SubCortex:
 
         try:
             result = await asyncio.wait_for(
-                self._agent_loop(messages, tool_schemas, total_tokens, resolved_role),
-                timeout=SUBAGENT_TIMEOUT_SECONDS,
+                self._agent_loop(
+                    messages, tool_schemas, total_tokens, resolved_role,
+                    max_iterations=config["max_iterations"],
+                ),
+                timeout=config["timeout"],
             )
             response, total_tokens, iterations = result
             duration_ms = int((time.monotonic() - start_time) * 1000)
@@ -237,13 +344,29 @@ class SubCortex:
         tool_schemas: list[dict[str, Any]],
         total_tokens: int,
         role: str = "default",
+        max_iterations: int = 10,
     ) -> tuple[str, int, int]:
         """Mini agent loop: LLM -> tool calls -> herhaal."""
-        for iteration in range(SUBAGENT_MAX_ITERATIONS):
-            # Budget check tegen parent budget
+        for iteration in range(max_iterations):
+            # Progress update naar parent (vanaf iteratie 2)
+            if self._on_progress and iteration >= 1:
+                try:
+                    result = self._on_progress(f"Subagent bezig (stap {iteration + 1})...")
+                    if asyncio.iscoroutine(result):
+                        await result
+                except Exception:
+                    pass  # Progress is best-effort
+
+            # Budget check: parent budget EN per-agent token limiet
             if not self._parent_budget.can_afford(100):
                 logger.warning("Subagent budget uitgeput")
                 return "Budget uitgeput.", total_tokens, iteration
+            if total_tokens >= self._agent_profile.max_tokens_per_task:
+                logger.info(
+                    "Subagent token limiet bereikt ({}/{})",
+                    total_tokens, self._agent_profile.max_tokens_per_task,
+                )
+                return "Token limiet bereikt -- geef je bevindingen.", total_tokens, iteration
 
             response = await self._llm.chat(
                 messages, self._model, tool_schemas if tool_schemas else None
@@ -276,18 +399,31 @@ class SubCortex:
             # Voer tool calls uit (met rol-filtering)
             role_tools = self._get_tools_for_role(role)
             for tc in response.tool_calls:
-                result = await self._execute_tool_call(tc, role_tools)
+                result = await self._execute_tool_call(tc, role_tools, role=role)
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc.id,
                     "content": result,
                 })
 
-        return "Maximaal aantal iteraties bereikt.", total_tokens, SUBAGENT_MAX_ITERATIONS
+        return "Maximaal aantal iteraties bereikt.", total_tokens, max_iterations
 
-    async def _execute_tool_call(self, tool_call: ToolCall, available_tools: dict[str, Tool] | None = None) -> str:
-        """Voer een tool call uit met risk check."""
+    async def _execute_tool_call(
+        self,
+        tool_call: ToolCall,
+        available_tools: dict[str, Tool] | None = None,
+        role: str = "default",
+    ) -> str:
+        """Voer een tool call uit met risk check en command filtering."""
         tools = available_tools or self._tools
+
+        # Shell command filtering per rol
+        if tool_call.name == "shell_exec" and "command" in tool_call.arguments:
+            block_reason = self._check_shell_command(
+                tool_call.arguments["command"], role
+            )
+            if block_reason:
+                return block_reason
 
         # Extra check: blokkeer spawn tools
         if tool_call.name in BLOCKED_TOOLS:
@@ -299,7 +435,7 @@ class SubCortex:
             return f"GEBLOKKEERD: {', '.join(risk.reasons)}"
 
         # Valideer argumenten
-        arg_check = validate_tool_arguments(tool_call.arguments)
+        arg_check = validate_tool_arguments(tool_call.arguments, tool_name=tool_call.name)
         if arg_check.blocked or arg_check.warnings:
             logger.warning("Subagent tool argument waarschuwingen: {}", arg_check)
 
