@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sys
 import textwrap
 from datetime import datetime
 from typing import Any
@@ -524,27 +525,38 @@ class ServeFormatter:
     def stop_thinking(self) -> None:
         self.thinking.stop()
 
+    _STREAM_PREFIX = "  \033[2m│\033[0m  "
+
     def print_token(self, token: str) -> None:
-        """Print een streaming token binnen het task panel (╭─│╰─ structuur)."""
+        """Print een streaming token binnen het task panel (╭─│╰─ structuur).
+
+        Gebruikt uitsluitend raw print() (geen Rich console.print) om
+        buffering-conflicts tussen Rich en stdout te voorkomen.
+        """
         self.thinking.stop()
         if not self._streamed:
-            # Start streaming: toon separator binnen het panel
+            # Start streaming: lege │ regel als separator
+            sys.stdout.flush()
             if self._task_group_open:
-                self.console.print("  [dim]│[/dim]")
+                print("  \033[2m│\033[0m")  # Lege panel regel
             else:
                 print()
             self._streamed = True
             # Prefix voor eerste streaming regel
-            print("  \033[2m│\033[0m  ", end="", flush=True)
+            print(self._STREAM_PREFIX, end="", flush=True)
             self._stream_line_open = True
 
-        # Print token, handle line breaks met panel prefix
-        for ch in token:
-            if ch == "\n":
-                print()
-                print("  \033[2m│\033[0m  ", end="", flush=True)
-            else:
-                print(ch, end="", flush=True)
+        # Print token in een keer, vervang newlines door newline + prefix
+        if "\n" in token:
+            parts = token.split("\n")
+            for i, part in enumerate(parts):
+                if i > 0:
+                    print(f"\n{self._STREAM_PREFIX}", end="")
+                if part:
+                    print(part, end="")
+            sys.stdout.flush()
+        else:
+            print(token, end="", flush=True)
         self._stream_line_open = True
 
     def _end_stream_line(self) -> None:

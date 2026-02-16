@@ -273,14 +273,12 @@ class CLIConnectionAdapter(ConnectionAdapter):
         return bindings
 
     def _get_prompt(self) -> list[tuple[str, str]]:
-        """Prompt met border erboven — spinner boven de border, mode in footer."""
+        """Prompt zonder border — de ╭─ header geeft al visuele scheiding."""
         parts: list[tuple[str, str]] = []
-        # Spinner boven de border (als actief)
+        # Spinner boven de prompt (als actief)
         if self._formatter and self._formatter.thinking.is_active:
             parts.extend(self._formatter.thinking.get_toolbar_fragments())
             parts.append(("", "\n"))
-        parts.append(("#333333", "─" * 70))
-        parts.append(("", "\n"))
         parts.append(("#666666", " ❯ "))
         return parts
 
