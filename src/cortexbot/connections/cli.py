@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import select
 import sys
 import termios
@@ -48,8 +49,17 @@ def _listen_for_escape(stop_event: threading.Event) -> bool:
             # Poll stdin met korte timeout zodat we stop_event kunnen checken
             ready, _, _ = select.select([fd], [], [], 0.1)
             if ready:
-                ch = sys.stdin.read(1)
-                if ch == "\x1b":  # Escape
+                ch = os.read(fd, 1)
+                if ch == b"\x1b":
+                    # Check of dit een escape sequence is (arrow key etc.)
+                    seq_ready, _, _ = select.select([fd], [], [], 0.05)
+                    if seq_ready:
+                        # Escape sequence (bijv. \x1b[A) -- consumeer en negeer
+                        seq = os.read(fd, 1)
+                        if seq == b"[":
+                            os.read(fd, 1)  # Code byte (A/B/C/D)
+                        continue
+                    # Bare Escape (geen sequence volgde)
                     return True
         return False
     except (OSError, ValueError):
@@ -136,25 +146,31 @@ class ChoiceSelector:
         self._draw()
 
     def _read_key(self, fd: int) -> str:
-        """Lees een toets in cbreak mode en vertaal naar een actie-string."""
-        ch = sys.stdin.read(1)
-        if ch == "\x1b":
+        """Lees een toets in cbreak mode en vertaal naar een actie-string.
+
+        Gebruikt os.read() i.p.v. sys.stdin.read() om Python's interne
+        buffering te vermijden. sys.stdin.read(1) kan meerdere bytes van
+        de fd lezen en intern bufferen, waardoor select() op de fd geen
+        data meer ziet en escape sequences als bare Escape geïnterpreteerd worden.
+        """
+        ch = os.read(fd, 1)
+        if ch == b"\x1b":
             # Escape sequence: check of het een arrow key is
             ready, _, _ = select.select([fd], [], [], 0.05)
             if ready:
-                seq = sys.stdin.read(1)
-                if seq == "[":
-                    code = sys.stdin.read(1)
-                    if code == "A":
+                seq = os.read(fd, 1)
+                if seq == b"[":
+                    code = os.read(fd, 1)
+                    if code == b"A":
                         return "up"
-                    elif code == "B":
+                    elif code == b"B":
                         return "down"
                 # Geen bekende sequence, behandel als escape
             return "escape"
-        elif ch in ("\r", "\n"):
+        elif ch in (b"\r", b"\n"):
             return "enter"
-        elif ch in "12345":
-            return ch
+        elif ch in (b"1", b"2", b"3", b"4", b"5"):
+            return ch.decode()
         return ""
 
     def run_sync(self) -> int:
@@ -162,9 +178,17 @@ class ChoiceSelector:
         fd = sys.stdin.fileno()
         old_settings = termios.tcgetattr(fd)
         try:
-            sys.stdout.write(self._HIDE_CURSOR)
-            self._draw()
+            # Zet cbreak EERST zodat input niet gebufferd wordt
             tty.setcbreak(fd)
+            # Flush kernel input buffer (inclusief escape listener restanten)
+            termios.tcflush(fd, termios.TCIFLUSH)
+            # Drain eventuele resterende bytes in fd
+            while select.select([fd], [], [], 0)[0]:
+                os.read(fd, 1024)
+
+            sys.stdout.write(self._HIDE_CURSOR)
+            sys.stdout.flush()
+            self._draw()
 
             while True:
                 ready, _, _ = select.select([fd], [], [], 0.1)
@@ -420,12 +444,14 @@ class CLIConnectionAdapter(ConnectionAdapter):
         de terminal settings herstelt NADAT de ChoiceSelector cbreak mode heeft gezet.
         """
         stop_event.set()
-        # Wacht tot de escape listener thread echt klaar is (incl. terminal restore)
-        # Niet cancelen! Anders kan de thread's finally-block niet uitvoeren.
+        # Wacht tot de escape listener thread echt klaar is (incl. terminal restore).
+        # Thread's select timeout is 0.1s, dus 1.0s is ruim voldoende.
         try:
-            await asyncio.wait_for(asyncio.shield(escape_task), timeout=0.5)
+            await asyncio.wait_for(asyncio.shield(escape_task), timeout=1.0)
         except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
             pass
+        # Extra wachttijd zodat terminal settings volledig hersteld zijn
+        await asyncio.sleep(0.05)
 
     def _start_escape_listener(self) -> tuple[threading.Event, asyncio.Task]:
         """Start een nieuwe escape listener. Returns (stop_event, task)."""
@@ -564,13 +590,17 @@ class CLIConnectionAdapter(ConnectionAdapter):
                     continue
 
                 if response.metadata.get("ask_user") and response.correlation_id and choices:
+                    logger.debug("ask_user met choices ontvangen: {}", choices)
                     # Stop escape listener en wacht tot terminal hersteld is
                     await self._stop_escape_listener(stop_event, escape_task)
+                    # Laat terminal state settlen na escape listener cleanup
+                    await asyncio.sleep(0.05)
 
                     self._thinking_stop()
                     self._formatter.console.print()
                     self._formatter.console.print(response.content)
                     self._formatter.console.print()
+                    sys.stdout.flush()
                     try:
                         # Gebruik ChoiceSelector (zelfde als budget choices)
                         selector = ChoiceSelector(choices)
@@ -762,9 +792,36 @@ class CLIConnectionAdapter(ConnectionAdapter):
             self._formatter.stop_thinking()
 
     async def _handle_status_command(self) -> None:
-        self._formatter.console.print(
-            "[dim]Status niet beschikbaar (gebruik cortex status)[/dim]"
-        )
+        if not self._cortex:
+            self._formatter.console.print("[dim]Status niet beschikbaar[/dim]")
+            return
+
+        from rich.panel import Panel
+
+        # Hormonale staat
+        state = self._cortex.hormonal.get_state()
+        hormones = [
+            ("Dopamine", state.dopamine, "gemotiveerd" if state.dopamine > 0.6 else "vlak" if state.dopamine < 0.3 else "normaal"),
+            ("Serotonine", state.serotonine, "tevreden" if state.serotonine > 0.6 else "onrustig" if state.serotonine < 0.3 else "normaal"),
+            ("Noradrenaline", state.noradrenaline, "gefocust" if state.noradrenaline > 0.6 else "rustig" if state.noradrenaline < 0.3 else "normaal"),
+            ("Cortisol", state.cortisol, "gespannen" if state.cortisol > 0.5 else "ontspannen"),
+            ("Oxytocine", state.oxytocine, "verbonden" if state.oxytocine > 0.6 else "afstandelijk" if state.oxytocine < 0.3 else "normaal"),
+            ("Endorfine", state.endorfine, "euforisch" if state.endorfine > 0.4 else "rustig" if state.endorfine < 0.2 else "normaal"),
+        ]
+        lines: list[str] = []
+        for name, level, desc in hormones:
+            filled = int(level * 10)
+            bar = "[bold cyan]" + "\u2588" * filled + "[/bold cyan]" + "[dim]\u2591[/dim]" * (10 - filled)
+            lines.append(f"  {name:<14} {bar} {level:.2f}  [dim]({desc})[/dim]")
+        lines.append(f"\n  Stemming: [bold]{state.mood}[/bold]")
+
+        self._formatter.console.print()
+        self._formatter.console.print(Panel(
+            "\n".join(lines),
+            title="Hormonen",
+            border_style="blue",
+            padding=(0, 1),
+        ))
 
     async def _handle_memory_command(self) -> None:
         self._formatter.console.print(

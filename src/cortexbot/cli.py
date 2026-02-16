@@ -101,7 +101,7 @@ class ConnectionManager:
                 can_spawn_agents=agent_data.get("can_spawn_agents", []),
                 can_contact=agent_data.get("can_contact"),
                 max_iterations=agent_data.get("max_iterations", 25),
-                max_tokens_per_task=agent_data.get("max_tokens_per_task", 100_000),
+                max_tokens_per_task=agent_data.get("max_tokens_per_task", 0),
                 max_cost_per_task=float(agent_data.get("max_cost_per_task", 0.0)),
             )
 
@@ -207,7 +207,7 @@ class ConnectionManager:
                 can_spawn_agents=agent_data.get("can_spawn_agents", []),
                 can_contact=agent_data.get("can_contact"),
                 max_iterations=agent_data.get("max_iterations", 25),
-                max_tokens_per_task=agent_data.get("max_tokens_per_task", 100_000),
+                max_tokens_per_task=agent_data.get("max_tokens_per_task", 0),
                 max_cost_per_task=float(agent_data.get("max_cost_per_task", 0.0)),
             )
 
@@ -411,7 +411,7 @@ async def _setup_core(
     from cortexbot.tools.agents import ManageAgents
     from cortexbot.tools.contacts import ManageContacts
     from cortexbot.tools.filesystem import EditFile, ListDir, ReadFile, WriteFile
-    from cortexbot.tools.interaction import AskUser
+    from cortexbot.tools.interaction import AskUser, NotifyUser, RespondToUser
     from cortexbot.tools.registry import ToolRegistry
     from cortexbot.tools.search import GlobFind, GrepSearch
     from cortexbot.tools.shell import ShellExec
@@ -479,6 +479,13 @@ async def _setup_core(
     # AskUser tool
     ask_user = AskUser(bus)
     tools.register(ask_user)
+
+    # NotifyUser tool (tussentijdse berichten)
+    notify_user = NotifyUser(bus)
+    tools.register(notify_user)
+
+    # RespondToUser tool (eindantwoord signaal)
+    tools.register(RespondToUser())
 
     if restart_event is not None:
         from cortexbot.tools.server import CancelShutdown, RestartServer, ShutdownServer
@@ -842,10 +849,29 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
             max_wait_seconds=settings.debounce_max_wait_seconds,
         )
 
+        # Start hormonal heartbeat
+        def _hormonal_pulse_chat(pulse_nr: int, state: Any, impulses: list) -> None:
+            # Skip pulse output wanneer een task panel open is
+            # om te voorkomen dat async output het panel visueel breekt
+            if formatter._task_group_open:
+                return
+            mood = state.mood
+            levels = f"D={state.dopamine:.2f} S={state.serotonine:.2f} N={state.noradrenaline:.2f} C={state.cortisol:.2f} O={state.oxytocine:.2f} E={state.endorfine:.2f}"
+            impulse_str = f"  impulsen: {', '.join(i.name for i in impulses)}" if impulses else ""
+            voice = cortex.hormonal.get_inner_voice()
+            voice_str = f'  "{voice}"' if voice else ""
+            cortex._debug("Hormonal", f"pulse #{pulse_nr} {mood} | {levels}{impulse_str}{voice_str}")
+
+        cortex.hormonal.start_heartbeat(
+            interval=settings.hormonal_heartbeat_interval,
+            on_pulse=_hormonal_pulse_chat,
+        )
+
         dispatch_task = asyncio.create_task(bus.dispatch_inbound())
         try:
             await cli_adapter.run_repl()
         finally:
+            await cortex.hormonal.stop_heartbeat()
             dispatch_task.cancel()
 
     # Cleanup
@@ -1482,6 +1508,32 @@ async def _run_serve() -> None:
 
         _boot_log(f"Hypothalamus: {len(hypothalamus.purposes)} purposes")
 
+    # --- Hormonal Heartbeat ---
+    def _hormonal_impulse_handler(impulses: list) -> None:
+        names = ", ".join(i.name for i in impulses)
+        logger.info("Hormonal impulsen actief: {}", names)
+
+    def _hormonal_pulse_serve(pulse_nr: int, state: Any, impulses: list) -> None:
+        # Skip pulse output wanneer een task panel open is
+        if _serve_fmt._task_group_open:
+            return
+        ts = _dt.now().strftime("%H:%M:%S")
+        levels = f"D={state.dopamine:.2f} S={state.serotonine:.2f} N={state.noradrenaline:.2f} C={state.cortisol:.2f} O={state.oxytocine:.2f} E={state.endorfine:.2f}"
+        impulse_str = f"  impulsen: {', '.join(i.name for i in impulses)}" if impulses else ""
+        voice = cortex.hormonal.get_inner_voice()
+        voice_str = f'  "{voice}"' if voice else ""
+        console.print(
+            f"  [dim]{ts}  Hormonal  pulse #{pulse_nr} "
+            f"{state.mood} | {levels}{impulse_str}{voice_str}[/dim]"
+        )
+
+    cortex.hormonal.start_heartbeat(
+        interval=settings.hormonal_heartbeat_interval,
+        on_impulse=_hormonal_impulse_handler,
+        on_pulse=_hormonal_pulse_serve,
+    )
+    _boot_log(f"Hormonal heartbeat: elke {settings.hormonal_heartbeat_interval}s")
+
     # --- MemoWatcher (receptionist reminder systeem) ---
     memo_watcher = None
     # Zoek owner connectie voor notificaties (prefereer non-CLI)
@@ -1607,6 +1659,9 @@ async def _run_serve() -> None:
     cortex.on_thinking_tokens = _serve_fmt.thinking.add_tokens
     _serve_fmt.thinking._process_registry = process_registry
 
+    if settings.streaming:
+        cortex.on_token = _serve_fmt.print_token
+
     stdin_task = asyncio.create_task(
         _serve_stdin_loop(
             bus, cortex, main_agent, shutdown_event,
@@ -1683,6 +1738,7 @@ async def _run_serve() -> None:
             if extension_registry:
                 for ext_id in list(extension_registry._manifests):
                     await extension_registry.unload(ext_id)
+            await cortex.hormonal.stop_heartbeat()
             if hypothalamus:
                 console.print("[dim]  Purposes stoppen...[/dim]")
                 await hypothalamus.stop()
@@ -1873,7 +1929,7 @@ def agents() -> None:
         perm = profile.get("permission_level", "execute")
         spawn = profile.get("can_spawn_agents", [])
         max_iter = profile.get("max_iterations", 25)
-        max_tokens = profile.get("max_tokens_per_task", 100_000)
+        max_tokens = profile.get("max_tokens_per_task", 0)
         blocked = profile.get("blocked_tools", [])
         allowed = profile.get("allowed_tools")
 
@@ -2047,6 +2103,59 @@ def purpose_history(
             console.print()
 
     asyncio.run(_show_history())
+
+
+@app.command()
+def monitor(
+    interval: float = typer.Option(2.0, "--interval", "-i", help="Refresh interval in seconden"),
+) -> None:
+    """Live activity monitor -- toont een auto-refresh dashboard met alle subsystemen."""
+    _setup_logging()
+
+    async def _run_monitor() -> None:
+        from rich.live import Live
+        from rich.text import Text
+
+        from cortexbot.monitor import fetch_monitor_data, render_dashboard
+        from cortexbot.store.database import Database
+
+        db = Database(settings.db_path)
+        await db.connect()
+
+        header = Text.assemble(
+            ("  CORTEXBOT ACTIVITY MONITOR", "bold"),
+            ("  ", ""),
+            (f"(refresh elke {interval}s, Ctrl+C om te stoppen)", "dim"),
+        )
+
+        try:
+            with Live(
+                console=console,
+                refresh_per_second=1,
+                screen=True,
+            ) as live:
+                while True:
+                    data = await fetch_monitor_data(db)
+                    dashboard = render_dashboard(data, settings)
+
+                    from rich.table import Table
+                    full = Table.grid()
+                    full.add_column()
+                    full.add_row(header)
+                    full.add_row(Text(""))
+                    full.add_row(dashboard)
+
+                    live.update(full)
+                    await asyncio.sleep(interval)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            pass
+        finally:
+            await db.close()
+
+    try:
+        asyncio.run(_run_monitor())
+    except KeyboardInterrupt:
+        console.print("\n[dim]Monitor gestopt.[/dim]")
 
 
 @app.command(name="extensions-sign")

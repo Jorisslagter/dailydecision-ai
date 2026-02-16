@@ -43,7 +43,7 @@ class AgentProfile:
     can_spawn_agents: list[str] = field(default_factory=list)
     can_contact: list[str] | None = None  # None = alle agents, lijst = whitelist
     max_iterations: int = 25
-    max_tokens_per_task: int = 100_000
+    max_tokens_per_task: int = 0  # 0 = onbeperkt (daily cost budget is vangnet)
     max_cost_per_task: float = 0.0  # USD, 0 = gebruik globale instelling
 
 

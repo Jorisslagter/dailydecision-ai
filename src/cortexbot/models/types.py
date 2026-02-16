@@ -160,7 +160,7 @@ class BudgetState:
     # Token limieten (0 = uitgeschakeld)
     daily_limit: int = 500_000
     daily_used: int = 0
-    task_limit: int = 100_000
+    task_limit: int = 0
     task_used: int = 0
 
     # Monetaire limieten in USD (0.0 = uitgeschakeld)

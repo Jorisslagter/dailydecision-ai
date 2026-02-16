@@ -269,7 +269,7 @@ _MODULE_COLORS = MODULE_COLORS
 _VISIBLE_MODULES = frozenset({
     "Cortex", "Amygdala", "Tools", "Cerebellum", "Router", "LLM",
     "Strategies", "Skills", "Hippocampus", "Planner", "Mentions",
-    "SubCortex", "Healing",
+    "SubCortex", "Healing", "Hormonal",
 })
 
 
@@ -288,6 +288,7 @@ class ServeFormatter:
         self._task_group_open = False
         self._last_ts = ""
         self._streamed = False
+        self._stream_line_open = False  # True als er een streaming regel zonder newline openstaat
         self.debug_enabled = True
         self.thinking = ThinkingIndicator(
             prefix="  \033[2m│\033[0m ",
@@ -381,6 +382,8 @@ class ServeFormatter:
         if mod not in _VISIBLE_MODULES:
             return
 
+        self._end_stream_line()
+
         # Taak start wordt via on_task_start afgehandeld
         if mod == "Cortex" and msg.startswith("Taak ontvangen"):
             return
@@ -418,6 +421,7 @@ class ServeFormatter:
 
     def agent_context(self, name: str, trust: str, perm: str, model: str | None = None) -> None:
         """Toon agent context regel."""
+        self._end_stream_line()
         self.thinking.stop()
         ts = self._ts_col()
         parts = [name, trust, perm]
@@ -427,28 +431,39 @@ class ServeFormatter:
         prefix = "  [dim]│[/dim] " if self._task_group_open else "  "
         self.console.print(f"{prefix} {ts}  [bold cyan]{'Agent':>12}[/bold cyan]  [dim]{ctx}[/dim]")
 
+    def _render_closing(self, content: str) -> None:
+        """Render de ╰─ sluiting met (afgekapt) antwoord."""
+        if not self._task_group_open:
+            return
+        max_w = self.console.width - 6
+        if max_w < 40:
+            max_w = 40
+        lines = content.split("\n")
+        wrapped: list[str] = []
+        for line in lines:
+            if not line.strip():
+                wrapped.append("")
+            else:
+                wrapped.extend(textwrap.wrap(line, width=max_w) or [""])
+        if wrapped:
+            self.console.print(f"  [dim]╰─[/dim] {rich_escape(wrapped[0])}")
+            for wl in wrapped[1:]:
+                self.console.print(f"     {rich_escape(wl)}")
+        else:
+            self.console.print("  [dim]╰─[/dim]")
+        self._task_group_open = False
+
     def render_response(self, content: str) -> None:
         """Render antwoord binnen het task panel (╰─ sluiting)."""
+        self._end_stream_line()
         self.thinking.stop()
-        if self._task_group_open:
+        if self._streamed:
+            # Content is al gestreamd -- toon alsnog het antwoord in de sluiting
+            self._render_closing(content)
+            self._streamed = False
+        elif self._task_group_open:
             self.console.print("  [dim]│[/dim]")
-            max_w = self.console.width - 6
-            if max_w < 40:
-                max_w = 40
-            lines = content.split("\n")
-            wrapped: list[str] = []
-            for line in lines:
-                if not line.strip():
-                    wrapped.append("")
-                else:
-                    wrapped.extend(textwrap.wrap(line, width=max_w) or [""])
-            if wrapped:
-                self.console.print(f"  [dim]╰─[/dim] {rich_escape(wrapped[0])}")
-                for wl in wrapped[1:]:
-                    self.console.print(f"     {rich_escape(wl)}")
-            else:
-                self.console.print("  [dim]╰─[/dim]")
-            self._task_group_open = False
+            self._render_closing(content)
         else:
             self.console.print(f"\n[bold]cortex>[/bold] {rich_escape(content)}\n")
 
@@ -458,7 +473,9 @@ class ServeFormatter:
         content = redact_text(message.content)
 
         if message.success and self._streamed:
-            print()
+            # Sluit streaming af: toon antwoord in de ╰─ sluiting
+            self._end_stream_line()
+            self._render_closing(content)
         elif message.success:
             if self._task_group_open:
                 self.render_response(content)
@@ -467,7 +484,8 @@ class ServeFormatter:
                 self.console.print(Markdown(content))
         else:
             if self._streamed:
-                print()
+                self._end_stream_line()
+                self._render_closing(content)
             self.console.print()
             self.console.print(Panel(content, title="Fout", border_style="red"))
 
@@ -507,12 +525,33 @@ class ServeFormatter:
         self.thinking.stop()
 
     def print_token(self, token: str) -> None:
-        """Print een streaming token direct naar de terminal."""
+        """Print een streaming token binnen het task panel (╭─│╰─ structuur)."""
         self.thinking.stop()
         if not self._streamed:
-            self.console.print()
+            # Start streaming: toon separator binnen het panel
+            if self._task_group_open:
+                self.console.print("  [dim]│[/dim]")
+            else:
+                print()
             self._streamed = True
-        print(token, end="", flush=True)
+            # Prefix voor eerste streaming regel
+            print("  \033[2m│\033[0m  ", end="", flush=True)
+            self._stream_line_open = True
+
+        # Print token, handle line breaks met panel prefix
+        for ch in token:
+            if ch == "\n":
+                print()
+                print("  \033[2m│\033[0m  ", end="", flush=True)
+            else:
+                print(ch, end="", flush=True)
+        self._stream_line_open = True
+
+    def _end_stream_line(self) -> None:
+        """Sluit een actieve streaming regel af met een newline als nodig."""
+        if self._stream_line_open:
+            print(flush=True)  # Sluit de huidige streaming regel af
+            self._stream_line_open = False
 
     def print_notification(self, message: OutboundMessage) -> None:
         """Toon een achtergrondnotificatie subtiel."""
@@ -523,6 +562,7 @@ class ServeFormatter:
 
     def tool_display(self, tool_name: str, arguments: dict, result: str) -> None:
         """Render een tool call als gestructureerde visuele output."""
+        self._end_stream_line()
         self.thinking.stop()
         self._tool_display.render(tool_name, arguments, result, self._task_group_open)
 
@@ -657,9 +697,13 @@ class ToolDisplayRenderer:
         self.console.print(f"{hp} {' ' * pad}[{color}]{label}[/{color}]  {rich_escape(detail)}")
 
     def _detail_line(self, content: str, in_tg: bool) -> None:
-        """Print een detail-regel (diff, preview) met juiste indentatie."""
+        """Print een detail-regel (diff, preview) met juiste indentatie.
+
+        Content mag Rich markup bevatten -- callers escapen user-provided
+        tekst zelf via rich_escape() voordat ze Rich tags toevoegen.
+        """
         dp = self._detail_prefix(in_tg)
-        self.console.print(f"{dp} {'':>12}  {rich_escape(content)}")
+        self.console.print(f"{dp} {'':>12}  {content}")
 
     def _render_edit(self, args: dict, result: str, in_tg: bool) -> None:
         raw_path = args.get("path", args.get("file_path", "?"))

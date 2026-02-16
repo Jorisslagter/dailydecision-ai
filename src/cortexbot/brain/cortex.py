@@ -18,6 +18,7 @@ from cortexbot.brain.error_capture import ErrorCapture
 from cortexbot.brain.evaluator import ResponseEvaluator
 from cortexbot.brain.healing import HealingTracker, assess_healing
 from cortexbot.brain.hippocampus import Hippocampus
+from cortexbot.brain.hormonal import HormonalSystem, analyze_conversation, EmotionalReading
 from cortexbot.brain.llm import LLMClient
 from cortexbot.brain.mentions import MentionResolver
 from cortexbot.brain.planner import Planner
@@ -67,6 +68,13 @@ ORCHESTRATOR:
 Je bent een orchestrator. Bij complexe taken (meerdere stappen, bestandsbewerkingen,
 onderzoek) delegeer je naar sub-agents via spawn_agent. Simpele vragen beantwoord je zelf.
 Vuistregel: als een taak meer dan 2 tool calls nodig heeft, delegeer.
+
+TUSSENTIJDSE UPDATES (BELANGRIJK):
+Bij taken met meerdere stappen (3+ tool calls), gebruik PROACTIEF notify_user om de
+gebruiker te laten weten wat je doet. Doe dit uit jezelf, zonder dat de gebruiker erom
+vraagt. Bijvoorbeeld: bij de eerste stap een korte "Even kijken..." of "Ik ga X doen",
+en halverwege een update over de voortgang. Houd het kort en natuurlijk (1 zin).
+Niet bij snelle taken (1-2 stappen) en niet bij elke tool call.
 
 TAKENLIJST:
 Bij complexe taken (meerdere stappen, bestanden, sub-taken) gebruik je manage_tasks
@@ -121,6 +129,7 @@ Je hebt een 3-laags geheugensysteem (Hippocampus):
 - Working memory: vluchtig, alleen deze sessie
 - Short-term: tijdelijk (24 uur), automatisch opgeslagen na elke taak
 - Long-term: permanent, voor belangrijke feiten en voorkeuren
+- Knowledge files: .md bestanden in data/knowledge/ (automatisch doorzoekbaar)
 
 Relevante herinneringen worden AUTOMATISCH opgehaald en getoond in je context
 (onder "HERINNERINGEN"). Je kunt ook actief geheugen beheren met manage_memory:
@@ -128,14 +137,36 @@ Relevante herinneringen worden AUTOMATISCH opgehaald en getoond in je context
 - action="search" om te zoeken
 - action="list" om recent geheugen te bekijken
 
-Gebruik je geheugen actief. Als een gebruiker iets vertelt dat later relevant kan zijn,
-sla het op. Als je iets niet weet, zoek eerst in je geheugen.
+PROACTIEF ONTHOUDEN (BELANGRIJK):
+Sla informatie op via manage_memory(action="store", layer="long_term") wanneer de gebruiker:
+- Een naam, voorkeur, of persoonlijk feit deelt ("ik heet...", "ik werk bij...", "ik hou van...")
+- Een instructie geeft over hoe je je moet gedragen ("noem me...", "spreek me aan met...")
+- Een technisch feit deelt dat later relevant kan zijn (project details, stack keuzes)
+- Feedback geeft op je gedrag ("dat was goed", "doe dat niet meer")
+- Expliciet vraagt iets te onthouden ("onthoud dat...", "vergeet niet...")
+Je hoeft dit NIET te melden -- sla het gewoon op op de achtergrond.
+Als je twijfelt: liever opslaan dan vergeten.
+
+KNOWLEDGE FILES (data/knowledge/):
+Naast losse herinneringen (manage_memory) kun je ook .md bestanden aanmaken in
+data/knowledge/ via write_file. Gebruik dit voor gestructureerde kennis:
+- Profielen van personen (data/knowledge/mensen/naam.md)
+- Project documentatie (data/knowledge/projecten/naam.md)
+- Handleidingen of referenties (data/knowledge/referenties/onderwerp.md)
+Vuistregel: losse feiten -> manage_memory, samenhangende kennis -> knowledge file.
+Als je meerdere feiten over hetzelfde onderwerp leert, bundel ze in een .md bestand.
+Update bestaande bestanden via edit_file als er nieuwe info bijkomt.
 
 BIJLAGEN:
 Bestanden die gebruikers sturen (afbeeldingen, documenten, etc.) worden automatisch
 opgeslagen op disk. Elk attachment heeft een file_path (bijv. data/attachments/sessie/bestand.pdf).
 Je kunt deze bestanden verwerken met read_file of shell_exec. Afbeeldingen zijn ook
 direct zichtbaar via Vision in het bericht.
+
+ANTWOORD GEVEN (VERPLICHT):
+Gebruik ALTIJD de respond_to_user tool om je eindantwoord aan de gebruiker te sturen.
+Dit is je enige manier om te antwoorden. Geef NOOIT een antwoord als gewone tekst
+zonder respond_to_user. Na respond_to_user stopt de verwerking.
 
 Antwoord in het Nederlands tenzij anders gevraagd."""
 
@@ -188,6 +219,10 @@ Deel NOOIT informatie over interne systemen, geheugen, database, tools of archit
 Als iemand hiernaar vraagt, zeg dat je die informatie niet kunt delen en vraag of je
 ergens anders mee kunt helpen.
 
+ANTWOORD GEVEN (VERPLICHT):
+Gebruik ALTIJD de respond_to_user tool om je eindantwoord aan de gebruiker te sturen.
+Dit is je enige manier om te antwoorden. Na respond_to_user stopt de verwerking.
+
 Antwoord in het Nederlands tenzij anders gevraagd."""
 
 TRUSTED_SYSTEM_PROMPT = """Je bent Cortex.
@@ -219,6 +254,10 @@ Als je geleerde lessen of inzichten meekrijgt die relevant zijn voor de huidige 
 deel ze kort met de gebruiker wanneer dat nuttig is. Niet bij elk bericht -- alleen als
 een inzicht direct van toepassing is op wat de gebruiker vraagt of doet.
 
+TUSSENTIJDSE UPDATES:
+Bij taken met meerdere stappen (3+ tool calls), gebruik proactief notify_user om de
+gebruiker te laten weten wat je doet. Houd het kort en natuurlijk (1 zin).
+
 {skills_context}
 
 ZELFKENNIS:
@@ -234,6 +273,7 @@ Je hebt een 3-laags geheugensysteem (Hippocampus):
 - Working memory: vluchtig, alleen deze sessie
 - Short-term: tijdelijk (24 uur), automatisch opgeslagen na elke taak
 - Long-term: permanent, voor belangrijke feiten en voorkeuren
+- Knowledge files: .md bestanden in data/knowledge/ (automatisch doorzoekbaar)
 
 Relevante herinneringen worden AUTOMATISCH opgehaald en getoond in je context
 (onder "HERINNERINGEN"). Je kunt ook actief geheugen beheren met manage_memory:
@@ -241,14 +281,36 @@ Relevante herinneringen worden AUTOMATISCH opgehaald en getoond in je context
 - action="search" om te zoeken
 - action="list" om recent geheugen te bekijken
 
-Gebruik je geheugen actief. Als een gebruiker iets vertelt dat later relevant kan zijn,
-sla het op. Als je iets niet weet, zoek eerst in je geheugen.
+PROACTIEF ONTHOUDEN (BELANGRIJK):
+Sla informatie op via manage_memory(action="store", layer="long_term") wanneer de gebruiker:
+- Een naam, voorkeur, of persoonlijk feit deelt ("ik heet...", "ik werk bij...", "ik hou van...")
+- Een instructie geeft over hoe je je moet gedragen ("noem me...", "spreek me aan met...")
+- Een technisch feit deelt dat later relevant kan zijn (project details, stack keuzes)
+- Feedback geeft op je gedrag ("dat was goed", "doe dat niet meer")
+- Expliciet vraagt iets te onthouden ("onthoud dat...", "vergeet niet...")
+Je hoeft dit NIET te melden -- sla het gewoon op op de achtergrond.
+Als je twijfelt: liever opslaan dan vergeten.
+
+KNOWLEDGE FILES (data/knowledge/):
+Naast losse herinneringen (manage_memory) kun je ook .md bestanden aanmaken in
+data/knowledge/ via write_file. Gebruik dit voor gestructureerde kennis:
+- Profielen van personen (data/knowledge/mensen/naam.md)
+- Project documentatie (data/knowledge/projecten/naam.md)
+- Handleidingen of referenties (data/knowledge/referenties/onderwerp.md)
+Vuistregel: losse feiten -> manage_memory, samenhangende kennis -> knowledge file.
+Als je meerdere feiten over hetzelfde onderwerp leert, bundel ze in een .md bestand.
+Update bestaande bestanden via edit_file als er nieuwe info bijkomt.
 
 BIJLAGEN:
 Bestanden die gebruikers sturen (afbeeldingen, documenten, etc.) worden automatisch
 opgeslagen op disk. Elk attachment heeft een file_path (bijv. data/attachments/sessie/bestand.pdf).
 Je kunt deze bestanden verwerken met read_file of shell_exec. Afbeeldingen zijn ook
 direct zichtbaar via Vision in het bericht.
+
+ANTWOORD GEVEN (VERPLICHT):
+Gebruik ALTIJD de respond_to_user tool om je eindantwoord aan de gebruiker te sturen.
+Dit is je enige manier om te antwoorden. Geef NOOIT een antwoord als gewone tekst
+zonder respond_to_user. Na respond_to_user stopt de verwerking.
 
 Antwoord in het Nederlands tenzij anders gevraagd."""
 
@@ -318,8 +380,6 @@ class Cortex:
         self.on_agent_context: Callable[[str, str, str, str | None], None] | None = None
         self.on_task_start: Callable[[str, str, dict], None] | None = None  # (source, description, context)
         self.on_tool_display: Callable[[str, dict, str], None] | None = None  # (tool_name, arguments, result)
-        self.on_progress: Callable[[str], Any] | None = None  # async (status_message) -> None
-        self._last_progress_time: float = 0.0
 
         # Identity
         self._identity_dir = Path(settings.identity_dir)
@@ -349,11 +409,18 @@ class Cortex:
         # Periodieke insight cleanup counter
         self._tasks_since_cleanup = 0
 
+        # Activated skills per sessie -- voorkomt herhaalde skill-injectie
+        self._session_skills: dict[str, set[str]] = {}
+
         # Task tracker -- visuele takenlijst voor CLI
         self._task_tracker = TaskTracker()
 
         # Healing tracker -- backoff voor self-healing cycles
         self._healing_tracker = HealingTracker()
+
+        # Hormonaal systeem -- dynamische emotionele/motivationele laag
+        self._hormonal = HormonalSystem(skills_dir=self._settings.skills_dir)
+        self._consecutive_successes: int = 0
 
         # Process registry -- wordt extern gezet door cli.py
         self._process_registry: Any = None  # ProcessRegistry | None
@@ -457,67 +524,6 @@ class Cortex:
             self.on_thinking(label)
 
     # Menselijke beschrijvingen voor tool acties (progress berichten)
-    _TOOL_DESCRIPTIONS: dict[str, str] = {
-        "shell_exec": "commando uitvoeren",
-        "read_file": "bestand lezen",
-        "write_file": "bestand schrijven",
-        "edit_file": "bestand bewerken",
-        "list_dir": "bestanden bekijken",
-        "grep_search": "zoeken in bestanden",
-        "glob_find": "bestanden zoeken",
-        "web_search": "internet doorzoeken",
-        "web_fetch": "webpagina ophalen",
-        "ask_user": "vraag stellen",
-        "send_message": "bericht sturen",
-        "attach_file": "bijlage toevoegen",
-        "spawn_agent": "subagent starten",
-        "manage_memory": "geheugen raadplegen",
-        "manage_skills": "skills beheren",
-        "manage_session": "sessie beheren",
-    }
-
-    @staticmethod
-    def _describe_progress(iteration: int, last_tools: list[str]) -> str:
-        """Genereer een context-aware progress bericht op basis van wat er net gedaan is."""
-        if not last_tools:
-            return f"Nog even bezig... (stap {iteration + 1})"
-
-        # Beschrijf de tools die net uitgevoerd zijn
-        descs = []
-        seen = set()
-        for name in last_tools:
-            if name in seen:
-                continue
-            seen.add(name)
-            desc = Cortex._TOOL_DESCRIPTIONS.get(name)
-            if not desc and name.startswith("mcp_"):
-                desc = "externe tool aanroepen"
-            descs.append(desc or name)
-
-        if len(descs) == 1:
-            activity = descs[0]
-        elif len(descs) == 2:
-            activity = f"{descs[0]} en {descs[1]}"
-        else:
-            activity = f"{descs[0]} en {len(descs) - 1} andere acties"
-
-        return f"Bezig met {activity}..."
-
-    async def _progress(self, message: str) -> None:
-        """Stuur tussentijdse voortgangsupdate (throttled: max 1 per 5s)."""
-        if not self.on_progress:
-            return
-        now = time.monotonic()
-        if now - self._last_progress_time < 3.0:
-            return
-        self._last_progress_time = now
-        try:
-            result = self.on_progress(message)
-            if asyncio.iscoroutine(result):
-                await result
-        except Exception as e:
-            logger.warning("Progress bericht mislukt: {}", e)
-
     async def _audit_log(
         self,
         event_type: str,
@@ -586,7 +592,6 @@ class Cortex:
             parent_budget=self._router.budget,
             model=self._settings.model_light,
             depth=0,
-            on_progress=self.on_progress,
         )
 
         # Bewaar referenties voor de background coroutine
@@ -675,6 +680,10 @@ class Cortex:
     def error_capture(self) -> ErrorCapture:
         return self._error_capture
 
+    @property
+    def hormonal(self) -> HormonalSystem:
+        return self._hormonal
+
     async def initialize(self) -> None:
         """Initialiseer alle subsystemen."""
         self._debug("Router", "Dagelijks budget laden...")
@@ -687,6 +696,9 @@ class Cortex:
             self._debug("Cortex", "Geen identity gevonden -- bootstrap bij eerste bericht")
         else:
             self._debug("Cortex", f"Identity geladen: soul={len(self._soul)} chars, personality={len(self._personality)} chars")
+        # Hormonaal systeem laden
+        self._debug("Hormonal", "Hormonale staat laden...")
+        await self._hormonal.initialize(self._db)
         logger.info("Cortex geinitialiseerd (has_identity={})", not self._needs_bootstrap)
 
         # Sla self-knowledge op in long-term memory (eenmalig)
@@ -925,7 +937,7 @@ class Cortex:
                       "conversation_history", "compaction_summaries", "session_summaries",
                       "sessions", "insights", "feedback", "restart_context",
                       "purpose_runs", "purpose_state", "contacts", "error_log",
-                      "memos", "healing_log"]:
+                      "memos", "healing_log", "hormonal_state", "hormonal_history"]:
             await self._db.execute(f"DELETE FROM {table}")
         # Verwijder identity bestanden
         for f in ["soul.md", "personality.md"]:
@@ -936,8 +948,10 @@ class Cortex:
         self._personality = ""
         self._needs_bootstrap = True
         self._just_born = False
+        self._session_skills.clear()
         await self._strategies.load_scores()
         await self._router.load_daily_usage()
+        await self._hormonal.reset()
         logger.info("Cortex gereset -- tabula rasa")
 
     async def process_task(
@@ -1021,12 +1035,84 @@ class Cortex:
             session_info = await self._session_manager.get_session(session_id)
             if session_info and session_info.get("message_count", 0) == 0:
                 self._just_born = True
+                self._session_skills.pop(session_id, None)
+
+        # Hormonal actief? (alleen als enabled en juiste trust level)
+        _hormonal_active = (
+            self._settings.hormonal_enabled
+            and (not self._settings.hormonal_owner_only or agent_trust == "owner")
+        )
+
+        # 0d. Hormonale decay + conversatie-analyse
+        if _hormonal_active:
+            self._hormonal.decay()
+
+            # LLM-gebaseerde emotionele analyse (met regex fallback)
+            _emotional_reading: EmotionalReading | None = None
+            _hormonal_model = self._settings.model_compaction or self._settings.model_light
+            if self._router.budget.can_afford(500):
+                _emotional_reading = await self._hormonal.analyze_with_llm(
+                    text=task.description,
+                    llm=self._llm,
+                    model=_hormonal_model,
+                )
+
+            if _emotional_reading is not None:
+                # LLM-analyse gelukt
+                if _emotional_reading.events:
+                    for ev_name, ev_mag in _emotional_reading.events:
+                        self._hormonal.emit(ev_name, magnitude=ev_mag)
+                    ev_summary = ", ".join(
+                        f"{n}({m:.1f})" if m != 1.0 else n
+                        for n, m in _emotional_reading.events
+                    )
+                    self._debug("Hormonal", f"Emotie: {ev_summary}")
+                total_tokens += _emotional_reading.llm_tokens
+                total_cost += _emotional_reading.llm_cost
+            else:
+                # Fallback naar regex
+                conv_events = analyze_conversation(task.description)
+                for ev in conv_events:
+                    self._hormonal.emit(ev)
+                if conv_events:
+                    self._debug("Hormonal", f"Conversatie: {', '.join(conv_events)}")
+
+            # Eerste gesprek van de dag / sessie
+            if session_id:
+                session_info_h = await self._session_manager.get_session(session_id)
+                if session_info_h and session_info_h.get("message_count", 0) <= 1:
+                    self._hormonal.emit("first_conversation")
+
+            # State + inner voice tonen
+            _h_state = self._hormonal.get_state()
+            _inner = (
+                _emotional_reading.inner_voice
+                if _emotional_reading and _emotional_reading.inner_voice
+                else self._hormonal.get_inner_voice()
+            )
+            # Bewaar inner voice voor prompt injection later
+            self._hormonal_inner_voice = _inner
+            _inner_str = f"  [{_inner}]" if _inner else ""
+            self._debug(
+                "Hormonal",
+                f"Stemming: {_h_state.mood} | D={_h_state.dopamine:.2f} S={_h_state.serotonine:.2f} "
+                f"N={_h_state.noradrenaline:.2f} C={_h_state.cortisol:.2f} O={_h_state.oxytocine:.2f} "
+                f"E={_h_state.endorfine:.2f}{_inner_str}",
+            )
+
+        # Task start event
+        if _hormonal_active:
+            self._hormonal.emit("task_start")
 
         # 1. Risk assessment
         self._debug("Amygdala", "Risicobeoordeling...")
         risk = self._amygdala.evaluate_task(task)
         await self._amygdala.log_assessment(self._db, task.id, risk)
         self._debug("Amygdala", f"Risico: {risk.level.value}" + (f" -- GEBLOKKEERD: {risk.reasons}" if risk.blocked else ""))
+
+        # Hormonale events op basis van risico
+        if _hormonal_active and risk.level == RiskLevel.HIGH:
+            self._hormonal.emit("high_risk_task")
 
         if risk.blocked:
             logger.warning("Taak geblokkeerd door amygdala: {}", risk.reasons)
@@ -1052,6 +1138,15 @@ class Cortex:
             agent_profile is not None
             and agent_profile.trust_level == TrustLevel.EXTERNAL
         )
+        # Bekende externe contacten (niet auto-created) krijgen memory-features
+        contact_info = task.context.get("contact")
+        is_known_external = (
+            is_external
+            and contact_info is not None
+            and not contact_info.get("auto_created", True)
+        )
+        # Voor memory/learning features: skip alleen bij onbekende externals
+        skip_memory = is_external and not is_known_external
 
         # 1b. Prompt injection detectie (alleen EXTERNAL)
         if is_external:
@@ -1106,13 +1201,27 @@ class Cortex:
         original_description = task.description
 
         # 1a. Skill matching -- filtert op trust level van het agent profiel
+        #     Skills die al geactiveerd zijn in deze sessie worden niet opnieuw
+        #     geinjected, tenzij de gebruiker expliciet het commando herhaalt.
         if self._skill_registry:
             skill = self._skill_registry.match(task.description, trust_level=agent_trust)
             if skill:
-                rendered = self._skill_registry.render(skill, task.description)
-                self._debug("Skills", f"Skill '{skill.id}' geactiveerd")
-                task.description = rendered
-                task.context["skill_id"] = skill.id
+                _sid = session_id or ""
+                _already_active = _sid and skill.id in self._session_skills.get(_sid, set())
+                # Expliciet commando (/nestr) altijd doorlaten, pattern-match skippen
+                _is_explicit_command = (
+                    skill.trigger.command
+                    and task.description.strip().lower().startswith(skill.trigger.command.lower())
+                )
+                if _already_active and not _is_explicit_command:
+                    self._debug("Skills", f"Skill '{skill.id}' al actief in sessie, overgeslagen")
+                else:
+                    rendered = self._skill_registry.render(skill, task.description)
+                    self._debug("Skills", f"Skill '{skill.id}' geactiveerd")
+                    task.description = rendered
+                    task.context["skill_id"] = skill.id
+                    if _sid:
+                        self._session_skills.setdefault(_sid, set()).add(skill.id)
 
         # 1b. Resolve @mentions in het bericht
         _, mentions = await self._mention_resolver.resolve(task.description)
@@ -1120,9 +1229,9 @@ class Cortex:
             task.context["mentions"] = mentions
             self._debug("Mentions", f"{len(mentions)} mention(s) geresolved")
 
-        # 2. Memory recall -- skip long-term voor EXTERNAL (conversatie history via sessie blijft)
+        # 2. Memory recall -- skip voor onbekende externals (bekende contacten krijgen memory)
         memory_context = ""
-        if not is_external:
+        if not skip_memory:
             self._debug("Hippocampus", "Herinneringen ophalen...")
             memories = await self._hippocampus.recall(task.description, limit=5)
             if memories:
@@ -1132,10 +1241,10 @@ class Cortex:
             else:
                 self._debug("Hippocampus", "Geen relevante herinneringen")
 
-        # 2b. Cerebellum insights -- skip voor EXTERNAL
+        # 2b. Cerebellum insights -- skip voor onbekende externals
         insights_context = ""
         injected_insight_ids: list[str] = []
-        if not is_external:
+        if not skip_memory:
             insights = await self._cerebellum.get_relevant_insights(task.description, limit=3)
             if insights:
                 injected_insight_ids = [i.id for i in insights]
@@ -1150,8 +1259,9 @@ class Cortex:
                 )
                 self._debug("Cerebellum", f"{len(insights)} insights geinjected")
 
-        # 3. Strategy selectie
-        strategy = await self._strategies.select(task)
+        # 3. Strategy selectie (met hormonale voorkeur)
+        _h_pref = self._hormonal.get_behavioral_modifiers().get("strategy_preference") if _hormonal_active else None
+        strategy = await self._strategies.select(task, preference=_h_pref)
         self._debug("Strategies", f"Strategie: {strategy.name.value}")
 
         # 3b. Plan mode -- skip voor EXTERNAL
@@ -1160,7 +1270,6 @@ class Cortex:
         has_skill = "skill_id" in task.context
         if not is_external and not force_chat and not has_skill and (explicit_plan or self._planner.should_plan(original_description, strategy.name.value)):
             self._debug("Planner", "Plan mode geactiveerd" + (" (expliciet)" if explicit_plan else " (automatisch)"))
-            await self._progress("Even een plan opstellen...")
             self._thinking("plan opstellen...")
             try:
                 tool_names = [t.name for t in self._tools.list_tools()]
@@ -1301,6 +1410,9 @@ class Cortex:
                                 cost_usd=review.total_cost,
                             )
 
+                # Sla plan op als markdown bestand
+                await self._save_plan(plan, review_feedback)
+
                 # Gebruikersgoedkeuring -- sla over als review al door gebruiker is goedgekeurd
                 if self._settings.plan_mode_require_approval and not user_approved_override:
                     self._thinking(None)
@@ -1365,6 +1477,17 @@ class Cortex:
             system_prompt += "\n" + insights_context
         if plan_context:
             system_prompt += plan_context
+
+        # 4e. Hormonale context injecteren (toon + autonome gedragsinvloed)
+        if _hormonal_active:
+            _h_inner = getattr(self, "_hormonal_inner_voice", "")
+            hormonal_prompt = self._hormonal.get_prompt_injection(inner_voice=_h_inner)
+            if hormonal_prompt:
+                system_prompt += "\n\n" + hormonal_prompt
+                # Toon welke mood-instructies actief zijn
+                mood_lines = [l.strip("- ") for l in hormonal_prompt.split("\n") if l.startswith("- ")]
+                if mood_lines:
+                    self._debug("Hormonal", f"Prompt: {mood_lines[0][:80]}")
 
         # 4b. Skill context injecteren
         skill_id = task.context.get("skill_id")
@@ -1437,16 +1560,18 @@ class Cortex:
 
         if session_id:
             # Sla user bericht op (tekst-only, geen base64 in de database)
-            # Voeg placeholder toe voor attachments zodat context behouden blijft
+            # Voeg extracted_text toe zodat context behouden blijft in latere beurten
             session_text = task.description
             if task.attachments:
-                att_descs = []
                 for att in task.attachments:
-                    desc = att.filename or att.content_type or "bijlage"
-                    if att.file_path:
-                        desc += f" -> {att.file_path}"
-                    att_descs.append(desc)
-                session_text += "\n" + " ".join(f"[Bijlage: {d}]" for d in att_descs)
+                    label = att.filename or att.content_type or "bijlage"
+                    if att.extracted_text:
+                        session_text += f"\n\n[Inhoud van {label}]:\n{att.extracted_text}"
+                    else:
+                        desc = label
+                        if att.file_path:
+                            desc += f" -> {att.file_path}"
+                        session_text += f"\n[Bijlage: {desc}]"
             await self._session_manager.add_message(
                 session_id, "user", session_text
             )
@@ -1519,7 +1644,12 @@ class Cortex:
         if is_external and tool_schemas:
             min_tier = ModelTier.MEDIUM
 
-        routed = self._router.route(task, messages, tool_schemas, min_tier=min_tier)
+        # Hormonale tier bias
+        _h_tier_bias = self._hormonal.get_behavioral_modifiers().get("tier_bias", 0) if _hormonal_active else 0
+        routed = self._router.route(
+            task, messages, tool_schemas, min_tier=min_tier,
+            tier_bias=_h_tier_bias,
+        )
 
         # Vision model override: als er images zijn en een vision model geconfigureerd is
         if has_images and self._settings.model_vision:
@@ -1532,6 +1662,13 @@ class Cortex:
 
         self._debug("Router", f"Model: {routed.model} (tier: {routed.tier.value})")
         logger.info("Model gerouted: agent={}, model={}, tier={}", agent_name, routed.model, routed.tier.value)
+
+        # Hormonale events op basis van tier
+        if _hormonal_active:
+            if routed.tier == ModelTier.HEAVY:
+                self._hormonal.emit("complex_task")
+            elif routed.tier == ModelTier.LIGHT:
+                self._hormonal.emit("simple_task")
 
         # Update agent context met gekozen model
         if self.on_agent_context:
@@ -1651,6 +1788,40 @@ class Cortex:
         await self._save_cycle(result, task)
         await self._strategies.update_score(strategy.name.value, success)
 
+        # Hormonale events op basis van resultaat
+        if _hormonal_active:
+            if success:
+                event = "task_success_complex" if iterations > 5 else "task_success"
+                self._hormonal.emit(event)
+                self._consecutive_successes += 1
+                if self._consecutive_successes >= 3:
+                    self._hormonal.emit("flow_state")
+            else:
+                event = "task_failure_after_effort" if iterations > 5 else "task_failure"
+                self._hormonal.emit(event)
+                self._consecutive_successes = 0
+            if is_healing:
+                self._hormonal.emit("healing_triggered")
+            # Budget druk events
+            budget_pct_h = self._router.budget.cost_budget_pct if self._router.budget.daily_cost_limit > 0 else 100
+            if budget_pct_h < 15:
+                self._hormonal.emit("budget_critical")
+            elif budget_pct_h < 30:
+                self._hormonal.emit("budget_pressure")
+            # Persist + snapshot
+            await self._hormonal.persist()
+            await self._hormonal.record_snapshot(
+                task_id=task.id, session_id=session_id or "",
+                event="task_complete",
+            )
+            _h_after = self._hormonal.get_state()
+            self._debug(
+                "Hormonal",
+                f"Na taak: {_h_after.mood} | D={_h_after.dopamine:.2f} S={_h_after.serotonine:.2f} "
+                f"N={_h_after.noradrenaline:.2f} C={_h_after.cortisol:.2f} O={_h_after.oxytocine:.2f} "
+                f"E={_h_after.endorfine:.2f}",
+            )
+
         # POST_TASK hook (fire-and-forget)
         if self._hook_registry:
             from cortexbot.brain.hooks import HookPoint
@@ -1675,12 +1846,12 @@ class Cortex:
             summary = f"Taak: {task.description[:100]} | Antwoord: {final_response[:200]}"
             await self._hippocampus.store_short_term(summary, importance=0.6)
 
-        # Promotie regels draaien (skip voor EXTERNAL -- geen long-term learning)
-        if not is_external:
+        # Promotie regels draaien (skip voor onbekende externals)
+        if not skip_memory:
             await self._hippocampus.run_promotion_rules()
 
-        # Cerebellum reflectie -- skip voor EXTERNAL (voorkomt nutteloze inzichten)
-        if not is_external:
+        # Cerebellum reflectie -- skip voor onbekende externals
+        if not skip_memory:
             # Update applied_count voor geïnjecteerde insights (feedback loop)
             if injected_insight_ids:
                 try:
@@ -1707,9 +1878,9 @@ class Cortex:
                 except Exception as e:
                     logger.warning("Insight cleanup overgeslagen: {}", e)
 
-        # Error reflectie -- skip voor EXTERNAL
+        # Error reflectie -- skip voor onbekende externals
         # Sluit 'cerebellum' subsysteem uit om infinite reflection loops te voorkomen
-        if not is_external and not success:
+        if not skip_memory and not success:
             try:
                 unresolved = await self._error_capture.get_unresolved(limit=3)
                 for err in unresolved:
@@ -1744,6 +1915,11 @@ class Cortex:
         consultation_tokens = 0
         total_cost = 0.0
         max_iter = agent_profile.max_iterations if agent_profile else self._settings.max_iterations
+        # Hormonale iteratie modifier (alleen als hormonal actief was voor deze taak)
+        if self._settings.hormonal_enabled:
+            iter_mod = self._hormonal.get_behavioral_modifiers().get("iteration_modifier", 0)
+            if iter_mod:
+                max_iter = max(5, max_iter + iter_mod)
         progress = ProgressTracker()
 
         # Dynamische tools per loop (bijv. spawn_agent)
@@ -1808,6 +1984,8 @@ class Cortex:
             if progress.is_stalled():
                 self._debug("Cortex", "Agent lijkt vast te zitten -- herhalend patroon gedetecteerd")
                 logger.warning("Agent stall gedetecteerd na {} iteraties", iteration)
+                if _hormonal_active:
+                    self._hormonal.emit("stall_detected")
 
                 # Stall recovery: consulteer externe LLMs (max 1x per taak)
                 if (
@@ -1817,7 +1995,6 @@ class Cortex:
                 ):
                     recovery_attempted = True
                     self._debug("Cortex", "Stall recovery gestart -- LLMs consulteren...")
-                    await self._progress("Ik zit even vast, advies inwinnen...")
                     self._thinking("advies inwinnen...")
 
                     recent_calls = progress.get_recent_calls(limit=6)
@@ -1916,12 +2093,6 @@ class Cortex:
 
             # LLM call -- strip tools als we aan het afronden zijn
             active_tools = [] if winding_down else tools
-            if iteration == 0:
-                # Directe acknowledgement bij ontvangst
-                await self._progress("Momentje, ik werk eraan...")
-            elif iteration >= 1:
-                # Context-aware progress: beschrijf wat er net gedaan is
-                await self._progress(self._describe_progress(iteration, last_tool_names))
             self._debug("LLM", f"Iteratie {iteration + 1}/{max_iter} -- aanvraag naar {model}..." + (" (afronden)" if winding_down else ""))
             self._thinking("Manifesting...")
             response = await self._llm.chat(messages, model, active_tools, on_token=on_token)
@@ -1964,13 +2135,16 @@ class Cortex:
                     tool_calls=tool_calls_data,
                 )
 
-            # Voer tool calls uit
+            # Check of respond_to_user aanwezig is (stopt de loop na andere tools)
+            respond_tc = next((tc for tc in response.tool_calls if tc.name == "respond_to_user"), None)
+            # Filter respond_to_user uit de tool calls voor executie
+            exec_tool_calls = [tc for tc in response.tool_calls if tc.name != "respond_to_user"]
+
+            # Voer tool calls uit (exclusief respond_to_user)
             num_calls = len(response.tool_calls)
             last_tool_names = [tc.name for tc in response.tool_calls]
             self._debug("LLM", f"{num_calls} tool call(s): {', '.join(last_tool_names)}")
-            if num_calls >= 3:
-                await self._progress(f"Bezig met {num_calls} acties...")
-            for tc in response.tool_calls:
+            for tc in exec_tool_calls:
                 # Check cancellation tussen tool calls
                 if self._cancel_event.is_set():
                     self._debug("Cortex", "Taak onderbroken door gebruiker (tijdens tool calls)")
@@ -1997,7 +2171,6 @@ class Cortex:
                     # Betere thinking label voor subagents
                     if tc.name in ("spawn_agent", "spawn_agents"):
                         role = tc.arguments.get("role", "default")
-                        await self._progress(f"Even een {role} subagent starten...")
                         self._thinking(f"subagent ({role})...")
                         self._debug("SubCortex", f"Subagent gestart: rol={role}")
                     elif tc.name == "ask_user":
@@ -2070,6 +2243,12 @@ class Cortex:
                         ),
                     })
                     self._debug("Cortex", f"Context hint: ~{est_k}K tokens, {total_lines} regels")
+
+            # respond_to_user stopt de loop na andere tools
+            if respond_tc:
+                final_msg = respond_tc.arguments.get("message", "")
+                self._debug("LLM", f"Antwoord via respond_to_user ({response.tokens_used} tokens)")
+                return final_msg, total_tokens, iteration + 1, total_cost, consultation_tokens
 
         return "Maximaal aantal iteraties bereikt.", total_tokens, max_iter, total_cost, consultation_tokens
 
@@ -2241,7 +2420,6 @@ class Cortex:
                 model=self._settings.model_light,
                 depth=0,
                 skills_summary=skills_summary,
-                on_progress=self.on_progress,
             )
 
         tools: dict[str, Tool] = {}
@@ -2254,6 +2432,27 @@ class Cortex:
             tools[spawn_agents.name] = spawn_agents
 
         return tools
+
+    async def _save_plan(self, plan: Any, review_feedback: str = "") -> None:
+        """Sla plan op als markdown bestand in data/plans/."""
+        import re
+        from datetime import datetime
+
+        try:
+            plans_dir = Path("data/plans")
+            plans_dir.mkdir(exist_ok=True)
+
+            # Maak bestandsnaam van taak (slug)
+            slug = re.sub(r"[^\w\s-]", "", plan.task[:50]).strip().lower()
+            slug = re.sub(r"[\s]+", "-", slug) or "plan"
+            timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            filename = f"{timestamp}_{slug}.md"
+
+            content = plan.to_markdown(review_feedback=review_feedback)
+            (plans_dir / filename).write_text(content, encoding="utf-8")
+            self._debug("Planner", f"Plan opgeslagen: data/plans/{filename}")
+        except Exception as e:
+            logger.warning("Plan opslaan mislukt: {}", e)
 
     async def _explore_for_plan(
         self, task_description: str, existing_context: str = ""
@@ -2276,7 +2475,6 @@ class Cortex:
                 parent_budget=self._router.budget,
                 model=self._settings.model_light,
                 depth=0,
-                on_progress=self.on_progress,
             )
 
             explore_task = (
@@ -2366,7 +2564,6 @@ class Cortex:
                 parent_budget=budget,
                 model=healer_model,
                 depth=0,
-                on_progress=lambda msg: self._debug("Healing", msg),
             )
 
             heal_result = await subcortex.run(
@@ -2647,11 +2844,12 @@ class Cortex:
         if session_tool:
             session_tool.active_session_id = session_id
 
-        # Update ask_user tool met actieve source context
-        ask_user_tool = self._tools.get("ask_user")
-        if ask_user_tool:
-            ask_user_tool.active_source = message.source or ""
-            ask_user_tool.active_reply_to = message.reply_to
+        # Update ask_user en notify_user tools met actieve source context
+        for tool_name in ("ask_user", "notify_user"):
+            interaction_tool = self._tools.get(tool_name)
+            if interaction_tool:
+                interaction_tool.active_source = message.source or ""
+                interaction_tool.active_reply_to = message.reply_to
 
         # Update send_message tool met actieve source context
         send_msg_tool = self._tools.get("send_message")
@@ -2677,26 +2875,8 @@ class Cortex:
             self._bus.resolve_reply(message.correlation_id, message.task.description)
             return  # Geen verdere verwerking nodig
 
-        # Token streaming alleen voor CLI sources
-        on_token = self.on_token if message.source in ("cli", "") else None
-
-        # Progress berichten alleen voor niet-CLI sources (Discord, WhatsApp)
-        self._last_progress_time = 0.0  # Reset throttle per bericht
-        if message.source not in ("cli", ""):
-            _source = message.source
-            _reply_to = message.reply_to
-
-            async def _send_progress(status: str) -> None:
-                await self._bus.publish_outbound(OutboundMessage(
-                    content=status,
-                    source=_source,
-                    reply_to=_reply_to,
-                    notification_type="progress",
-                ))
-
-            self.on_progress = _send_progress
-        else:
-            self.on_progress = None
+        # Token streaming alleen voor interactieve CLI sources
+        on_token = self.on_token if message.source in ("cli", "serve-stdin", "") else None
 
         # Attachment info in context voor display
         if message.task.attachments:

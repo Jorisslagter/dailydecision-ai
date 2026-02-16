@@ -18,7 +18,7 @@ _NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,29}$")
 _VALID_TRUST_LEVELS = {"owner", "trusted", "external"}
 _VALID_PERMISSION_LEVELS = {e.value for e in PermissionLevel}
 _MAX_ITERATIONS_RANGE = (1, 100)
-_MAX_TOKENS_RANGE = (1_000, 500_000)
+_MAX_TOKENS_RANGE = (0, 500_000)  # 0 = onbeperkt
 
 
 class ManageAgents(Tool):
@@ -89,7 +89,7 @@ class ManageAgents(Tool):
         can_spawn_agents = kwargs.get("can_spawn_agents", [])
         can_contact = kwargs.get("can_contact")
         max_iterations = kwargs.get("max_iterations", 25)
-        max_tokens_per_task = kwargs.get("max_tokens_per_task", 100_000)
+        max_tokens_per_task = kwargs.get("max_tokens_per_task", 0)
 
         # Valideer velden
         if err := self._validate_fields(

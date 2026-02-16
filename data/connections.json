@@ -15,7 +15,7 @@
       ],
       "can_contact": null,
       "max_iterations": 25,
-      "max_tokens_per_task": 100000
+      "max_tokens_per_task": 0
     },
     "assistant": {
       "trust_level": "trusted",
@@ -25,7 +25,7 @@
       "can_spawn_agents": [],
       "can_contact": ["main"],
       "max_iterations": 15,
-      "max_tokens_per_task": 50000
+      "max_tokens_per_task": 0
     },
     "developer": {
       "trust_level": "trusted",
@@ -35,7 +35,7 @@
       "can_spawn_agents": ["worker"],
       "can_contact": ["main", "developer"],
       "max_iterations": 25,
-      "max_tokens_per_task": 100000
+      "max_tokens_per_task": 0
     },
     "guest": {
       "trust_level": "external",
@@ -45,7 +45,7 @@
       "can_spawn_agents": [],
       "can_contact": [],
       "max_iterations": 5,
-      "max_tokens_per_task": 10000
+      "max_tokens_per_task": 0
     },
     "worker": {
       "trust_level": "trusted",
@@ -55,7 +55,7 @@
       "can_spawn_agents": [],
       "can_contact": ["main"],
       "max_iterations": 50,
-      "max_tokens_per_task": 200000
+      "max_tokens_per_task": 0
     },
     "public": {
       "trust_level": "external",
@@ -65,7 +65,7 @@
       "can_spawn_agents": [],
       "can_contact": [],
       "max_iterations": 5,
-      "max_tokens_per_task": 10000
+      "max_tokens_per_task": 0
     },
     "mesh": {
       "trust_level": "trusted",
@@ -75,7 +75,7 @@
       "can_spawn_agents": [],
       "can_contact": ["main"],
       "max_iterations": 25,
-      "max_tokens_per_task": 100000
+      "max_tokens_per_task": 0
     }
   },
   "connections": [

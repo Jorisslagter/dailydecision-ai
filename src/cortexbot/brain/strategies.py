@@ -110,8 +110,12 @@ class StrategySelector:
         for row in rows:
             self._ema_scores[row["name"]] = row["ema_score"]
 
-    async def select(self, task: Task) -> Strategy:
-        """Selecteer de beste strategie voor een taak."""
+    async def select(self, task: Task, preference: str | None = None) -> Strategy:
+        """Selecteer de beste strategie voor een taak.
+
+        preference: optionele voorkeur (bijv. van hormonaal systeem).
+            Geeft een bonus van 0.2 aan de genoemde strategie.
+        """
         best_score = -1.0
         best_strategy = _STRATEGIES[StrategyType.ZERO_SHOT]
 
@@ -120,6 +124,10 @@ class StrategySelector:
             ema = self._ema_scores.get(strategy.name.value, 0.5)
             # Combineer fitness (70%) met historische prestatie (30%)
             combined = 0.7 * fitness + 0.3 * ema
+
+            # Hormonale voorkeur bonus
+            if preference and strategy.name.value == preference:
+                combined += 0.2
 
             if combined > best_score:
                 best_score = combined

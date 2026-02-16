@@ -42,6 +42,8 @@ def _unpack_embedding(blob: bytes) -> list[float]:
     count = len(blob) // 4
     return list(struct.unpack(f"{count}f", blob))
 
+REFLECT_SYSTEM = "Je bent een reflectie-assistent. Je analyseert taakuitvoeringen en genereert beknopte inzichten in JSON formaat. Antwoord ALTIJD met valide JSON."
+
 REFLECT_PROMPT = """Analyseer deze taakuitvoering en genereer PRECIES EEN insight.
 
 Taak: {task_description}
@@ -69,6 +71,8 @@ Antwoord in dit JSON formaat, NIETS anders:
 {{"insight": "de geleerde les", "category": "categorie", "importance": 0.5}}
 
 importance: 0.3 (triviaal) tot 0.9 (cruciaal). Standaard 0.5."""
+
+ERROR_REFLECT_SYSTEM = "Je bent een error-analyse assistent. Je analyseert terugkerende fouten en genereert preventie-inzichten in JSON formaat. Antwoord ALTIJD met valide JSON."
 
 ERROR_REFLECT_PROMPT = """Analyseer deze terugkerende error en genereer een preventie-insight.
 
@@ -132,15 +136,29 @@ class Cerebellum:
         )
 
         try:
+            messages = [
+                {"role": "system", "content": REFLECT_SYSTEM},
+                {"role": "user", "content": prompt},
+            ]
             response = await self._llm.chat(
-                [{"role": "user", "content": prompt}],
+                messages,
                 model=self._model,
                 temperature=0.3,
                 max_tokens=256,
             )
             raw = response.content.strip()
             if not raw:
-                logger.debug("Cerebellum: leeg antwoord van LLM, skip reflectie")
+                # Retry eenmalig met hogere temperature
+                logger.debug("Cerebellum: leeg antwoord, retry met temperature=0.5")
+                response = await self._llm.chat(
+                    messages,
+                    model=self._model,
+                    temperature=0.5,
+                    max_tokens=256,
+                )
+                raw = response.content.strip()
+            if not raw:
+                logger.warning("Cerebellum: leeg antwoord na retry, skip reflectie")
                 return None
             data = json.loads(raw)
             if data.get("skip"):
@@ -181,7 +199,10 @@ class Cerebellum:
 
         try:
             response = await self._llm.chat(
-                [{"role": "user", "content": prompt}],
+                [
+                    {"role": "system", "content": ERROR_REFLECT_SYSTEM},
+                    {"role": "user", "content": prompt},
+                ],
                 model=self._model,
                 temperature=0.3,
                 max_tokens=256,

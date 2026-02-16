@@ -75,6 +75,8 @@ class Router:
     def reset_task_budget(self) -> None:
         self._budget.task_used = 0
         self._budget.task_cost_used = 0.0
+        self._budget.task_limit = self._settings.max_tokens_per_task
+        self._budget.task_cost_limit = self._settings.max_cost_per_task
         self._budget.suspended = False
 
     async def load_daily_usage(self) -> None:
@@ -87,15 +89,17 @@ class Router:
         self._budget.daily_used = sum(r["tokens_used"] for r in rows)
         self._budget.daily_cost_used = sum(r.get("cost_usd", 0.0) or 0.0 for r in rows)
 
-    def classify_tier(self, task: Task) -> ModelTier:
+    def classify_tier(self, task: Task, tier_bias: int = 0) -> ModelTier:
         """Bepaal het ideale tier via een scoring-systeem.
 
         Score: >= 3 → HEAVY, 0..2 → MEDIUM, < 0 → LIGHT.
         Signalen: berichtlengte, keywords, code-patronen, multi-step, etc.
+
+        tier_bias: extra score offset (bijv. van hormonaal systeem).
         """
         desc = task.description
         desc_lower = desc.lower()
-        score = 0
+        score = tier_bias
 
         # Berichtlengte
         if len(desc) > 500:
@@ -165,12 +169,14 @@ class Router:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         min_tier: ModelTier | None = None,
+        tier_bias: int = 0,
     ) -> RoutedRequest:
         """Route een taak naar het juiste model met budget-aware cascade.
 
         min_tier: minimale tier floor (bijv. MEDIUM voor agents met tool-use).
+        tier_bias: extra score offset voor classify_tier.
         """
-        ideal_tier = self.classify_tier(task)
+        ideal_tier = self.classify_tier(task, tier_bias=tier_bias)
 
         # Forceer minimale tier als opgegeven
         if min_tier is not None:

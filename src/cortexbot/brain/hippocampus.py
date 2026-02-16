@@ -6,6 +6,7 @@ import json
 import struct
 import uuid
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -175,19 +176,24 @@ class Hippocampus:
         # Poging 2: Keyword search (altijd, als aanvulling/fallback)
         keyword_results = await self._keyword_recall(query, limit)
 
-        # Dedupliceer en merge (semantic resultaten krijgen voorrang)
+        # Poging 3: File-based knowledge (.md bestanden)
+        file_results = self._file_recall(query, limit=2)
+
+        # Dedupliceer en merge
+        # File results krijgen voorrang (gereserveerde plekken), daarna DB results
         seen_ids = {m.id for m in memories}
-        for mem in keyword_results:
+        for mem in file_results + keyword_results:
             if mem.id not in seen_ids:
                 memories.append(mem)
                 seen_ids.add(mem.id)
 
-        # Beperk tot limit
-        memories = memories[:limit]
+        # Beperk tot limit (file results tellen mee maar krijgen voorrang)
+        memories = memories[:limit + len([m for m in memories if m.layer == "file"])]
 
-        # Batch update access count
-        if memories:
-            ids = [m.id for m in memories]
+        # Batch update access count (skip file-based memories)
+        db_memories = [m for m in memories if m.layer != "file"]
+        if db_memories:
+            ids = [m.id for m in db_memories]
             placeholders = ",".join("?" for _ in ids)
             await self._db.execute(
                 f"UPDATE memories SET access_count = access_count + 1, "
@@ -268,6 +274,112 @@ class Hippocampus:
             )
             for row in rows
         ]
+
+    def _file_recall(self, query: str, limit: int = 2) -> list[Memory]:
+        """Zoek relevante kennis in .md bestanden.
+
+        Scant twee bronnen:
+        1. data/knowledge/ (recursief) -- kennisbestanden
+        2. workspace root (alleen top-level) -- project docs zoals CLAUDE.md, README.md
+
+        Gebruikt keyword matching op bestandsnaam en inhoud.
+        Retourneert relevante secties (niet hele bestanden).
+        """
+        keywords = [kw for kw in query.lower().split() if len(kw) > 2]
+        if not keywords:
+            return []
+
+        scored: list[tuple[int, str, str]] = []  # (score, file_id, content)
+
+        # Verzamel .md bestanden uit alle bronnen
+        md_files: list[tuple[Path, Path]] = []  # (file, base_dir)
+
+        # Bron 1: knowledge directory (recursief)
+        knowledge_dir = Path(self._settings.knowledge_dir)
+        if knowledge_dir.exists():
+            for f in knowledge_dir.rglob("*.md"):
+                md_files.append((f, knowledge_dir))
+
+        # Bron 2: workspace root (alleen top-level .md bestanden)
+        workspace_dir = Path(self._settings.workspace_dir)
+        if workspace_dir.exists():
+            for f in workspace_dir.glob("*.md"):
+                md_files.append((f, workspace_dir))
+
+        for md_file, base_dir in md_files:
+            try:
+                text = md_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+
+            if not text.strip():
+                continue
+
+            # Score: tel keyword hits in bestandsnaam + inhoud
+            name_lower = md_file.stem.lower()
+            text_lower = text.lower()
+            score = 0
+            for kw in keywords:
+                if kw in name_lower:
+                    score += 3  # Bestandsnaam match telt zwaarder
+                score += text_lower.count(kw)
+
+            if score == 0:
+                continue
+
+            # Neem relevante secties (max 500 chars)
+            rel_path = md_file.relative_to(base_dir)
+            content = self._extract_relevant_section(text, keywords, max_chars=500)
+            file_id = f"file:{rel_path}"
+            scored.append((score, file_id, f"[{rel_path}] {content}"))
+
+        # Sorteer op score, pak top results
+        scored.sort(key=lambda x: x[0], reverse=True)
+
+        return [
+            Memory(
+                id=file_id,
+                content=content,
+                layer="file",
+                importance=0.7,
+                access_count=0,
+            )
+            for _, file_id, content in scored[:limit]
+        ]
+
+    @staticmethod
+    def _extract_relevant_section(text: str, keywords: list[str], max_chars: int = 500) -> str:
+        """Extraheer het meest relevante deel van een tekst rond keyword matches."""
+        text_lower = text.lower()
+
+        # Vind de positie met de meeste keyword hits in een venster
+        best_pos = 0
+        best_score = 0
+        window = max_chars
+
+        for i in range(0, len(text), 50):
+            chunk = text_lower[i:i + window]
+            score = sum(chunk.count(kw) for kw in keywords)
+            if score > best_score:
+                best_score = score
+                best_pos = i
+
+        # Extraheer het venster, probeer op een regelgrens te beginnen
+        start = max(0, text.rfind("\n", max(0, best_pos - 50), best_pos) + 1)
+        end = min(len(text), start + max_chars)
+
+        # Probeer op een regelgrens te eindigen
+        newline_pos = text.rfind("\n", start, end)
+        if newline_pos > start + max_chars // 2:
+            end = newline_pos
+
+        section = text[start:end].strip()
+        if start > 0:
+            section = "..." + section
+        if end < len(text):
+            section = section + "..."
+
+        return section
 
     async def get_recent(self, limit: int = 10) -> list[Memory]:
         """Haal de meest recente herinneringen op."""

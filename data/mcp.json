@@ -7,6 +7,16 @@
       "enabled": true,
       "timeout": 300,
       "permission_level": "execute"
+    },
+    {
+      "id": "nestr",
+      "url": "https://mcp.nestr.io/mcp",
+      "headers": {
+        "X-Nestr-API-Key": "${NESTR_API_KEY}"
+      },
+      "enabled": true,
+      "timeout": 30,
+      "permission_level": "execute"
     }
   ]
 }

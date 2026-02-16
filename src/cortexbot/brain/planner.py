@@ -97,6 +97,29 @@ class Plan:
         lines.append("[dim]" + " | ".join(parts) + "[/dim]")
         return "\n".join(lines)
 
+    def to_markdown(self, review_feedback: str = "") -> str:
+        """Render plan als markdown voor opslag in bestand."""
+        lines = [f"# Plan: {self.task[:100]}", ""]
+        for i, step in enumerate(self.steps, 1):
+            risk_tag = ""
+            if step.risk == "high":
+                risk_tag = " ⚠️ **hoog risico**"
+            elif step.risk == "medium":
+                risk_tag = " ⚠ medium risico"
+            tools_str = f" `{', '.join(step.tools)}`" if step.tools else ""
+            lines.append(f"{i}. {step.description}{tools_str}{risk_tag}")
+        lines.append("")
+        if self.estimated_iterations:
+            lines.append(f"**Geschatte stappen:** {self.estimated_iterations}")
+        if self.risks:
+            lines.append(f"**Risico's:** {', '.join(self.risks[:5])}")
+        elif not self.risks:
+            lines.append("**Risico's:** geen")
+        if review_feedback:
+            lines.append("")
+            lines.append(f"**Review:** {review_feedback}")
+        return "\n".join(lines)
+
 
 @dataclass
 class PlanReviewResult:

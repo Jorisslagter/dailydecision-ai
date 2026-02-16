@@ -7,6 +7,7 @@ import json
 from abc import ABC, abstractmethod
 from typing import Any
 
+import httpx
 from loguru import logger
 
 
@@ -169,3 +170,103 @@ class StdioTransport(MCPTransport):
     @property
     def is_connected(self) -> bool:
         return self._process is not None and self._process.returncode is None
+
+
+class HttpTransport(MCPTransport):
+    """Communicatie met een MCP server via HTTP (Streamable HTTP transport)."""
+
+    def __init__(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+    ) -> None:
+        self._url = url
+        self._headers = headers or {}
+        self._timeout = timeout
+        self._client: httpx.AsyncClient | None = None
+        self._request_id = 0
+        self._connected = False
+        self._session_id: str | None = None
+
+    async def start(self) -> None:
+        """Start de HTTP client."""
+        self._client = httpx.AsyncClient(
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                **self._headers,
+            },
+            timeout=httpx.Timeout(self._timeout),
+        )
+        self._connected = True
+        logger.debug("MCP HTTP transport gestart: {}", self._url)
+
+    async def send(self, message: dict[str, Any]) -> dict[str, Any]:
+        """Stuur een JSON-RPC bericht via HTTP POST."""
+        if not self._client:
+            raise ConnectionError("MCP HTTP transport niet verbonden")
+
+        self._request_id += 1
+        message["jsonrpc"] = "2.0"
+        message["id"] = self._request_id
+
+        # Notificaties (geen id verwacht) sturen we ook via POST
+        is_notification = "notifications/" in message.get("method", "")
+
+        try:
+            headers: dict[str, str] = {}
+            if self._session_id:
+                headers["Mcp-Session-Id"] = self._session_id
+
+            response = await self._client.post(
+                self._url,
+                json=message,
+                headers=headers,
+            )
+
+            # Bewaar session ID als de server die meestuurt
+            if "mcp-session-id" in response.headers:
+                self._session_id = response.headers["mcp-session-id"]
+
+            if is_notification:
+                return {}
+
+            content_type = response.headers.get("content-type", "")
+
+            if "text/event-stream" in content_type:
+                return self._parse_sse(response.text)
+
+            return response.json()
+
+        except httpx.TimeoutException:
+            logger.warning("MCP HTTP timeout na {}s voor {}", self._timeout, message.get("method", "?"))
+            raise TimeoutError(f"MCP HTTP response timeout ({self._timeout}s)")
+        except Exception as e:
+            logger.error("MCP HTTP fout: {}", e)
+            return {"error": {"message": str(e)}}
+
+    @staticmethod
+    def _parse_sse(text: str) -> dict[str, Any]:
+        """Parse SSE response en retourneer het laatste JSON-RPC bericht."""
+        last_data: dict[str, Any] = {}
+        for line in text.splitlines():
+            if line.startswith("data: "):
+                try:
+                    last_data = json.loads(line[6:])
+                except json.JSONDecodeError:
+                    continue
+        return last_data or {"error": {"message": "Geen geldig SSE antwoord ontvangen"}}
+
+    async def close(self) -> None:
+        """Sluit de HTTP client."""
+        self._connected = False
+        if self._client:
+            await self._client.aclose()
+            self._client = None
+        self._session_id = None
+        logger.debug("MCP HTTP transport gesloten")
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected and self._client is not None

@@ -186,7 +186,6 @@ class SubCortex:
         depth: int = 0,
         parent_context: str | None = None,
         skills_summary: str | None = None,
-        on_progress: Any | None = None,
     ) -> None:
         if depth >= MAX_DEPTH:
             raise ValueError(f"Subagent depth {depth} overschrijdt maximum ({MAX_DEPTH})")
@@ -198,7 +197,6 @@ class SubCortex:
         self._depth = depth
         self._parent_context = parent_context
         self._skills_summary = skills_summary
-        self._on_progress = on_progress
         self._budget_lock = asyncio.Lock()
 
         # Filter spawn tools uit beschikbare tools
@@ -355,15 +353,6 @@ class SubCortex:
     ) -> tuple[str, int, int]:
         """Mini agent loop: LLM -> tool calls -> herhaal."""
         for iteration in range(max_iterations):
-            # Progress update naar parent (vanaf iteratie 2)
-            if self._on_progress and iteration >= 1:
-                try:
-                    result = self._on_progress(f"Subagent bezig (stap {iteration + 1})...")
-                    if asyncio.iscoroutine(result):
-                        await result
-                except Exception:
-                    pass  # Progress is best-effort
-
             # Budget check: parent budget EN per-agent token limiet
             if not self._parent_budget.can_afford(100):
                 logger.warning("Subagent budget uitgeput")

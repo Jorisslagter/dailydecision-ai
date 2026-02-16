@@ -1,0 +1,193 @@
+id: pdf
+name: PDF Verwerking
+description: Lees, maak, combineer, splits, bewerk en vul PDF bestanden in
+trigger:
+  command: "/pdf"
+  pattern: "(pdf|samenvoeg|splits.*pagina|maak.*document|combineer.*bestand|extract.*tabel|formulier.*invul|vul.*in)"
+prompt_template: |
+  Je hebt Python libraries en helper-scripts beschikbaar voor PDF verwerking.
+  Gebruik shell_exec om scripts uit te voeren. Werk in /tmp/ voor tijdelijke bestanden.
+  Scripts staan in data/skills/pdf-scripts/.
+
+  ## Lezen & Extractie
+
+  ### Tekst extractie (pdfplumber)
+  ```python
+  import pdfplumber
+  with pdfplumber.open("{file_path}") as pdf:
+      for page in pdf.pages:
+          text = page.extract_text()
+          if text:
+              print(text)
+  ```
+
+  ### Tabel extractie
+  ```python
+  import pdfplumber
+  with pdfplumber.open("{file_path}") as pdf:
+      for page in pdf.pages:
+          for table in page.extract_tables():
+              for row in table:
+                  print("\t".join(str(c or "") for c in row))
+  ```
+
+  ### PDF naar afbeeldingen (voor gescande PDFs of visuele analyse)
+  ```bash
+  python data/skills/pdf-scripts/convert_pdf_to_images.py {file_path} /tmp/pdf_pages/
+  ```
+
+  ## Aanmaken (reportlab)
+
+  ### Eenvoudig document
+  ```python
+  from reportlab.lib.pagesizes import A4
+  from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+  from reportlab.lib.styles import getSampleStyleSheet
+
+  doc = SimpleDocTemplate("/tmp/output.pdf", pagesize=A4)
+  styles = getSampleStyleSheet()
+  story = []
+  story.append(Paragraph("Titel", styles['Title']))
+  story.append(Spacer(1, 12))
+  story.append(Paragraph("Inhoud hier...", styles['Normal']))
+  doc.build(story)
+  ```
+
+  BELANGRIJK: Gebruik NOOIT Unicode subscript/superscript tekens in reportlab.
+  Gebruik <sub> en <super> tags in Paragraph objecten.
+
+  ### Document met tabel
+  ```python
+  from reportlab.lib.pagesizes import A4
+  from reportlab.platypus import SimpleDocTemplate, Table, TableStyle
+  from reportlab.lib import colors
+
+  data = [["Kolom 1", "Kolom 2"], ["waarde", "waarde"]]
+  table = Table(data)
+  table.setStyle(TableStyle([
+      ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
+      ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+      ('GRID', (0, 0), (-1, -1), 1, colors.black),
+  ]))
+  doc = SimpleDocTemplate("/tmp/output.pdf", pagesize=A4)
+  doc.build([table])
+  ```
+
+  ## Bewerken (pypdf)
+
+  ### Samenvoegen
+  ```python
+  from pypdf import PdfWriter, PdfReader
+  writer = PdfWriter()
+  for path in ["doc1.pdf", "doc2.pdf"]:
+      for page in PdfReader(path).pages:
+          writer.add_page(page)
+  with open("/tmp/merged.pdf", "wb") as f:
+      writer.write(f)
+  ```
+
+  ### Splitsen / Roteren / Versleutelen
+  ```python
+  from pypdf import PdfReader, PdfWriter
+  reader = PdfReader("{file_path}")
+  writer = PdfWriter()
+  for page in reader.pages:
+      # page.rotate(90)  # Optioneel: 90, 180, 270
+      writer.add_page(page)
+  # writer.encrypt("wachtwoord")  # Optioneel
+  with open("/tmp/output.pdf", "wb") as f:
+      writer.write(f)
+  ```
+
+  ## Formulieren Invullen
+
+  Volg deze stappen STRIKT IN VOLGORDE. Sla geen stap over.
+
+  ### Stap 1: Check of de PDF invulbare velden heeft
+  ```bash
+  python data/skills/pdf-scripts/check_fillable_fields.py {file_path}
+  ```
+
+  ### Stap 2a: Invulbare velden (als stap 1 "fillable" meldt)
+
+  1. Extraheer veldinformatie:
+  ```bash
+  python data/skills/pdf-scripts/extract_form_field_info.py {file_path} /tmp/field_info.json
+  ```
+
+  2. Converteer naar afbeeldingen om velden visueel te identificeren:
+  ```bash
+  python data/skills/pdf-scripts/convert_pdf_to_images.py {file_path} /tmp/pdf_pages/
+  ```
+
+  3. Maak field_values.json met de in te vullen waarden:
+  ```json
+  [
+    {{"field_id": "last_name", "page": 1, "value": "Jansen"}},
+    {{"field_id": "checkbox1", "page": 1, "value": "/On"}}
+  ]
+  ```
+  field_id en page moeten overeenkomen met field_info.json.
+
+  4. Vul in:
+  ```bash
+  python data/skills/pdf-scripts/fill_fillable_fields.py {file_path} /tmp/field_values.json /tmp/filled.pdf
+  ```
+
+  ### Stap 2b: Niet-invulbare velden (geen fillable fields)
+
+  1. Extraheer de formulierstructuur:
+  ```bash
+  python data/skills/pdf-scripts/extract_form_structure.py {file_path} /tmp/form_structure.json
+  ```
+
+  2. Als form_structure.json bruikbare labels bevat, gebruik de coordinaten daaruit.
+     Anders: converteer naar afbeeldingen en schat posities visueel.
+
+  3. Maak fields.json met entry posities en tekst:
+  ```json
+  {{
+    "pages": [{{"page_number": 1, "pdf_width": 595, "pdf_height": 842}}],
+    "form_fields": [
+      {{
+        "page_number": 1,
+        "description": "Achternaam",
+        "field_label": "Naam",
+        "label_bounding_box": [50, 100, 100, 115],
+        "entry_bounding_box": [110, 100, 300, 115],
+        "entry_text": {{"text": "Jansen", "font_size": 10}}
+      }}
+    ]
+  }}
+  ```
+
+  4. Valideer bounding boxes:
+  ```bash
+  python data/skills/pdf-scripts/check_bounding_boxes.py /tmp/fields.json
+  ```
+
+  5. Vul in via annotaties:
+  ```bash
+  python data/skills/pdf-scripts/fill_pdf_form_with_annotations.py {file_path} /tmp/fields.json /tmp/filled.pdf
+  ```
+
+  6. Verifieer door het resultaat naar afbeeldingen te converteren:
+  ```bash
+  python data/skills/pdf-scripts/convert_pdf_to_images.py /tmp/filled.pdf /tmp/verify/
+  ```
+
+  ## Werkwijze
+
+  1. Bepaal welke operatie nodig is
+  2. Zoek het bronbestand (check data/attachments/ voor recent ontvangen bestanden)
+  3. Voer het script uit via shell_exec
+  4. Controleer het resultaat
+  5. Kopieer het eindresultaat naar data/attachments/{session_id}/
+
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+  - name: file_path
+    default: ""
+permission: execute

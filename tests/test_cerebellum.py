@@ -126,9 +126,10 @@ async def test_reflect_sends_existing_insights_in_prompt(cerebellum: Cerebellum,
     )
     await cerebellum.reflect(_make_result(), "complexe taak")
 
-    # Check dat de prompt de bestaande insight bevat
+    # Check dat de prompt de bestaande insight bevat (index 1 = user message, 0 = system)
     call_args = mock_llm.chat.call_args
-    prompt_content = call_args[0][0][0]["content"]
+    messages = call_args[0][0]
+    prompt_content = messages[1]["content"]
     assert "Test-first werkt goed" in prompt_content
 
 

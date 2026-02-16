@@ -197,6 +197,23 @@ class TestPlan:
         rich = plan.to_rich_display()
         assert "Risico's: geen" in rich
 
+    def test_to_markdown(self):
+        plan = Plan(
+            task="Bouw een API",
+            steps=[
+                PlanStep(description="Maak routes", tools=["write_file"], risk="low"),
+                PlanStep(description="Deploy", tools=["shell_exec"], risk="high"),
+            ],
+            risks=["Downtime"],
+            estimated_iterations=4,
+        )
+        md = plan.to_markdown(review_feedback="Goedgekeurd")
+        assert md.startswith("# Plan: Bouw een API")
+        assert "`write_file`" in md
+        assert "hoog risico" in md
+        assert "**Geschatte stappen:** 4" in md
+        assert "**Review:** Goedgekeurd" in md
+
 
 # --- generate_plan ---
 

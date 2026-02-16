@@ -18,8 +18,8 @@ class ProgressTracker:
     aangeroepen wordt, signaleert het een stall.
     """
 
-    max_repeats: int = 3
-    window_size: int = 6
+    max_repeats: int = 5
+    window_size: int = 10
     _call_history: list[str] = field(default_factory=list)
     _raw_calls: list[tuple[str, dict]] = field(default_factory=list)
 
@@ -78,10 +78,16 @@ class ProgressTracker:
             )
             target = f"{action}:{name[:30]}" if action else arguments.get("content", "")[:30]
 
-        # Voeg discriminator toe voor search tools zodat verschillende
-        # zoekopdrachten op hetzelfde pad niet als herhaling tellen
+        # Voeg discriminator toe zodat verschillende bewerkingen op
+        # hetzelfde pad niet als herhaling tellen
         if tool_name in ("grep_search", "glob_find"):
             discriminator = arguments.get("pattern", "")[:40] or arguments.get("glob", "")[:40]
+            if discriminator:
+                return f"{tool_name}:{target}::{discriminator}"
+
+        if tool_name in ("edit_file", "write_file"):
+            # Verschillende edits op hetzelfde bestand zijn geen herhaling
+            discriminator = arguments.get("old_string", "")[:40] or arguments.get("content", "")[:40]
             if discriminator:
                 return f"{tool_name}:{target}::{discriminator}"
 

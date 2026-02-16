@@ -305,6 +305,34 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
         "CREATE INDEX IF NOT EXISTS idx_audit_agent ON audit_log(agent_profile, timestamp DESC)",
         "CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_log(event_type, timestamp DESC)",
     ]),
+    (16, [
+        # Hormonaal systeem: huidige staat + historie
+        """CREATE TABLE IF NOT EXISTS hormonal_state (
+            hormone TEXT PRIMARY KEY,
+            level REAL NOT NULL,
+            baseline REAL NOT NULL,
+            decay_rate REAL NOT NULL,
+            last_updated TEXT DEFAULT (datetime('now'))
+        )""",
+        """CREATE TABLE IF NOT EXISTS hormonal_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT,
+            session_id TEXT,
+            dopamine REAL,
+            serotonine REAL,
+            noradrenaline REAL,
+            cortisol REAL,
+            oxytocine REAL,
+            mood TEXT,
+            event TEXT,
+            created_at TEXT DEFAULT (datetime('now'))
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_hormonal_hist ON hormonal_history(created_at DESC)",
+    ]),
+    (17, [
+        # Endorfine als 6e hormoon
+        "ALTER TABLE hormonal_history ADD COLUMN endorfine REAL DEFAULT 0.15",
+    ]),
 ]
 
 

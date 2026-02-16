@@ -22,6 +22,42 @@ _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 # Streaming read timeout (per chunk)
 _STREAM_READ_TIMEOUT = 60.0  # seconden zonder data = stalled
 
+# Regex voor JSON prefix van respond_to_user message argument
+import re
+_RESPOND_PREFIX_RE = re.compile(r'"message"\s*:\s*"')
+
+
+def _stream_respond_arg(
+    full_args: str,
+    state: dict[str, Any],
+    on_token: Callable[[str], None],
+) -> None:
+    """Stream het message-argument van respond_to_user tool live naar on_token.
+
+    Parst de JSON-prefix weg en streamt alleen de tekstinhoud.
+    Houdt de laatste 2 chars achter om het JSON-afsluiting "}  niet mee te streamen.
+    State dict houdt bij waar we zijn: phase='prefix' of 'streaming', streamed=int.
+    """
+    if state["phase"] == "prefix":
+        match = _RESPOND_PREFIX_RE.search(full_args)
+        if not match:
+            return
+        state["phase"] = "streaming"
+        state["streamed"] = 0
+
+    # Alles na de JSON prefix is de message waarde (+ trailing "} aan het eind)
+    match = _RESPOND_PREFIX_RE.search(full_args)
+    if not match:
+        return
+    raw_value = full_args[match.end():]
+
+    # Houd laatste 2 chars achter (potentieel JSON "} afsluiting)
+    safe_end = max(0, len(raw_value) - 2)
+    new_chars = raw_value[state["streamed"]:safe_end]
+    if new_chars:
+        on_token(new_chars)
+        state["streamed"] = safe_end
+
 
 class LLMClient:
     def __init__(self, settings: Settings) -> None:
@@ -159,6 +195,7 @@ class LLMClient:
         model = ""
         tokens_used = 0
         cost_usd = 0.0
+        _respond_state: dict[str, Any] = {"phase": "prefix", "streamed": 0}  # voor respond_to_user streaming
 
         async with client.stream("POST", "/chat/completions", json=payload) as response:
             if response.status_code in _RETRYABLE_STATUS_CODES:
@@ -218,6 +255,10 @@ class LLMClient:
                                 buf["name"] = name
                             if args := func.get("arguments"):
                                 buf["arguments"] += args
+
+                                # Stream respond_to_user message live
+                                if buf["name"] == "respond_to_user":
+                                    _stream_respond_arg(buf["arguments"], _respond_state, on_token)
 
         # Parse gebufferde tool calls
         tool_calls: list[ToolCall] = []

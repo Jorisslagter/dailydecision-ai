@@ -3,7 +3,7 @@ name: Onthoud Informatie
 description: Sla informatie op in het geheugen of zoek naar herinneringen
 trigger:
   command: "/onthoud"
-  pattern: "onthoud.*|vergeet niet|herinner (me|mij)"
+  pattern: "onthoud.*|vergeet niet|herinner (me|mij)|sla op dat|noteer dat|weet je nog|remember"
 prompt_template: |
   Gebruik de manage_memory tool om deze informatie op te slaan.
   Bepaal zelf de juiste parameters:

@@ -36,9 +36,9 @@ class Settings(BaseSettings):
     # Limieten
     daily_token_budget: int = 0  # 0 = uitgeschakeld (cost is primair)
     max_iterations: int = 25
-    max_tokens_per_task: int = 500_000  # Max tokens per taak (0 = uitgeschakeld)
+    max_tokens_per_task: int = 0  # Max tokens per taak (0 = onbeperkt)
     daily_budget_usd: float = 25.00  # Dagelijks cost limiet in USD
-    max_cost_per_task: float = 2.00  # Max cost per taak in USD (0 = geen limiet)
+    max_cost_per_task: float = 0.0  # Max cost per taak in USD (0 = onbeperkt)
 
     # Platform tokens (optioneel -- worden gelezen door connection adapters)
     discord_bot_token: SecretStr = SecretStr("")
@@ -61,6 +61,7 @@ class Settings(BaseSettings):
     workspace_dir: Path = Path(".")
     projects_dir: Path = Path("projects")
     identity_dir: Path = Path("data/identity")
+    knowledge_dir: Path = Path("data/knowledge")
     db_path: Path = Path("data/cortexbot.db")
     log_dir: Path = Path("logs")
 
@@ -164,6 +165,11 @@ class Settings(BaseSettings):
     # Sandbox security
     sandbox_src_readonly: bool = True  # src/ en tests/ read-only mounten
     sandbox_network_mode: str = "none"  # none, bridge, of custom network naam
+
+    # Hormonaal systeem
+    hormonal_enabled: bool = True
+    hormonal_owner_only: bool = True  # Alleen actief voor owner trust level
+    hormonal_heartbeat_interval: int = 120  # seconden tussen heartbeats
 
     # Self-healing
     auto_heal_enabled: bool = True
