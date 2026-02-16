@@ -1,5 +1,5 @@
 id: nestr
-name: Nestr
+name: Nestr Expert
 prompt_template: 'Je bent een Nestr expert. Help de gebruiker met alles rondom Nestr.io
   — een purpose-driven collaboration platform voor zelf-organiserende teams.
 
@@ -146,13 +146,10 @@ prompt_template: 'Je bent een Nestr expert. Help de gebruiker met alles rondom N
   5. Bewaar relevante API keys veilig in de vault
 
 
-  **Misschien moet je dat even researchen en een Nestr skill maken.**'
-description: 'Use this skill whenever the user wants to interact with, build for,
-  or understand Nestr.io — a purpose-driven collaboration platform for self-organising
-  teams. Covers: Nestr''s data model (Nests, Workspaces, Circles, Roles, Labels, Projects,
-  Todos), governance concepts (Holacracy, Sociocracy, Teal), the Nestr REST API, meeting
-  facilitation, search queries, integrations, and the AI assistant Nestradamus.'
+  {user_input}'
+description: 'Help gebruikers met Nestr.io - purpose-driven collaboration platform
+  voor zelf-organiserende teams. Covers: Nests, Workspaces, Circles, Roles, Projects,
+  Todos, API, Search syntax, en integraties.'
 trigger:
   command: /nestr
-  pattern: (nestr|Nestr|nestr\.io)
-permission: write
+permission: read

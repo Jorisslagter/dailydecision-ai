@@ -1393,6 +1393,7 @@ async def _run_serve() -> None:
     if settings.purpose_enabled:
         from cortexbot.brain.hypothalamus import Hypothalamus, NotifyTarget
         from cortexbot.bus.events import InboundMessage as HypInbound
+        from cortexbot.bus.events import OutboundMessage as HypOutbound
         from cortexbot.models.types import Task as HypTask
 
         async def _purpose_trigger(
@@ -1432,7 +1433,7 @@ async def _run_serve() -> None:
                     task_id=response.task_id,
                 )
 
-                # Stuur notificaties door de brain
+                # Stuur notificaties direct (zonder extra LLM call)
                 for nt in notify_targets:
                     should_notify = (
                         nt.on == "always"
@@ -1441,28 +1442,26 @@ async def _run_serve() -> None:
                     )
                     if not should_notify:
                         continue
-                    notify_prompt = (
-                        f"Stuur een korte samenvatting van dit purpose-resultaat "
-                        f"naar {nt.target} via send_message. "
-                        f"Purpose: {purpose_id}. Resultaat:\n{response.content[:1000]}"
-                    )
-                    notify_task = HypTask(
-                        description=notify_prompt,
-                        context={"purpose_id": purpose_id, "notify": True},
-                    )
-                    notify_msg = HypInbound(
-                        task=notify_task,
-                        source="hypothalamus",
-                        agent_profile=main_agent,
-                    )
-                    await bus.publish_inbound(notify_msg)
+
+                    # Haal recipient_id uit adapter config voor DM routing
+                    metadata: dict = {}
+                    adapter = manager._adapters.get(nt.target)
+                    if adapter and hasattr(adapter, "config"):
+                        recipient_id = adapter.config.settings.get("owner_id", "")
+                        if recipient_id and recipient_id.isdigit():
+                            metadata["recipient_id"] = recipient_id
+
                     try:
-                        await asyncio.wait_for(
-                            bus.get_outbound(adapter_id="hypothalamus"),
-                            timeout=60,
-                        )
-                    except asyncio.TimeoutError:
-                        logger.warning("Notify timeout voor {} -> {}", purpose_id, nt.target)
+                        await bus.publish_outbound(HypOutbound(
+                            content=response.content,
+                            source=nt.target,
+                            task_id=response.task_id,
+                            success=response.success,
+                            metadata=metadata,
+                        ))
+                        logger.info("Purpose '{}' notificatie naar {}", purpose_id, nt.target)
+                    except Exception as e:
+                        logger.error("Purpose '{}' notificatie naar {} mislukt: {}", purpose_id, nt.target, e)
 
             except asyncio.TimeoutError:
                 logger.error("Purpose {} timeout na 300s", purpose_id)

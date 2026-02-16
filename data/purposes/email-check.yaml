@@ -14,3 +14,6 @@ conditions:
 priority: 5
 max_daily_runs: 24
 cooldown_minutes: 60
+notify:
+  - target: discord-main
+    on: success

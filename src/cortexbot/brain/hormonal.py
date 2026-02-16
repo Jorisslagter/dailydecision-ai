@@ -30,12 +30,13 @@ if TYPE_CHECKING:
 
 @dataclass
 class Hormone:
-    """Een enkel hormoon met level, baseline en decay."""
+    """Een enkel hormoon met level, baseline, decay en sensitivity."""
 
     name: str
     level: float  # 0.0 - 1.0
     baseline: float
     decay_rate: float  # per uur
+    sensitivity: float = 1.0  # multiplier voor emit deltas
     last_updated: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     def clamp(self) -> None:
@@ -390,14 +391,21 @@ _IMPULSE_RULES: list[tuple[Callable[[dict[str, Hormone]], bool], HormonalImpulse
 # ---------------------------------------------------------------------------
 
 # Defaults
-_DEFAULTS: dict[str, tuple[float, float]] = {
-    # name: (baseline, decay_rate per uur)
-    "dopamine": (0.5, 0.05),
-    "serotonine": (0.6, 0.03),
-    "noradrenaline": (0.3, 0.08),
-    "cortisol": (0.25, 0.04),
-    "oxytocine": (0.4, 0.06),
-    "endorfine": (0.15, 0.10),  # Laag baseline, snelle decay (korte rush)
+_DEFAULTS: dict[str, tuple[float, float, float]] = {
+    # name: (baseline, decay_rate per uur, sensitivity)
+    # Biologisch realistische snelheden:
+    # - Noradrenaline: bliksemsnelle fight-or-flight, verdwijnt snel
+    # - Dopamine: snelle piek bij beloning, zakt vrij snel
+    # - Endorfine: korte rush na inspanning, verdwijnt snel
+    # - Oxytocine: bouwt langzaam op door interactie, blijft hangen
+    # - Cortisol: bouwt langzaam op, blijft LANG hangen
+    # - Serotonine: glaciaal traag, baseline mood over dagen
+    "noradrenaline": (0.30, 0.25, 1.5),  # Sprinter: reageert sterk, verdwijnt snel
+    "dopamine": (0.50, 0.12, 1.0),       # Beloner: normaal reactief
+    "endorfine": (0.15, 0.15, 1.2),      # Runner's high: sterk maar kort
+    "oxytocine": (0.40, 0.04, 0.6),      # Relatiebouwer: traag reactief
+    "cortisol": (0.20, 0.02, 0.8),       # Stresshanger: bouwt langzaam op
+    "serotonine": (0.50, 0.01, 0.3),     # Fundament: nauwelijks per event
 }
 
 # Geldige event namen (voor input validatie)
@@ -445,19 +453,22 @@ class HormonalSystem:
                 for row in rows:
                     name = row["hormone"]
                     if name in _DEFAULTS:
+                        _bl, _dr, _sens = _DEFAULTS[name]
                         self._hormones[name] = Hormone(
                             name=name,
                             level=row["level"],
-                            baseline=row["baseline"],
-                            decay_rate=row["decay_rate"],
+                            baseline=_bl,
+                            decay_rate=_dr,
+                            sensitivity=_sens,
                             last_updated=datetime.fromisoformat(row["last_updated"]),
                         )
                 # Nieuwe hormonen die nog niet in DB staan op defaults zetten
-                for name, (baseline, decay_rate) in _DEFAULTS.items():
+                for name, (baseline, decay_rate, sensitivity) in _DEFAULTS.items():
                     if name not in self._hormones:
                         self._hormones[name] = Hormone(
                             name=name, level=baseline, baseline=baseline,
-                            decay_rate=decay_rate, last_updated=now,
+                            decay_rate=decay_rate, sensitivity=sensitivity,
+                            last_updated=now,
                         )
                         self._dirty = True
                 logger.info("Hormonale staat geladen uit database")
@@ -469,12 +480,13 @@ class HormonalSystem:
     def _reset_to_defaults(self) -> None:
         """Zet alle hormonen op hun baseline waarden."""
         now = datetime.now(timezone.utc)
-        for name, (baseline, decay_rate) in _DEFAULTS.items():
+        for name, (baseline, decay_rate, sensitivity) in _DEFAULTS.items():
             self._hormones[name] = Hormone(
                 name=name,
                 level=baseline,
                 baseline=baseline,
                 decay_rate=decay_rate,
+                sensitivity=sensitivity,
                 last_updated=now,
             )
         self._dirty = True
@@ -498,11 +510,11 @@ class HormonalSystem:
             h = self._hormones.get(hormone_name)
             if h:
                 # Diminishing returns: hoe dichter bij de limiet, hoe minder effect
-                # Bij delta > 0: headroom = 1.0 - level (weinig ruimte bovenaan)
-                # Bij delta < 0: headroom = level (weinig ruimte onderaan)
                 headroom = (1.0 - h.level) if delta > 0 else h.level
                 diminish = max(0.1, headroom)  # Minimaal 10% effect
-                h.level += delta * magnitude * diminish
+                # Sensitivity: serotonine (0.3) beweegt nauwelijks,
+                # noradrenaline (1.5) reageert sterk
+                h.level += delta * magnitude * diminish * h.sensitivity
                 h.clamp()
 
         # Cross-talk
@@ -556,13 +568,21 @@ class HormonalSystem:
 
     def get_state(self) -> HormonalState:
         """Snapshot van alle hormonen + afgeleide mood."""
+
+        def _level(name: str) -> float:
+            h = self._hormones.get(name)
+            if h:
+                return h.level
+            defaults = _DEFAULTS.get(name, (0.5, 0.05, 1.0))
+            return defaults[0]  # baseline
+
         return HormonalState(
-            dopamine=self._hormones.get("dopamine", Hormone("dopamine", 0.5, 0.5, 0.05)).level,
-            serotonine=self._hormones.get("serotonine", Hormone("serotonine", 0.6, 0.6, 0.03)).level,
-            noradrenaline=self._hormones.get("noradrenaline", Hormone("noradrenaline", 0.3, 0.3, 0.08)).level,
-            cortisol=self._hormones.get("cortisol", Hormone("cortisol", 0.25, 0.25, 0.04)).level,
-            oxytocine=self._hormones.get("oxytocine", Hormone("oxytocine", 0.4, 0.4, 0.06)).level,
-            endorfine=self._hormones.get("endorfine", Hormone("endorfine", 0.15, 0.15, 0.10)).level,
+            dopamine=_level("dopamine"),
+            serotonine=_level("serotonine"),
+            noradrenaline=_level("noradrenaline"),
+            cortisol=_level("cortisol"),
+            oxytocine=_level("oxytocine"),
+            endorfine=_level("endorfine"),
             mood=self.get_mood(),
         )
 

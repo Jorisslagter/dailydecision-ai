@@ -21,6 +21,16 @@ async def test_process_task_blocked(httpx_mock, settings: Settings, db: Database
         json={"data": [{"embedding": [0.1] * 256}]},
         is_reusable=True,
     )
+    # Mock chat completions (hormonale LLM analyse)
+    httpx_mock.add_response(
+        url="https://openrouter.ai/api/v1/chat/completions",
+        json={
+            "choices": [{"message": {"content": '{"events": [{"name": "anger", "magnitude": 0.6}], "inner_voice": "Gevaarlijk verzoek"}', "role": "assistant"}, "finish_reason": "stop"}],
+            "usage": {"total_tokens": 50},
+            "model": "test-model",
+        },
+        is_reusable=True,
+    )
     llm = LLMClient(settings)
     bus = MessageBus()
     tools = ToolRegistry()
@@ -208,6 +218,16 @@ async def test_process_task_with_tool_call(
         is_reusable=True,
     )
 
+    # Hormonale LLM analyse (consumeert eerste chat completions call)
+    httpx_mock.add_response(
+        url="https://openrouter.ai/api/v1/chat/completions",
+        json={
+            "choices": [{"message": {"content": '{"events": [{"name": "curiosity_question", "magnitude": 0.3}], "inner_voice": "Bestand lezen"}', "role": "assistant"}, "finish_reason": "stop"}],
+            "usage": {"total_tokens": 30},
+            "model": "test-model",
+        },
+    )
+
     # Eerste chat completion: tool call
     httpx_mock.add_response(
         url="https://openrouter.ai/api/v1/chat/completions",
@@ -258,7 +278,7 @@ async def test_process_task_with_tool_call(
 
     assert result.success
     assert "Hello World" in result.response
-    assert result.tokens_used == 60
+    assert result.tokens_used == 90  # 30 (hormonaal) + 40 (tool call) + 20 (final)
     assert result.iterations == 2
 
     await llm.close()

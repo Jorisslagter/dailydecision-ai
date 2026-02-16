@@ -32,7 +32,12 @@ bridges/whatsapp-baileys/node_modules/
 
 # Runtime data
 data/extensions/tool_logger/data/
+data/attachments/
+data/backups/
+data/knowledge/
+data/plans/
 workspace/
+voice_input.txt
 
 # Misc
 .env.blocked

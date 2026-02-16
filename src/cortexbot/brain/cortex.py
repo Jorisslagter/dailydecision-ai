@@ -1037,6 +1037,10 @@ class Cortex:
                 self._just_born = True
                 self._session_skills.pop(session_id, None)
 
+        # Token/cost tracking (vroeg geinitialiseerd voor hormonale analyse)
+        total_tokens = 0
+        total_cost = 0.0
+
         # Hormonal actief? (alleen als enabled en juiste trust level)
         _hormonal_active = (
             self._settings.hormonal_enabled
@@ -1188,6 +1192,8 @@ class Cortex:
                     task, session_id, agent_profile, source=task.context.get("source", ""),
                     reply_to=task.context.get("reply_to", ""),
                 )
+            elif discovery.confidence > 0:
+                self._debug("Discovery", f"Geen match (confidence={discovery.confidence:.1f})")
 
         # 0b. Check /plan prefix vroeg (voor skill matching de beschrijving vervangt)
         cli_mode = task.context.get("mode")
@@ -1677,7 +1683,8 @@ class Cortex:
             )
 
         # 6. Agent loop
-        total_tokens = 0
+        _pre_loop_tokens = total_tokens
+        _pre_loop_cost = total_cost
         iterations = 0
         final_response = ""
         task_errors: list[str] = []
@@ -1697,11 +1704,13 @@ class Cortex:
                 session_id=session_id,
                 task_errors=task_errors,
             )
+            total_tokens += _pre_loop_tokens
+            total_cost += _pre_loop_cost
             success = True
         except Exception as e:
             logger.error("Agent loop fout: {}", e)
             final_response = f"Er is een fout opgetreden: {e}"
-            total_cost = 0.0
+            total_cost = _pre_loop_cost
             consult_tokens = 0
             success = False
             task_errors.append(f"cortex: {type(e).__name__}: {e}")
@@ -1766,6 +1775,8 @@ class Cortex:
                     "Evaluator",
                     f"Gap gedetecteerd: [{eval_result.gap_type}] {eval_result.gap_reason}",
                 )
+            else:
+                self._debug("Evaluator", "Response beoordeeld als behulpzaam")
 
         # 7. Opslaan
         result = CycleResult(
@@ -1864,6 +1875,8 @@ class Cortex:
                 insight = await self._cerebellum.reflect(result, task.description)
                 if insight:
                     self._debug("Cerebellum", f"Geleerd: [{insight.category}] {insight.content[:60]}")
+                else:
+                    self._debug("Cerebellum", "Reflectie: geen nieuw inzicht")
             except Exception as e:
                 logger.warning("Cerebellum reflectie overgeslagen: {}", e)
 

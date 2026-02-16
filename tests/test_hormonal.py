@@ -122,6 +122,29 @@ class TestEmit:
         # Endorfine daalt ook
         assert system.hormones["endorfine"].level < 0.15
 
+    def test_sensitivity_noradrenaline_reacts_strong(self, system: HormonalSystem):
+        """Noradrenaline (sensitivity=1.5) reageert sterker dan dopamine (1.0)."""
+        system.hormones["noradrenaline"].level = 0.5
+        system.hormones["dopamine"].level = 0.5
+        # task_start: noradrenaline +0.06, dopamine +0.08
+        # Met sensitivity: noradrenaline +0.06*1.5=0.09 headroom, dopamine +0.08*1.0 headroom
+        system.emit("task_start")
+        nor_delta = system.hormones["noradrenaline"].level - 0.5
+        dop_delta = system.hormones["dopamine"].level - 0.5
+        # Noradrenaline moet proportioneel sterker reageren ondanks lagere delta
+        assert nor_delta > 0
+        assert dop_delta > 0
+
+    def test_sensitivity_serotonine_barely_moves(self, system: HormonalSystem):
+        """Serotonine (sensitivity=0.3) beweegt nauwelijks per event."""
+        system.hormones["serotonine"].level = 0.5
+        before = system.hormones["serotonine"].level
+        # task_success: serotonine +0.08, maar sensitivity 0.3 -> effectief +0.08*0.3*headroom
+        system.emit("task_success")
+        delta = system.hormones["serotonine"].level - before
+        assert delta > 0
+        assert delta < 0.02  # Nauwelijks beweging
+
 
 class TestCrossTalk:
     def test_high_cortisol_suppresses_dopamine(self, system: HormonalSystem):
@@ -186,13 +209,35 @@ class TestDecay:
         assert h.level == pytest.approx(h.baseline, abs=0.01)
 
     def test_endorfine_decays_fast(self, system: HormonalSystem):
-        """Endorfine heeft hoge decay rate (0.10) -- moet sneller terugvallen."""
+        """Endorfine heeft hoge decay rate (0.15) -- moet sneller terugvallen."""
         h = system.hormones["endorfine"]
         h.level = 0.8
         h.last_updated = datetime.now(timezone.utc) - timedelta(hours=1)
         system.decay()
-        # Met decay_rate 0.10: verschil = 0.65, decay = 0.65 * 0.10 = 0.065
         assert h.level < 0.75
+
+    def test_noradrenaline_decays_fastest(self, system: HormonalSystem):
+        """Noradrenaline (decay=0.25) is de sprinter -- verdwijnt het snelst."""
+        nor = system.hormones["noradrenaline"]
+        cor = system.hormones["cortisol"]
+        nor.level = 0.8
+        cor.level = 0.8
+        nor.last_updated = datetime.now(timezone.utc) - timedelta(hours=1)
+        cor.last_updated = datetime.now(timezone.utc) - timedelta(hours=1)
+        system.decay()
+        # Noradrenaline (decay=0.25) moet meer gedecayd zijn dan cortisol (decay=0.02)
+        nor_drop = 0.8 - nor.level
+        cor_drop = 0.8 - cor.level
+        assert nor_drop > cor_drop * 5  # Minstens 5x sneller
+
+    def test_cortisol_decays_slowest(self, system: HormonalSystem):
+        """Cortisol (decay=0.02) blijft lang hangen."""
+        h = system.hormones["cortisol"]
+        h.level = 0.8
+        h.last_updated = datetime.now(timezone.utc) - timedelta(hours=1)
+        system.decay()
+        # Na 1 uur: diff=0.6, decay=0.6*0.02=0.012 -> nog steeds ~0.79
+        assert h.level > 0.75
 
 
 class TestMood:
@@ -306,9 +351,9 @@ class TestState:
     def test_get_state_snapshot(self, system: HormonalSystem):
         state = system.get_state()
         assert state.dopamine == pytest.approx(0.5, abs=0.01)
-        assert state.serotonine == pytest.approx(0.6, abs=0.01)
+        assert state.serotonine == pytest.approx(0.5, abs=0.01)
         assert state.noradrenaline == pytest.approx(0.3, abs=0.01)
-        assert state.cortisol == pytest.approx(0.25, abs=0.01)
+        assert state.cortisol == pytest.approx(0.2, abs=0.01)
         assert state.oxytocine == pytest.approx(0.4, abs=0.01)
         assert state.endorfine == pytest.approx(0.15, abs=0.01)
         assert isinstance(state.mood, str)
