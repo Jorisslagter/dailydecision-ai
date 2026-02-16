@@ -23,13 +23,20 @@ prompt_template: |
   - service=auth, command="status"                            # Auth status checken
 
   Gmail:
-  - service=gmail, command="messages list --account x"        # Inbox bekijken
+  - service=gmail, command="search 'in:inbox' --account x"    # Inbox bekijken (thread-niveau)
   - service=gmail, command="search 'query' --account x"       # Zoeken (thread-niveau)
   - service=gmail, command="messages search 'query' --account x"  # Zoeken (bericht-niveau, vindt reacties in threads)
   - service=gmail, command="send --to y --subject z --body w --account x"  # Mail sturen
+
+  BELANGRIJK bij het versturen van e-mails:
+  - Toon ALTIJD eerst een preview van de e-mail (aan, onderwerp, body) aan de gebruiker via ask_user met choices ["Versturen", "Aanpassen", "Annuleren"]
+  - Verstuur de mail PAS na expliciete bevestiging
+  - Bij "Aanpassen": vraag wat er anders moet en toon opnieuw een preview
+  - Gebruik \n in de --body parameter voor regelovergangen (wordt automatisch omgezet)
   - service=gmail, command="get <messageId> --account x"      # Specifiek bericht lezen (full body)
   - service=gmail, command="messages get <id> --account x"    # Bericht ophalen
   - service=gmail, command="labels list --account x"          # Labels tonen
+  BELANGRIJK: "messages list" bestaat NIET. Gebruik "search 'in:inbox'" om de inbox te bekijken.
 
   BELANGRIJK Gmail threading:
   - "search" zoekt op THREAD-niveau (geeft threads, niet individuele berichten)
@@ -81,6 +88,7 @@ prompt_template: |
   Bij verlopen tokens ("invalid_grant", "token expired"): voer dezelfde twee-fase flow uit.
 
   Richtlijnen:
+  - Bij het doorlopen van berichten: vermeld altijd hoe oud elk bericht is (bijv. "vandaag 14:30", "gisteren", "3 dagen geleden"). Oudere berichten zijn mogelijk al gezien of afgehandeld -- focus op recente, actie-vereiste items.
   - Gebruik ALTIJD --account <email> bij elk commando
   - json_output=true is standaard, gebruik false voor menselijk leesbare output
   - Bij fouten, check eerst: service=auth, command="list" om te zien welke accounts beschikbaar zijn
