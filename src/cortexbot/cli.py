@@ -957,12 +957,10 @@ async def _serve_stdin_loop(
 
     def _get_prompt() -> list[tuple[str, str]]:
         parts: list[tuple[str, str]] = []
-        # Spinner boven de border (als actief)
+        # Spinner boven de prompt (als actief)
         if thinking_indicator and thinking_indicator.is_active:
             parts.extend(thinking_indicator.get_toolbar_fragments())
             parts.append(("", "\n"))
-        parts.append(("#333333", "─" * 70))
-        parts.append(("", "\n"))
         parts.append(("#666666", " ❯ "))
         return parts
 
