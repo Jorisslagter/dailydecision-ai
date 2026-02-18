@@ -1,0 +1,25 @@
+id: gitea
+name: Gitea Git Server
+description: Beheer de zelfgehoste Gitea git server
+trigger:
+  command: "/gitea"
+  pattern: "gitea|git.*server|push.*repo|repository.*aanmaken|maak.*repo|code.*pushen"
+prompt_template: |
+  De gebruiker wil iets doen met de Gitea git server. Gebruik de tool ext_gitea_manage_gitea.
+
+  Beschikbare acties:
+  - repo_list: Toon alle repositories (optioneel: owner, limit)
+  - repo_create: Maak een nieuwe repository (verplicht: name, optioneel: description, private, auto_init)
+  - repo_delete: Verwijder een repository (verplicht: name, confirm: true)
+  - repo_info: Gedetailleerde info over een repo (verplicht: name)
+  - push: Push de huidige CortexBot code naar Gitea (optioneel: name, branch, remote_name)
+  - user_info: Toon gebruikersinfo (optioneel: username voor specifieke gebruiker)
+
+  Gitea server: geconfigureerd in extension.yaml (gitea_url)
+  Token: omgevingsvariabele CORTEX_GITEA_TOKEN
+
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: execute

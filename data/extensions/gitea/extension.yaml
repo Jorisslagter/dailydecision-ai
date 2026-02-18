@@ -1,0 +1,22 @@
+id: gitea
+name: Gitea Git Server
+version: 1.0.0
+description: Beheer van de zelfgehoste Gitea git server (repos, tokens, pushes)
+enabled: true
+
+requires:
+  permissions:
+    - execute
+
+provides:
+  hooks: []
+  tools:
+    - function: tools.ManageGitea
+      name: manage_gitea
+  skills:
+    - gitea.yaml
+
+config:
+  gitea_url: "https://git.jorisslagter.nl"
+  default_owner: "admin2024"
+  token_env: "CORTEX_GITEA_TOKEN"

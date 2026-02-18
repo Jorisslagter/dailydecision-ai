@@ -158,6 +158,9 @@ class ConnectionManager:
             adapter = WhatsAppAdapter(config, self._bus, agent_profile)
             adapter.rate_limiter = self._rate_limiter
             return adapter
+        elif config.adapter_type == "web":
+            from cortexbot.connections.web import WebAdapter
+            return WebAdapter(config, self._bus, agent_profile)
         elif config.adapter_type == "gmail":
             from cortexbot.connections.gmail import GmailEventSource
             return GmailEventSource(config, self._bus, agent_profile)
@@ -516,6 +519,19 @@ async def _setup_core(
     tools.register(OpenRouterCall(settings, workspace))
     tools.register(OpenRouterListModels(settings))
 
+    # Vultr tools (Serverless Inference + Cloud API)
+    from cortexbot.tools.vultr import (
+        VultrGetInstance,
+        VultrListInferenceModels,
+        VultrListInstances,
+        VultrManageInstance,
+    )
+    tools.register(VultrListInferenceModels(settings))
+    if settings.vultr_api_key.get_secret_value():
+        tools.register(VultrListInstances(settings))
+        tools.register(VultrGetInstance(settings))
+        tools.register(VultrManageInstance(settings))
+
     # AskUser tool
     ask_user = AskUser(bus)
     tools.register(ask_user)
@@ -575,6 +591,10 @@ async def _setup_core(
     # ManageMemory tool: heeft hippocampus nodig, dus na Cortex creatie
     from cortexbot.tools.memory import ManageMemory
     tools.register(ManageMemory(cortex.hippocampus))
+
+    # SearchHistory tool: semantisch doorzoeken van alle conversatiehistorie
+    from cortexbot.tools.search_history import SearchHistory
+    tools.register(SearchHistory(cortex.hippocampus))
 
     # ManagePurposes tool (callback wordt later gezet na Hypothalamus init)
     from cortexbot.tools.purposes import ManagePurposes
@@ -734,6 +754,7 @@ async def _setup_core(
             bus=bus,
             settings=settings,
             require_integrity=settings.extensions_require_integrity,
+            skill_registry=skill_registry,
         )
         ext_count = await extension_registry.load_all()
         if ext_count > 0:
@@ -1785,7 +1806,7 @@ async def _run_serve(debug_timing: bool = False) -> None:
         actions = {
             "connection": (
                 "Je voelt verbinding. Onderzoek of er contacten zijn die aandacht verdienen:\n"
-                "1. Check recente VERZONDEN emails via gog_exec (sent items, laatste 48 uur) -- wie heb je laatst gemaild?\n"
+                "1. Check recente VERZONDEN emails via ext_gog_oauth_gog_exec (sent items, laatste 48 uur) -- wie heb je laatst gemaild?\n"
                 "2. Check WhatsApp sessies via manage_session (action=list_sessions) -- zijn er recente gesprekken?\n"
                 "3. Check je herinneringen (manage_memory) -- is er iemand die je al een tijdje niet gesproken hebt?\n\n"
                 "Beoordeel per contact: wanneer was het laatste contact, en is een follow-up gepast?\n"
@@ -2208,10 +2229,21 @@ async def _run_serve(debug_timing: bool = False) -> None:
             host=settings.dashboard_host,
             port=settings.dashboard_port,
             api_token=settings.dashboard_token,
+            hypothalamus=hypothalamus,
+            restart_event=restart_event,
         )
         try:
             await dashboard.start()
             _boot_log(f"Dashboard op http://{settings.dashboard_host}:{settings.dashboard_port}")
+
+            # Wire WebAdapter aan de dashboard WS hub
+            web_adapter = manager.get_adapter("web")
+            if web_adapter:
+                from cortexbot.connections.web import WebAdapter
+                if isinstance(web_adapter, WebAdapter):
+                    web_adapter.set_ws_hub(dashboard.ws_hub)
+                    dashboard.ws_hub._on_chat = web_adapter.handle_chat_message
+                    _boot_log("Web chat adapter gekoppeld aan dashboard")
         except Exception as e:
             logger.error("Dashboard start mislukt: {}", e)
             dashboard = None
@@ -2296,7 +2328,7 @@ async def _run_serve(debug_timing: bool = False) -> None:
 
         adapter_id = "awakening"
         bus.register_adapter(adapter_id)
-        task = AwakeTask(description=prompt, context={"awakening": True})
+        task = AwakeTask(description=prompt, context={"awakening": True, "max_iterations": 3})
         msg = AwakeMsg(
             task=task,
             source=adapter_id,
@@ -2307,7 +2339,7 @@ async def _run_serve(debug_timing: bool = False) -> None:
             # Wacht op response (wordt al getoond via debug panel ╰─>)
             await asyncio.wait_for(
                 bus.get_outbound(adapter_id=adapter_id),
-                timeout=30,
+                timeout=90,
             )
         except asyncio.TimeoutError:
             logger.warning("Awakening timeout")
@@ -2858,3 +2890,90 @@ def extensions_sign(
         encoding="utf-8",
     )
     console.print(f"\n[green]{len(hashes)} hashes geschreven naar {manifest_path}[/green]")
+
+
+@app.command(name="mesh-server")
+def mesh_server_cmd(
+    node_id: str = typer.Option(..., "--id", help="Unieke node identifier, bijv. sandbox-node"),
+    port: int = typer.Option(7200, "--port", help="Poort waarop de mesh server luistert"),
+    name: str = typer.Option("", "--name", help="Leesbare naam voor deze node (default: node_id)"),
+    role: str = typer.Option("worker", "--role", help="Node rol: general / worker / mobile"),
+    secret: str = typer.Option("", "--secret", help="Mesh Bearer token (overschrijft CORTEX_MESH_SECRET env var)"),
+    bind: str = typer.Option("0.0.0.0", "--bind", help="Bind adres (default: 0.0.0.0)"),
+) -> None:
+    """Start een lichtgewicht mesh peer node (geen volledige bot nodig).
+
+    Geschikt voor sandboxes, Termux en VPS peers die deel uitmaken van het mesh netwerk.
+    De node meldt zich aan met een lege tool set maar reageert op health checks en pings.
+
+    Vereisten:
+      - CORTEX_MESH_SECRET env var (of --secret optie)
+
+    Voorbeeld:
+      uv run python -m cortexbot mesh-server --id sandbox-node --port 7202
+    """
+    import asyncio as _asyncio
+    import os as _os
+    import signal as _signal
+
+    from aiohttp import web as _web
+
+    _setup_logging()
+
+    # Bepaal secret: CLI optie heeft voorrang op env var
+    mesh_secret = secret or _os.environ.get("CORTEX_MESH_SECRET", "")
+    if not mesh_secret:
+        # Probeer ook uit .env te lezen
+        try:
+            from dotenv import dotenv_values as _dv
+            _env = _dv(Path(".env")) if Path(".env").exists() else {}
+            mesh_secret = _env.get("CORTEX_MESH_SECRET", "")
+        except Exception:
+            pass
+
+    if not mesh_secret:
+        console.print(
+            "[red]CORTEX_MESH_SECRET is niet geconfigureerd.[/red]\n"
+            "Stel de env var in of gebruik --secret."
+        )
+        raise typer.Exit(1)
+
+    node_name = name or node_id
+
+    async def _run() -> None:
+        from cortexbot.mesh.models import MeshConfig, NodeCapabilities, NodeConfig
+        from cortexbot.mesh.registry import NodeRegistry
+        from cortexbot.mesh.server import MeshServer
+        from cortexbot.tools.registry import ToolRegistry
+
+        mesh_config = MeshConfig(
+            node=NodeConfig(id=node_id, name=node_name, role=role, api_port=port),
+            peers=[],
+            capabilities=NodeCapabilities(tags=["peer"]),
+        )
+
+        server = MeshServer(
+            mesh_config=mesh_config,
+            registry=NodeRegistry(),
+            tool_registry=ToolRegistry(),
+            secret=mesh_secret,
+            bind_host=bind,
+        )
+
+        await server.start()
+        console.print(f"[green]Mesh node '{node_id}' luistert op {bind}:{port}[/green]")
+
+        stop_event = _asyncio.Event()
+
+        def _handle_signal(*_: object) -> None:
+            stop_event.set()
+
+        loop = _asyncio.get_running_loop()
+        for sig in (_signal.SIGINT, _signal.SIGTERM):
+            loop.add_signal_handler(sig, _handle_signal)
+
+        await stop_event.wait()
+        console.print("\n[dim]Mesh node gestopt.[/dim]")
+        await server.stop()
+
+    asyncio.run(_run())
