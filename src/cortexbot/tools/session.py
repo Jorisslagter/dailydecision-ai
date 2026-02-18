@@ -40,8 +40,6 @@ class ManageSession(Tool):
         self._session_manager = session_manager
         self._llm = llm
         self._db = db
-        # Wordt gezet door Cortex per bericht
-        self.active_session_id: str = ""
 
     async def execute(self, action: str, reason: str = "", session_id: str = "", limit: int = 20, **kwargs: Any) -> str:
         # Valideer action
@@ -69,10 +67,9 @@ class ManageSession(Tool):
         if action == "clear_all":
             return await self._clear_all_sessions(reason)
 
-        if not self.active_session_id:
+        active_id = self.ctx.session_id if self.ctx else ""
+        if not active_id:
             return "Geen actieve sessie gevonden."
-
-        active_id = self.active_session_id
 
         if action == "end_session":
             logger.info("Sessie {} wordt afgesloten (reden: {})", active_id, reason or "geen")

@@ -417,6 +417,70 @@ class TestGogAuthFlow:
 # --- Helper function tests ---
 
 
+class TestDecodeEscapeSequences:
+    """Tests voor _decode_escape_sequences helper."""
+
+    def test_literal_newline_becomes_real_newline(self):
+        assert gog_tools._decode_escape_sequences("Hallo\\nWereld") == "Hallo\nWereld"
+
+    def test_literal_tab_becomes_real_tab(self):
+        assert gog_tools._decode_escape_sequences("col1\\tcol2") == "col1\tcol2"
+
+    def test_literal_return_becomes_real_return(self):
+        assert gog_tools._decode_escape_sequences("line\\r") == "line\r"
+
+    def test_text_without_escapes_unchanged(self):
+        plain = "Gewone tekst zonder speciale tekens"
+        assert gog_tools._decode_escape_sequences(plain) == plain
+
+    def test_dutch_characters_survive(self):
+        """Nederlandse tekens met accenten overleven de decoding."""
+        text = "Café résumé naïef\\nTweede regel"
+        result = gog_tools._decode_escape_sequences(text)
+        assert result == "Café résumé naïef\nTweede regel"
+
+    def test_multiple_newlines(self):
+        text = "Regel 1\\nRegel 2\\nRegel 3"
+        result = gog_tools._decode_escape_sequences(text)
+        assert result == "Regel 1\nRegel 2\nRegel 3"
+
+    def test_mixed_escapes(self):
+        text = "Header\\n\\tIndented\\nEnd"
+        result = gog_tools._decode_escape_sequences(text)
+        assert result == "Header\n\tIndented\nEnd"
+
+
+class TestDecodeEscapeInExecute:
+    """Integratie test: execute() decodeert escape sequences in command args."""
+
+    def setup_method(self):
+        gog_runner._gog_path = "/usr/bin/gog"
+        gog_runner._allowed_services = {"gmail"}
+        self.tool = gog_tools.GogExec()
+
+    def teardown_method(self):
+        gog_runner._gog_path = None
+        gog_runner._allowed_services = set()
+
+    @pytest.mark.asyncio
+    async def test_execute_decodes_body_newlines(self):
+        """Escaped \\n in --body wordt omgezet naar echte newline voor de runner."""
+        with patch.object(gog_runner, "run") as mock_run:
+            mock_run.return_value = gog_runner.GogResult(
+                stdout="sent", stderr="", returncode=0
+            )
+            await self.tool.execute(
+                service="gmail",
+                command="send --to x@y.nl --subject Test --body 'Hallo\\nGroet'",
+                json_output=False,
+            )
+            args = mock_run.call_args[0][0]
+            # De body moet een echte newline bevatten
+            body_idx = args.index("--body") + 1
+            assert "\n" in args[body_idx]
+            assert "\\n" not in args[body_idx]
+
+
 class TestAuthHelpers:
     def test_extract_email_from_parts(self):
         assert gog_tools._extract_email_from_parts(["add", "user@test.nl"]) == "user@test.nl"

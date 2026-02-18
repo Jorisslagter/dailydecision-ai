@@ -224,6 +224,9 @@ EVENT_MAP: dict[str, list[tuple[str, float]]] = {
     "healing_triggered": [
         ("cortisol", +0.05), ("serotonine", +0.06), ("endorfine", +0.04),
     ],
+    "performance_warning": [
+        ("cortisol", +0.06), ("noradrenaline", +0.08), ("dopamine", -0.03),
+    ],
 
     # ═══════════════════════════════════════════
     # MEMORY EVENTS
@@ -380,7 +383,7 @@ _IMPULSE_RULES: list[tuple[Callable[[dict[str, Hormone]], bool], HormonalImpulse
         HormonalImpulse("burnout", "Lage dopamine + serotonine -- andere aanpak suggereren"),
     ),
     (
-        lambda h: h.get("endorfine", Hormone("", 0, 0, 0)).level > 0.4,
+        lambda h: h.get("endorfine", Hormone("", 0, 0, 0)).level > 0.6,
         HormonalImpulse("euphoria", "Hoge endorfine -- enthousiast maar realistisch reflecteren"),
     ),
 ]
@@ -401,11 +404,11 @@ _DEFAULTS: dict[str, tuple[float, float, float]] = {
     # - Cortisol: bouwt langzaam op, blijft LANG hangen
     # - Serotonine: glaciaal traag, baseline mood over dagen
     "noradrenaline": (0.30, 0.25, 1.5),  # Sprinter: reageert sterk, verdwijnt snel
-    "dopamine": (0.50, 0.12, 1.0),       # Beloner: normaal reactief
-    "endorfine": (0.15, 0.15, 1.2),      # Runner's high: sterk maar kort
+    "dopamine": (0.50, 0.15, 1.0),       # Beloner: normaal reactief
+    "endorfine": (0.15, 0.25, 1.2),      # Runner's high: sterk maar kort
     "oxytocine": (0.40, 0.04, 0.6),      # Relatiebouwer: traag reactief
     "cortisol": (0.20, 0.02, 0.8),       # Stresshanger: bouwt langzaam op
-    "serotonine": (0.50, 0.01, 0.3),     # Fundament: nauwelijks per event
+    "serotonine": (0.50, 0.05, 0.3),     # Fundament: sneller naar baseline
 }
 
 # Geldige event namen (voor input validatie)
@@ -691,7 +694,7 @@ class HormonalSystem:
         """Structurele beslissingsmodifiers op basis van hormonale staat.
 
         Returns:
-            tier_bias: int (-1, 0, +1) voor model tier aanpassing
+            tier_bias: int (-2..+2) voor model tier aanpassing
             strategy_preference: str | None voor strategie voorkeur
             iteration_modifier: int voor max iteraties aanpassing
         """
@@ -706,11 +709,15 @@ class HormonalSystem:
         cortisol = self._hormones.get("cortisol")
         dopamine = self._hormones.get("dopamine")
 
-        # Tier bias
-        if noradrenaline and noradrenaline.level > 0.7:
-            tier_bias += 1  # Bias naar HEAVY
-        if cortisol and cortisol.level > 0.6:
-            tier_bias -= 1  # Bias naar MEDIUM (veiliger)
+        # Tier bias: [-2, +1] range -- EXPERT/Sonnet alleen via echte complexiteit
+        if noradrenaline and noradrenaline.level > 0.8:
+            tier_bias += 1  # Lichte bias omhoog (max HEAVY, niet EXPERT)
+        elif noradrenaline and noradrenaline.level > 0.6:
+            tier_bias += 1  # Lichte bias omhoog
+        if cortisol and cortisol.level > 0.8:
+            tier_bias -= 2  # Sterke bias omlaag (naar LIGHT)
+        elif cortisol and cortisol.level > 0.6:
+            tier_bias -= 1  # Lichte bias omlaag
 
         # Strategy preference
         if dopamine and dopamine.level > 0.7:
@@ -820,6 +827,12 @@ class HormonalSystem:
 
     async def _heartbeat_loop(self) -> None:
         """Achtergrond loop: decay, check impulsen, persist."""
+        import time as _time
+
+        prev_mood: str | None = None
+        last_idle_long: float = _time.monotonic()
+        _IDLE_LONG_SECS = 1800  # 30 minuten, timestamp-gebaseerd
+
         try:
             while True:
                 await asyncio.sleep(self._heartbeat_interval)
@@ -848,17 +861,29 @@ class HormonalSystem:
                         except Exception as e:
                             logger.error("Heartbeat impulse callback fout: {}", e)
 
-                # Pulse feedback callback
-                if self._on_pulse:
+                # Pulse feedback callback -- alleen bij mood-verandering of eerste pulse
+                current_mood = self.get_mood()
+                mood_changed = prev_mood is None or current_mood != prev_mood
+                if mood_changed:
+                    if prev_mood is not None:
+                        logger.info(
+                            "Heartbeat #{}: mood {} -> {}",
+                            self._heartbeat_count, prev_mood, current_mood,
+                        )
+                    prev_mood = current_mood
+
+                if self._on_pulse and mood_changed:
                     try:
                         state = self.get_state()
                         self._on_pulse(self._heartbeat_count, state, impulses)
                     except Exception as e:
                         logger.error("Heartbeat pulse callback fout: {}", e)
 
-                # Idle event bij elke 15e heartbeat (= ~30 min bij 120s interval)
-                if self._heartbeat_count % 15 == 0:
+                # Idle event: timestamp-gebaseerd (elke 30 min)
+                now_mono = _time.monotonic()
+                if now_mono - last_idle_long >= _IDLE_LONG_SECS:
                     self.emit("idle_long")
+                    last_idle_long = now_mono
 
                 # Persist (alleen als dirty)
                 await self.persist()
@@ -867,6 +892,30 @@ class HormonalSystem:
             logger.info(
                 "Hormonal heartbeat gestopt na {} beats", self._heartbeat_count
             )
+
+    async def force_pulse(self) -> tuple["HormonalState", list[HormonalImpulse]]:
+        """Forceer een heartbeat pulse (decay + impulse check). Retourneert (state, impulses)."""
+        self._heartbeat_count += 1
+        self.decay()
+        impulses = self.get_active_impulses()
+
+        if impulses and self._on_impulse:
+            try:
+                result = self._on_impulse(impulses)
+                if asyncio.iscoroutine(result):
+                    await result
+            except Exception as e:
+                logger.error("Force pulse impulse callback fout: {}", e)
+
+        if self._on_pulse:
+            try:
+                state = self.get_state()
+                self._on_pulse(self._heartbeat_count, state, impulses)
+            except Exception as e:
+                logger.error("Force pulse callback fout: {}", e)
+
+        await self.persist()
+        return self.get_state(), impulses
 
     async def stop_heartbeat(self) -> None:
         """Stop de heartbeat loop."""
@@ -972,9 +1021,13 @@ class HormonalSystem:
                 model=model,
                 temperature=0.3,
                 max_tokens=200,
+                caller="hormonal",
             )
 
             raw = response.content.strip()
+            if not raw:
+                logger.debug("Hormonal LLM: leeg antwoord ontvangen, skip")
+                return None
             # Strip eventuele markdown code fences
             if raw.startswith("```"):
                 raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()

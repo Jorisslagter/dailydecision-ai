@@ -1,0 +1,103 @@
+id: outgoing-invoice-create
+name: Outgoing Invoice Create
+description: Begeleidt het aanmaken van een uitgaande concept-factuur in Moneybird (contact zoeken, factuur aanmaken, bevestigen)
+
+trigger:
+  conditions:
+    - type: skill_active
+      value: moneybird
+    - type: message_pattern
+      pattern: "(?i)(factuur|invoice).*(aanmaken|klaarzetten|opstellen|maken|create)"
+  singleton: false
+
+settings:
+  priority: 5
+  min_trust_level: owner
+  timeout_minutes: 10
+  max_steps: 15
+  persist: true
+
+variables:
+  contact_query:
+    type: string
+    default: ""
+  contact_id:
+    type: string
+    default: ""
+  contact_name:
+    type: string
+    default: ""
+  administration:
+    type: string
+    default: "woodst"
+  description:
+    type: string
+    default: ""
+  amount:
+    type: string
+    default: ""
+  invoice_id:
+    type: string
+    default: ""
+  invoice_reference:
+    type: string
+    default: ""
+
+steps:
+  - id: find_contact
+    prompt_injection: |
+      De gebruiker wil een uitgaande factuur aanmaken in Moneybird.
+
+      1. Zoek het contact in Moneybird via ext_moneybird_moneybird:
+         action=list_contacts, administration={administration}, query={contact_query}
+      2. Als het contact niet gevonden wordt: maak het aan
+      3. Sla het contact_id en contact_name op
+
+      Als je meerdere matches vindt, vraag de gebruiker welk contact bedoeld wordt.
+    transitions:
+      - when:
+          type: tool_called
+          tool: ext_moneybird_moneybird
+        goto: create_draft
+        set:
+          contact_id: "{extract:Wat is het contact_id uit het Moneybird tool resultaat?}"
+          contact_name: "{extract:Wat is de bedrijfsnaam of contactnaam uit het Moneybird resultaat?}"
+      - when:
+          type: turns_in_step
+          value: 4
+        goto: create_draft
+
+  - id: create_draft
+    prompt_injection: |
+      Maak een concept factuur aan in Moneybird:
+
+      ext_moneybird_moneybird:
+        action=create_invoice
+        administration={administration}
+        contact_id={contact_id}
+
+      Voeg details toe als die bekend zijn (omschrijving, bedrag).
+      De factuur wordt als concept (draft) aangemaakt zodat de gebruiker deze kan reviewen.
+    transitions:
+      - when:
+          type: tool_called
+          tool: ext_moneybird_moneybird
+        goto: confirm
+        set:
+          invoice_id: "{extract:Wat is het factuur-ID uit het create_invoice resultaat?}"
+          invoice_reference: "{extract:Wat is het factuurnummer/referentie uit het resultaat?}"
+      - when:
+          type: turns_in_step
+          value: 3
+        goto: confirm
+
+  - id: confirm
+    prompt_injection: |
+      Concept factuur aangemaakt! Geef een overzicht:
+
+      - Klant: {contact_name}
+      - Factuur: {invoice_reference}
+      - Status: concept (draft)
+
+      De gebruiker kan de factuur nu bekijken en versturen in Moneybird.
+    terminal: true

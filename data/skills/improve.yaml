@@ -1,0 +1,9 @@
+id: improve
+name: Self-Improve
+trigger:
+  command_prefix: "/improve"
+prompt_template: |
+  Spawn een engineer subagent voor de volgende taak:
+  {user_input}
+
+  Gebruik: spawn_agent(role="engineer", task="...")

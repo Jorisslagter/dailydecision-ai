@@ -37,9 +37,6 @@ class RestartServer(Tool):
     ) -> None:
         self._restart_event = restart_event
         self._db = db
-        # Wordt gezet door Cortex voor restart context
-        self.active_session_id: str = ""
-        self.active_source: str = ""
 
     async def execute(self, reason: str = "", message: str = "", **kwargs: Any) -> str:
         # Valideer en sanitize de reden
@@ -51,17 +48,40 @@ class RestartServer(Tool):
                 reason = ""
 
         # Sla restart context op zodat de volgende instantie het kan laden
-        if self._db and self.active_session_id:
-            summary = message.strip() if message else reason or "Server herstart"
+        ctx = self.ctx
+        session_id = ctx.session_id if ctx else ""
+        source = ctx.source if ctx else ""
+        if self._db and session_id:
+            # Haal compaction samenvatting op als rijke context
+            compaction_summary = ""
+            try:
+                row = await self._db.fetch_one(
+                    "SELECT summary FROM compaction_summaries "
+                    "WHERE session_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (session_id,),
+                )
+                if row:
+                    compaction_summary = row["summary"]
+            except Exception:
+                pass
+
+            # Bouw samenvatting: expliciete prompt > compaction > reason > fallback
+            if message and message.strip():
+                summary = message.strip()
+            elif compaction_summary:
+                summary = compaction_summary
+            else:
+                summary = reason or "Server herstart"
+
             try:
                 await self._db.insert("restart_context", {
-                    "session_id": self.active_session_id,
+                    "session_id": session_id,
                     "reason": reason or "onbekend",
                     "summary": summary,
-                    "source": self.active_source,
+                    "source": source,
                     "consumed": 0,
                 })
-                logger.info("Restart context opgeslagen voor sessie {}", self.active_session_id)
+                logger.info("Restart context opgeslagen voor sessie {}", session_id)
             except Exception as e:
                 logger.warning("Kon restart context niet opslaan: {}", e)
 

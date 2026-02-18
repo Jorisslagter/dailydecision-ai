@@ -13,6 +13,7 @@ from cortexbot.mcp.transport import MCPTransport
 
 SCREENSHOT_DIR = Path(".playwright/screenshots")
 MAX_SCREENSHOTS = 50
+MAX_RESULT_CHARS = 50_000  # Beperk tool resultaten om LLM context niet te overspoelen
 
 
 class MCPClient:
@@ -112,7 +113,10 @@ class MCPClient:
             else:
                 parts.append(str(part))
 
-        return "\n".join(parts) if parts else "(geen output)"
+        result_text = "\n".join(parts) if parts else "(geen output)"
+        if len(result_text) > MAX_RESULT_CHARS:
+            result_text = result_text[:MAX_RESULT_CHARS] + "\n... (afgekapt na 50K tekens)"
+        return result_text
 
     def _save_screenshot(self, image_part: dict[str, Any]) -> str | None:
         """Sla base64 image data op als bestand. Retourneert pad of None bij fout."""

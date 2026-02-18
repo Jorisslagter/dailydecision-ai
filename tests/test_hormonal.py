@@ -445,7 +445,7 @@ class TestImpulses:
         assert "burnout" in names
 
     def test_high_endorfine_triggers_euphoria(self, system: HormonalSystem):
-        system.hormones["endorfine"].level = 0.5
+        system.hormones["endorfine"].level = 0.7
         impulses = system.get_active_impulses()
         names = [i.name for i in impulses]
         assert "euphoria" in names

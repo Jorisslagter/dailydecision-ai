@@ -11,6 +11,8 @@ conditions:
     value: "every 6h"
   - type: day_of_week
     value: "mon,tue,wed,thu,fri,sat"
+  - type: circadian_phase
+    value: "ochtend,focus,afrondend"
 priority: 2
 max_daily_runs: 3
 max_tokens_per_run: 20000

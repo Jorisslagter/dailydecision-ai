@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -50,12 +51,15 @@ class ConnectionManager:
 
     _MAX_CONTACT_CACHE = 500
 
-    def __init__(self, bus: Any, settings: Any, db: Any = None) -> None:
+    def __init__(
+        self, bus: Any, settings: Any, db: Any = None, error_capture: Any = None,
+    ) -> None:
         from cortexbot.bus.queue import MessageBus
         from cortexbot.security.rate_limiter import ConnectionRateLimiter
         self._bus: MessageBus = bus
         self._settings = settings
         self._db = db
+        self._error_capture = error_capture
         self._adapters: dict[str, Any] = {}
         self._agents: dict[str, Any] = {}
         self._tasks: list[asyncio.Task] = []
@@ -122,6 +126,7 @@ class ConnectionManager:
                     trigger=conn_data.get("permissions", {}).get("trigger", True),
                     signal=conn_data.get("permissions", {}).get("signal", False),
                 ),
+                interrupt_policy=conn_data.get("interrupt_policy", "always"),
                 settings=conn_data.get("settings", {}),
             )
 
@@ -153,6 +158,9 @@ class ConnectionManager:
             adapter = WhatsAppAdapter(config, self._bus, agent_profile)
             adapter.rate_limiter = self._rate_limiter
             return adapter
+        elif config.adapter_type == "gmail":
+            from cortexbot.connections.gmail import GmailEventSource
+            return GmailEventSource(config, self._bus, agent_profile)
         else:
             logger.error("Onbekend adapter type: {}", config.adapter_type)
             return None
@@ -223,6 +231,13 @@ class ConnectionManager:
         """Geef mapping van connection_id -> agent profile naam."""
         return {
             adapter_id: adapter.agent_profile.name
+            for adapter_id, adapter in self._adapters.items()
+        }
+
+    def get_connection_settings(self) -> dict[str, dict[str, Any]]:
+        """Geef mapping van connection_id -> connection settings."""
+        return {
+            adapter_id: adapter.config.settings
             for adapter_id, adapter in self._adapters.items()
         }
 
@@ -385,14 +400,30 @@ class ConnectionManager:
         except Exception as e:
             logger.warning("Auto-create contact mislukt: {}", e)
 
+    async def _handle_outbound_error(
+        self, error: Exception, task_id: str, adapter_id: str,
+    ) -> None:
+        """Callback voor outbound delivery fouten -- capture via ErrorCapture."""
+        if not self._error_capture:
+            return
+        await self._error_capture.capture(
+            subsystem="outbound_delivery",
+            error=error,
+            task_id=task_id,
+            context={"adapter_id": adapter_id},
+        )
+
     def setup_contact_resolvers(self) -> None:
-        """Koppel contact resolver, creator en agent resolver aan alle adapters."""
+        """Koppel contact resolver, creator, agent resolver en error callback aan alle adapters."""
         for adapter in self._adapters.values():
             adapter.contact_resolver = self.resolve_contact
             adapter.contact_creator = self.create_contact
             # Koppel agent resolver als de adapter het ondersteunt
             if hasattr(adapter, "agent_resolver"):
                 adapter.agent_resolver = self.get_agent
+            # Koppel outbound error callback
+            if self._error_capture:
+                adapter.on_outbound_error = self._handle_outbound_error
 
 
 # --- Core setup helper ---
@@ -455,7 +486,7 @@ async def _setup_core(
     )
 
     tools = ToolRegistry()
-    tools.register(ReadFile(workspace))
+    tools.register(ReadFile(workspace, protected_patterns=settings.protected_patterns))
     tools.register(WriteFile(workspace, protected_patterns=settings.protected_patterns))
     tools.register(EditFile(workspace, protected_patterns=settings.protected_patterns))
     tools.register(ListDir(workspace))
@@ -470,11 +501,20 @@ async def _setup_core(
 
     # Search tools
     tools.register(GrepSearch(workspace))
-    tools.register(GlobFind(workspace))
+    tools.register(GlobFind(workspace, protected_patterns=settings.protected_patterns))
 
     # Web tools
     tools.register(WebSearch(settings.search_api_url, settings.search_api_key))
     tools.register(WebFetch(max_size_kb=settings.web_fetch_max_size_kb))
+
+    # Ambient context
+    from cortexbot.tools.ambient import FetchAmbientContext
+    tools.register(FetchAmbientContext())
+
+    # OpenRouter tools
+    from cortexbot.tools.openrouter import OpenRouterCall, OpenRouterListModels
+    tools.register(OpenRouterCall(settings, workspace))
+    tools.register(OpenRouterListModels(settings))
 
     # AskUser tool
     ask_user = AskUser(bus)
@@ -552,10 +592,44 @@ async def _setup_core(
     # ManageSkills tool + SkillRegistry
     from cortexbot.brain.skills import SkillRegistry
     from cortexbot.tools.skills import ManageSkills
-    skill_registry = SkillRegistry(settings.skills_dir)
+    known_tool_names = {t.name for t in tools.list_tools()}
+    skill_registry = SkillRegistry(settings.skills_dir, known_tool_names=known_tool_names)
     skill_registry.load()
     cortex._skill_registry = skill_registry
     tools.register(ManageSkills(settings.skills_dir, on_changed=skill_registry.load))
+
+    # Circadiaans ritme
+    circadian = None
+    if settings.circadian_enabled:
+        from cortexbot.brain.circadian import CircadianSystem
+        from cortexbot.tools.circadian import ManageCircadian
+        circadian = CircadianSystem(settings.circadian_config_path)
+        cortex._circadian = circadian
+        tools.register(ManageCircadian(circadian))
+        phase = circadian.get_current_phase()
+        if phase:
+            logger.info("Circadian: {} ({})", phase.label, phase.id)
+        else:
+            logger.info("Circadian: geen actieve fase")
+
+    # CBS Flows (stateful multi-turn behavioral flows)
+    from cortexbot.brain.cbs import FlowRegistry, FlowEngine
+    from cortexbot.tools.flows import ManageFlows
+    cbs_registry = FlowRegistry(settings.cbs_dir)
+    cbs_registry.load()
+    cbs_engine = FlowEngine(
+        registry=cbs_registry,
+        db=db,
+        hormonal=cortex._hormonal,
+        llm=cortex._llm,
+        light_model=settings.model_light,
+    )
+    await cbs_engine.initialize()
+    cortex._cbs_engine = cbs_engine
+    tools.register(ManageFlows(cbs_registry, cbs_engine, on_reload=cbs_registry.load))
+
+    # CBS context voor Cerebellum promotie pipeline
+    cortex.cerebellum.set_cbs_context(settings.cbs_dir, cbs_registry)
 
     # Mesh netwerk (optioneel)
     mesh_server = None
@@ -585,9 +659,9 @@ async def _setup_core(
                 secret=mesh_secret,
                 bind_host=settings.mesh_bind_host,
                 rate_limit_per_min=settings.mesh_rate_limit_per_min,
-                tls_cert_path=str(settings.mesh_tls_cert_path) if str(settings.mesh_tls_cert_path) else "",
-                tls_key_path=str(settings.mesh_tls_key_path) if str(settings.mesh_tls_key_path) else "",
-                tls_ca_path=str(settings.mesh_tls_ca_path) if str(settings.mesh_tls_ca_path) else "",
+                tls_cert_path=str(settings.mesh_tls_cert_path) if settings.mesh_tls_cert_path != Path("") else "",
+                tls_key_path=str(settings.mesh_tls_key_path) if settings.mesh_tls_key_path != Path("") else "",
+                tls_ca_path=str(settings.mesh_tls_ca_path) if settings.mesh_tls_ca_path != Path("") else "",
             )
             tools.register(QueryNodes(mesh_registry, local_node_id=mesh_config.node.id))
             logger.info("Mesh netwerk geconfigureerd: node={}", mesh_config.node.id)
@@ -609,9 +683,44 @@ async def _setup_core(
             web_fetch.set_tool_registry(tools)
 
     # Hook registry (altijd aanwezig, ook zonder extensions)
-    from cortexbot.brain.hooks import HookRegistry
+    from cortexbot.brain.hooks import HookPoint, HookRegistry, HookResult
     hook_registry = HookRegistry()
     cortex._hook_registry = hook_registry
+
+    # Circadian gate hook: blokkeer outbound messaging buiten werktijd
+    if circadian:
+        _GATED_TOOLS = {"send_message", "relay_to_owner", "save_memo"}
+
+        async def _circadian_gate(
+            data: Any = None, tool_name: str = "", arguments: dict | None = None,
+            task: Any = None, **_: Any,
+        ) -> HookResult:
+            if tool_name not in _GATED_TOOLS:
+                return HookResult()
+            if not circadian.has_restriction("no_client_messaging"):
+                return HookResult()
+            # Owner-berichten altijd toestaan
+            args = arguments or {}
+            if tool_name == "relay_to_owner":
+                return HookResult()  # relay_to_owner gaat altijd naar owner
+            # send_message: check of het naar een owner connection gaat
+            target = args.get("connection_id", "") or args.get("target", "")
+            if task and hasattr(task, "context"):
+                source = task.context.get("source", "")
+                if source and target == source:
+                    # Reply naar dezelfde source als inbound -> owner sessie, toestaan
+                    return HookResult()
+            phase = circadian.get_current_phase()
+            phase_label = phase.label if phase else "onbekend"
+            return HookResult(
+                block=True,
+                reason=f"Circadiaans ritme ({phase_label}): geen klantberichten buiten werktijd",
+            )
+
+        hook_registry.register(
+            HookPoint.PRE_TOOL_CALL, _circadian_gate,
+            name="circadian_gate", priority=10,
+        )
 
     # Extension registry
     extension_registry = None
@@ -629,15 +738,16 @@ async def _setup_core(
         ext_count = await extension_registry.load_all()
         if ext_count > 0:
             logger.info("{} extensions geladen", ext_count)
+        cortex._extension_registry = extension_registry
 
     return (
         db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry,
         mesh_server, mesh_client, mesh_registry, mesh_config,
-        process_registry,
+        process_registry, circadian,
     )
 
 
-async def _run_chat(message: str | None = None, rebirth: bool = False, new_session: bool = False) -> None:
+async def _run_chat(message: str | None = None, rebirth: bool = False, new_session: bool = False, debug_timing: bool = False) -> None:
     """Start het chat systeem."""
     from cortexbot.brain.io import TaskParser
 
@@ -649,9 +759,16 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
         await cortex.reset()
 
     # Laad connection configuratie
-    manager = ConnectionManager(bus, settings, db=db)
+    manager = ConnectionManager(bus, settings, db=db, error_capture=cortex.error_capture)
     manager.load_config()
     cortex._connections_info = manager.get_connections_info()
+
+    # Registreer interrupt policies per connection bij de Cortex
+    for adapter_id, adapter in manager.adapters.items():
+        if hasattr(adapter, "config"):
+            cortex._interrupt_policies[adapter_id] = getattr(
+                adapter.config, "interrupt_policy", "always"
+            )
 
     # Update send_message tool met bekende connecties en agent mapping
     from cortexbot.tools.messaging import SendMessage
@@ -659,6 +776,7 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
     if isinstance(send_tool, SendMessage):
         send_tool.update_known_connections(list(manager.adapters.keys()))
         send_tool.update_connection_agent_map(manager.get_connection_agent_map())
+        send_tool.update_connection_settings(manager.get_connection_settings())
 
     # Koppel config reload callback aan ManageAgents tool
     from cortexbot.tools.agents import ManageAgents
@@ -679,7 +797,7 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
         # Enkel bericht modus -- serve-stijl formatting
         from cortexbot.brain.io import ServeFormatter
         parser = TaskParser()
-        formatter = ServeFormatter()
+        formatter = ServeFormatter(debug_timing=debug_timing)
 
         cortex.on_debug = formatter.debug
         cortex.on_agent_context = formatter.agent_context
@@ -818,7 +936,7 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
 
         # Configureer CLI adapter met serve-stijl formatting
         from cortexbot.brain.io import ServeFormatter
-        formatter = ServeFormatter()
+        formatter = ServeFormatter(debug_timing=debug_timing)
         parser = TaskParser()
         cli_adapter._formatter = formatter
         cli_adapter._parser = parser
@@ -878,6 +996,7 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
     if extension_registry:
         for ext_id in list(extension_registry._manifests):
             await extension_registry.unload(ext_id)
+    await cortex.shutdown()
     await cortex.session_manager.cancel_pending_compactions()
     await manager.stop_all()
     if mcp_manager:
@@ -901,6 +1020,7 @@ async def _serve_stdin_loop(
     cortex: Any,
     agent_profile: Any,
     shutdown_event: asyncio.Event | None = None,
+    restart_event: asyncio.Event | None = None,
     render_response: Any = None,
     thinking_indicator: Any = None,
 ) -> None:
@@ -939,15 +1059,65 @@ async def _serve_stdin_loop(
         current_mode[0] = current_mode[0].next()
         event.app.invalidate()
 
+    # Multi-level Esc: 1x=stream stop, 2x=graceful, 3x=hard cancel
+    _esc_state: dict[str, Any] = {"level": 0, "last_time": 0.0}
+    _ESC_WINDOW = 2.0  # seconden voor level escalatie
+    _ESC_LABELS = {
+        1: "\n  [yellow]Stream gestopt (Esc)[/yellow]",
+        2: "\n  [yellow bold]Afronden... (2x Esc)[/yellow bold]",
+        3: "\n  [red bold]Afgebroken (3x Esc)[/red bold]",
+    }
+
     @bindings.add("escape")
     def _cancel(event: Any) -> None:
-        cortex.request_cancel()
-        console.print("\n  [yellow]Onderbroken (Esc)[/yellow]")
+        now = time.monotonic()
+        prev_level = _esc_state["level"]
+        if now - _esc_state["last_time"] > _ESC_WINDOW:
+            prev_level = 0  # reset na timeout
+        new_level = min(prev_level + 1, 3)
+        _esc_state["level"] = new_level
+        _esc_state["last_time"] = now
+        # Alleen printen en cancelen bij level-verhoging
+        if new_level > prev_level:
+            cortex.request_cancel(new_level)
+            console.print(_ESC_LABELS.get(new_level, f"\n  [yellow]Onderbroken (level {new_level})[/yellow]"))
 
     @bindings.add("c-c")
     def _ctrl_c(event: Any) -> None:
         """Ctrl+C: sluit prompt_toolkit af zodat shutdown kan starten."""
         event.app.exit(exception=KeyboardInterrupt)
+
+    @bindings.add("c-r")
+    def _ctrl_r(event: Any) -> None:
+        """Ctrl+R: trigger een server restart met context-behoud."""
+        if restart_event and not restart_event.is_set():
+            console.print("\n  [bold yellow]Herstart bezig... even geduld.[/bold yellow]")
+
+            async def _save_and_restart() -> None:
+                # Sla restart context op zodat de bot weet waar hij was
+                try:
+                    db = cortex._db
+                    sid = session_id
+                    summary = ""
+                    row = await db.fetch_one(
+                        "SELECT summary FROM compaction_summaries "
+                        "WHERE session_id = ? ORDER BY created_at DESC LIMIT 1",
+                        (sid,),
+                    )
+                    if row:
+                        summary = row["summary"]
+                    await db.insert("restart_context", {
+                        "session_id": sid,
+                        "reason": "Ctrl+R handmatige herstart",
+                        "summary": summary or "Handmatige herstart via Ctrl+R",
+                        "source": adapter_id,
+                        "consumed": 0,
+                    })
+                except Exception:
+                    pass
+                restart_event.set()
+
+            asyncio.ensure_future(_save_and_restart())
 
     _mode_colors = {
         ExecutionMode.AUTO: "ansigreen",
@@ -956,20 +1126,19 @@ async def _serve_stdin_loop(
     }
 
     def _get_prompt() -> list[tuple[str, str]]:
-        parts: list[tuple[str, str]] = []
-        # Spinner boven de prompt (als actief)
-        if thinking_indicator and thinking_indicator.is_active:
-            parts.extend(thinking_indicator.get_toolbar_fragments())
-            parts.append(("", "\n"))
-        parts.append(("#666666", " ❯ "))
-        return parts
+        return [("#666666", " ❯ ")]
 
     def _toolbar() -> list[tuple[str, str]]:
+        parts: list[tuple[str, str]] = []
+        # Spinner in toolbar (vaste hoogte, voorkomt ghost text door
+        # dynamische prompthoogte bij patch_stdout redraws)
+        if thinking_indicator and thinking_indicator.is_active:
+            parts.extend(thinking_indicator.get_toolbar_fragments())
+            parts.append(("#666666", "  │"))
         mode = current_mode[0]
         color = _mode_colors[mode]
-        parts: list[tuple[str, str]] = []
         parts.append((f"bold {color}", f"  {mode.value} mode"))
-        parts.append(("#666666", "  shift+tab to cycle | esc to cancel"))
+        parts.append(("#666666", "  shift+tab to cycle | esc to cancel | ctrl+r restart"))
         return parts
 
     pt_session = PromptSession(
@@ -1017,6 +1186,18 @@ async def _serve_stdin_loop(
             if not line:
                 continue
 
+            # Serve-specifieke commando's
+            if line == "/hormonal_pulse":
+                state, impulses = await cortex.hormonal.force_pulse()
+                impulse_str = ", ".join(i.name for i in impulses) if impulses else "geen"
+                console.print(
+                    f"  [bold]Hormonal pulse geforceerd[/bold] (#{cortex.hormonal._heartbeat_count})\n"
+                    f"  Mood: {state.mood} | D={state.dopamine:.2f} S={state.serotonine:.2f} "
+                    f"N={state.noradrenaline:.2f} C={state.cortisol:.2f} O={state.oxytocine:.2f} E={state.endorfine:.2f}\n"
+                    f"  Impulsen: {impulse_str}"
+                )
+                continue
+
             # Als er een ask_user wacht, stuur antwoord als reply
             if _pending_correlation:
                 corr_id = _pending_correlation.pop(0)
@@ -1037,6 +1218,9 @@ async def _serve_stdin_loop(
                 )
                 await bus.publish_inbound(reply_msg)
                 continue
+
+            # Reset escape level bij nieuwe input
+            _esc_state["level"] = 0
 
             task = parser.parse(line)
             task.context["mode"] = current_mode[0]
@@ -1083,8 +1267,15 @@ async def _serve_stdin_loop(
             except asyncio.TimeoutError:
                 continue
 
-            # Achtergrondnotificaties worden al getoond via _serve_debug, skippen
+            # Interrupt notificaties tonen, overige achtergrondnotificaties skippen
             if response.notification_type:
+                if response.notification_type == "interrupt":
+                    urgency = response.metadata.get("urgency", "normal")
+                    src = response.metadata.get("interrupt_source", "?")
+                    if urgency == "urgent":
+                        console.print(f"  [bold yellow]>> [{src}] {response.content}[/bold yellow]")
+                    else:
+                        console.print(f"  [dim cyan]> [{src}] {response.content}[/dim cyan]")
                 continue
 
             # ask_user met choices: toon genummerde opties, wacht op antwoord via prompt
@@ -1279,7 +1470,7 @@ def _render_boot_dashboard(
     console.print()
 
 
-async def _run_serve() -> None:
+async def _run_serve(debug_timing: bool = False) -> None:
     """Start CortexBot in headless modus met stdin input."""
     from datetime import datetime as _dt
 
@@ -1298,7 +1489,7 @@ async def _run_serve() -> None:
         (
             db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry,
             mesh_server, mesh_client, mesh_registry, mesh_config,
-            process_registry,
+            process_registry, circadian,
         ) = await asyncio.wait_for(
             _setup_core(restart_event=restart_event, shutdown_event=shutdown_event),
             timeout=15.0,
@@ -1329,7 +1520,7 @@ async def _run_serve() -> None:
         return
 
     # Tijdens boot: stille debug (alleen loggen, niet printen)
-    def _silent_debug(mod: str, msg: str) -> None:
+    def _silent_debug(mod: str, msg: str, elapsed_ms: int | None = None) -> None:
         logger.debug("{}: {}", mod, msg)
 
     cortex.on_debug = _silent_debug
@@ -1339,7 +1530,7 @@ async def _run_serve() -> None:
 
     # Geunificeerde formatter voor serve-stijl output (toolbar_mode: spinner via toolbar)
     from cortexbot.brain.io import ServeFormatter
-    _serve_fmt = ServeFormatter(console, toolbar_mode=True)
+    _serve_fmt = ServeFormatter(console, toolbar_mode=True, debug_timing=debug_timing)
 
     bus.on_inbound(cortex.handle_message)
     bus.configure_debounce(
@@ -1351,7 +1542,7 @@ async def _run_serve() -> None:
     dispatch_task = asyncio.create_task(bus.dispatch_inbound())
 
     _boot_log("Connections laden...")
-    manager = ConnectionManager(bus, settings, db=db)
+    manager = ConnectionManager(bus, settings, db=db, error_capture=cortex.error_capture)
     manager.load_config()
     cortex._connections_info = manager.get_connections_info()
 
@@ -1361,6 +1552,7 @@ async def _run_serve() -> None:
     if isinstance(send_tool, SendMessage):
         send_tool.update_known_connections(list(manager.adapters.keys()))
         send_tool.update_connection_agent_map(manager.get_connection_agent_map())
+        send_tool.update_connection_settings(manager.get_connection_settings())
 
     # Koppel config reload callback aan ManageAgents tool
     from cortexbot.tools.agents import ManageAgents
@@ -1388,6 +1580,26 @@ async def _run_serve() -> None:
         permission_level=PermissionLevel.ADMIN,
     )
 
+    # Vaste reply_to voor autonome taken (purposes + impulsen) zodat ze
+    # altijd dezelfde sessie delen, ongeacht welke DM/kanaal-sessie
+    # toevallig het meest recent actief was.
+    _AUTONOMOUS_REPLY_TO = "__autonomous__"
+
+    async def _get_autonomous_session_user_id() -> str | None:
+        """Haal user_id op uit een bestaande owner sessie, of gebruik fallback."""
+        info = await cortex.session_manager.get_active_session_by_source(owner_conn_id) if owner_conn_id else None
+        if info:
+            return info[2]  # user_id
+        return owner_conn_settings.get("owner_id", "") or None
+
+    # --- Circadian boot log ---
+    if circadian:
+        phase = circadian.get_current_phase()
+        if phase:
+            _boot_log(f"Circadian: {phase.label} ({phase.id})")
+        else:
+            _boot_log("Circadian: geen actieve fase")
+
     # --- Hypothalamus (Purpose Driver) ---
     hypothalamus = None
     if settings.purpose_enabled:
@@ -1401,26 +1613,49 @@ async def _run_serve() -> None:
             prompt: str,
             max_tokens: int,
             notify_targets: list[NotifyTarget],
+            prefetch_steps: dict | None = None,
+            prefetch_timeout: int = 60,
         ) -> None:
-            """Callback: stuur purpose als InboundMessage door de Cortex pipeline."""
+            """Callback: stuur purpose als InboundMessage door een vaste autonome sessie."""
+            _user_id = await _get_autonomous_session_user_id()
+            if not owner_conn_id or _user_id is None:
+                logger.warning("Purpose '{}' overgeslagen: geen owner connectie/user_id", purpose_id)
+                await hypothalamus.record_result(purpose_id, False, 0, "Geen owner connectie")
+                return
+
+            # Prefetch: data ophalen voor LLM-call
+            if prefetch_steps:
+                from cortexbot.brain.prefetch import execute_prefetch, inject_prefetch_results
+                logger.info("Purpose '{}' prefetch starten ({} stappen)", purpose_id, len(prefetch_steps))
+                prefetch_results = await execute_prefetch(
+                    prefetch_steps, tools, timeout=prefetch_timeout,
+                )
+                prompt = inject_prefetch_results(prompt, prefetch_results)
+                logger.info("Purpose '{}' prefetch compleet, prompt={} chars", purpose_id, len(prompt))
+
             task = HypTask(
                 description=prompt,
-                context={"purpose_id": purpose_id, "max_tokens_per_run": max_tokens},
+                context={"purpose_id": purpose_id, "max_tokens_per_run": max_tokens, "_autonomous": True},
             )
-            bus.register_adapter("hypothalamus")
+
+            # Result future voor token tracking (in-memory registry, niet in task.context)
+            result_future: asyncio.Future[HypOutbound] = asyncio.get_event_loop().create_future()
+            correlation_id = uuid.uuid4().hex[:12]
+            cortex.register_result_future(correlation_id, result_future)
+
             msg = HypInbound(
                 task=task,
-                source="hypothalamus",
+                source=owner_conn_id,
+                reply_to=_AUTONOMOUS_REPLY_TO,
+                session_id=_user_id,  # Discord user ID, nodig voor sessie-hash matching
+                correlation_id=correlation_id,
                 agent_profile=main_agent,
             )
             await bus.publish_inbound(msg)
 
-            # Wacht op response
+            # Wacht op response via future
             try:
-                response = await asyncio.wait_for(
-                    bus.get_outbound(adapter_id="hypothalamus"),
-                    timeout=300,
-                )
+                response = await asyncio.wait_for(result_future, timeout=300)
                 # Trek consultation tokens af: die tellen niet mee voor het purpose budget
                 total_tokens = response.metadata.get("tokens", 0)
                 consult_tokens = response.metadata.get("consultation_tokens", 0)
@@ -1466,6 +1701,8 @@ async def _run_serve() -> None:
             except asyncio.TimeoutError:
                 logger.error("Purpose {} timeout na 300s", purpose_id)
                 await hypothalamus.record_result(purpose_id, False, 0, "Timeout")
+            finally:
+                cortex.unregister_result_future(correlation_id)
 
         def _pulse_feedback(pulse_nr: int, summary: list[dict[str, str]]) -> None:
             """Toon compacte pulse samenvatting in serve console."""
@@ -1493,6 +1730,7 @@ async def _run_serve() -> None:
             on_pulse=_pulse_feedback,
             known_connections=list(manager.adapters.keys()),
             error_capture=cortex.error_capture,
+            circadian=circadian,
         )
         await hypothalamus.initialize()
         hypothalamus.start_pulse_loop()
@@ -1506,9 +1744,127 @@ async def _run_serve() -> None:
         _boot_log(f"Hypothalamus: {len(hypothalamus.purposes)} purposes")
 
     # --- Hormonal Heartbeat ---
+    from cortexbot.bus.events import InboundMessage  # noqa: E402
+
+    _impulse_cooldowns: dict[str, float] = {}  # impulse_name -> last_action_time
+    _IMPULSE_COOLDOWN_SECS = 1800  # 30 minuten cooldown per impuls-type
+
     def _hormonal_impulse_handler(impulses: list) -> None:
+        """Vertaal hormonale impulsen naar concrete acties.
+
+        Elke impuls-type heeft een cooldown om herhaalde acties te voorkomen.
+        Acties worden als taak door de bus gestuurd.
+        """
+        import time as _time
+
+        now = _time.time()
         names = ", ".join(i.name for i in impulses)
         logger.info("Hormonal impulsen actief: {}", names)
+
+        for impulse in impulses:
+            # Cooldown check
+            last_action = _impulse_cooldowns.get(impulse.name, 0)
+            if now - last_action < _IMPULSE_COOLDOWN_SECS:
+                continue
+
+            action_prompt = _get_impulse_action(impulse.name)
+            if not action_prompt:
+                continue
+
+            # Markeer cooldown
+            _impulse_cooldowns[impulse.name] = now
+            logger.info("Hormonal actie getriggerd: {} -> {}", impulse.name, action_prompt[:60])
+
+            # Stuur als autonome taak door de bus
+            asyncio.get_event_loop().create_task(
+                _execute_impulse_action(impulse.name, action_prompt)
+            )
+
+    def _get_impulse_action(name: str) -> str:
+        """Bepaal de actie-prompt voor een impuls-type. Retourneert lege string als geen actie nodig."""
+        actions = {
+            "connection": (
+                "Je voelt verbinding. Onderzoek of er contacten zijn die aandacht verdienen:\n"
+                "1. Check recente VERZONDEN emails via gog_exec (sent items, laatste 48 uur) -- wie heb je laatst gemaild?\n"
+                "2. Check WhatsApp sessies via manage_session (action=list_sessions) -- zijn er recente gesprekken?\n"
+                "3. Check je herinneringen (manage_memory) -- is er iemand die je al een tijdje niet gesproken hebt?\n\n"
+                "Beoordeel per contact: wanneer was het laatste contact, en is een follow-up gepast?\n"
+                "STRATEGISCHE AFWEGING: Niet elk contact verdient een follow-up. Overweeg:\n"
+                "- Is er een concrete aanleiding? (open vraag, belofte, afspraak)\n"
+                "- Is stilte misschien beter? (geef de ander ruimte, vermijd pusherig overkomen)\n"
+                "- Is het de juiste timing? (niet op onhandige momenten)\n"
+                "- Zou de eigenaar dit zelf ook doen?\n"
+                "Als er geen duidelijke aanleiding is: doe NIETS. Geen berichtje 'om even te checken'.\n"
+                "Alleen berichten bij concrete aanleiding (openstaande vraag, afspraak, belofte).\n"
+                "BELANGRIJK: Stuur ALLEEN naar connections die al actief zijn. Nooit naar nieuwe nummers."
+            ),
+            "curiosity": (
+                "Je bent nieuwsgierig. Kijk in je recente taken en herinneringen: is er "
+                "een onderwerp waar je dieper in kunt duiken? Zoek iets interessants op "
+                "en sla het op als kennis. Houd het bij 1-2 tool calls."
+            ),
+            "drive": (
+                "Je voelt drive. Check je takenlijst en purposes: is er een taak die "
+                "je proactief kunt oppakken? Kies de belangrijkste en ga ermee aan de slag."
+            ),
+            "caution": (
+                "Je voelt spanning. Check je recente error logs en healing log: zijn er "
+                "terugkerende problemen die aandacht nodig hebben? Zo ja, probeer ze te fixen."
+            ),
+        }
+        return actions.get(name, "")
+
+    # Impulsen die werk of klantcontact impliceren
+    _WORK_IMPULSES = {"connection", "drive"}
+
+    async def _execute_impulse_action(impulse_name: str, prompt: str) -> None:
+        """Voer een impuls-actie uit via de vaste autonome sessie."""
+        from cortexbot.models.types import Task as ImpulseTask
+
+        try:
+            # Circadian gate: blokkeer werk-impulsen buiten werktijd
+            if circadian:
+                if impulse_name in _WORK_IMPULSES and circadian.has_restriction("no_client_messaging"):
+                    phase = circadian.get_current_phase()
+                    label = phase.label if phase else "onbekend"
+                    logger.info(
+                        "Hormonal actie '{}' overgeslagen door circadian ({}).",
+                        impulse_name, label,
+                    )
+                    return
+                if circadian.has_restriction("no_work") and impulse_name in {"drive", "caution"}:
+                    logger.info("Hormonal actie '{}' overgeslagen: circadian no_work.", impulse_name)
+                    return
+
+            # Skip als de bus bezig is met gebruikersberichten
+            if bus._processing_keys or bus._pending_batches or bus._busy_buffers or not bus._ready_batches.empty():
+                logger.info(
+                    "Hormonal actie '{}' overgeslagen: bus is bezig met gebruikersberichten",
+                    impulse_name,
+                )
+                return
+
+            _user_id = await _get_autonomous_session_user_id()
+            if not owner_conn_id or _user_id is None:
+                logger.warning("Hormonal actie '{}' overgeslagen: geen owner connectie/user_id", impulse_name)
+                return
+
+            max_iter = 3 if impulse_name == "curiosity" else 25
+            task = ImpulseTask(
+                description=prompt,
+                context={"impulse": impulse_name, "_autonomous": True, "max_iterations": max_iter},
+            )
+            msg = InboundMessage(
+                task=task,
+                source=owner_conn_id,
+                reply_to=_AUTONOMOUS_REPLY_TO,
+                session_id=_user_id,
+                agent_profile=main_agent,
+            )
+            await bus.publish_inbound(msg)
+            logger.info("Hormonal actie '{}' verstuurd via autonome sessie", impulse_name)
+        except Exception as e:
+            logger.error("Hormonal actie '{}' fout: {}", impulse_name, e)
 
     def _hormonal_pulse_serve(pulse_nr: int, state: Any, impulses: list) -> None:
         # Skip pulse output wanneer een task panel open is
@@ -1568,6 +1924,188 @@ async def _run_serve() -> None:
         )
         memo_watcher.start()
         _boot_log("MemoWatcher gestart")
+
+    # --- FollowUpWatcher ("Vinger aan de Pols") ---
+    followup_watcher = None
+    if settings.followup_enabled and owner_conn_id:
+        from cortexbot.brain.followup_watcher import FollowUpWatcher
+        from cortexbot.brain.hooks import HookPoint, HookResult
+        from cortexbot.bus.events import InboundMessage as FUInbound
+        from cortexbot.models.types import Task as FUTask
+
+        async def _followup_trigger(
+            followup_id: str,
+            connection_id: str,
+            reply_to: str,
+            recipient: str,
+            recipient_platform_id: str,
+            platform: str,
+            original_content: str,
+            follow_up_count: int,
+            max_follow_ups: int,
+            follow_up_style: str,
+            custom_instruction: str = "",
+            session_id: str = "",
+        ) -> None:
+            """Callback: maak een interne taak aan die de LLM een follow-up laat sturen."""
+            _user_id = await _get_autonomous_session_user_id()
+            if _user_id is None:
+                return
+
+            style_desc = {"friendly": "vriendelijk en informeel", "formal": "zakelijk en beleefd", "urgent": "dringend maar respectvol"}
+            prompt = (
+                f"Stuur een follow-up bericht naar {recipient or recipient_platform_id} "
+                f"via {connection_id} (reply_to={reply_to}). "
+                f"Origineel bericht: \"{original_content}\". "
+                f"Dit is follow-up #{follow_up_count} van max {max_follow_ups}. "
+                f"Toon: {style_desc.get(follow_up_style, follow_up_style)}. "
+            )
+            if custom_instruction:
+                prompt += f"Extra instructie: {custom_instruction}. "
+            prompt += (
+                "Gebruik send_message om het bericht te sturen. "
+                "Houd het kort en contextbewust."
+            )
+
+            task = FUTask(
+                description=prompt,
+                context={
+                    "is_followup_task": True,  # Voorkom loops
+                    "followup_id": followup_id,
+                    "_autonomous": True,
+                    "max_tokens_per_run": settings.followup_budget_per_followup,
+                },
+            )
+            msg = FUInbound(
+                task=task,
+                source=connection_id,
+                reply_to=_AUTONOMOUS_REPLY_TO,
+                session_id=_user_id,
+                agent_profile=main_agent,
+            )
+            await bus.publish_inbound(msg)
+
+        async def _followup_escalate(
+            followup_id: str,
+            connection_id: str,
+            recipient: str,
+            recipient_platform_id: str,
+            platform: str,
+            original_content: str,
+            follow_up_count: int,
+        ) -> None:
+            """Callback: notificeer de owner dat er geen reactie is gekomen."""
+            from cortexbot.bus.events import OutboundMessage as FUOutbound
+            content = (
+                f"[follow-up escalatie] Geen reactie van {recipient or recipient_platform_id} "
+                f"na {follow_up_count} follow-ups. Origineel: \"{original_content[:200]}\""
+            )
+            metadata: dict = {}
+            if owner_conn_settings.get("owner_id"):
+                metadata["recipient_id"] = owner_conn_settings["owner_id"]
+            await bus.publish_outbound(FUOutbound(
+                content=content,
+                source=owner_conn_id,
+                notification_type="followup_escalation",
+                metadata=metadata,
+            ))
+
+        followup_watcher = FollowUpWatcher(
+            db=db, settings=settings,
+            on_followup=_followup_trigger,
+            on_escalate=_followup_escalate,
+        )
+        followup_watcher.start()
+
+        # Registreer POST_TOOL_CALL hook voor send_message tracking
+        async def _followup_hook(
+            data: Any = None,
+            tool_name: str = "",
+            arguments: dict | None = None,
+            result: str = "",
+            task: Any = None,
+            **kwargs: Any,
+        ) -> HookResult:
+            """Intercepteer send_message calls voor follow-up registratie."""
+            if tool_name != "send_message" or not arguments:
+                return HookResult()
+
+            # Skip als dit een follow-up taak is (voorkom loops)
+            if task and getattr(task, "context", {}).get("is_followup_task"):
+                return HookResult()
+
+            # Skip als send_message mislukt
+            if result and ("Error" in result or "Onbekende" in result or "Geef een" in result):
+                return HookResult()
+
+            track = arguments.get("track_follow_up")
+            connection_id = arguments.get("connection_id", "")
+            content = arguments.get("content", "")
+            fu_reply_to = arguments.get("reply_to", "")
+            recipient_name = arguments.get("recipient", "")
+
+            # Auto-detect: check of recipient een external contact is
+            if track is None and recipient_name and db:
+                platform = SendMessage._guess_platform(connection_id)
+                contacts = await db.query(
+                    "contacts",
+                    where="display_name = ? COLLATE NOCASE AND platform = ?",
+                    params=(recipient_name, platform),
+                    limit=1,
+                )
+                if contacts:
+                    contact = contacts[0]
+                    agent_profile_name = contact.get("agent_profile", "")
+                    # Alleen auto-tracken voor external/guest contacten
+                    if agent_profile_name in ("guest", "external", "receptionist"):
+                        track = True
+                        fu_reply_to = fu_reply_to or ""
+
+            if track is not True:
+                return HookResult()
+
+            # Resolve platform info
+            platform = SendMessage._guess_platform(connection_id)
+            recipient_pid = ""
+            if recipient_name and db:
+                rcontacts = await db.query(
+                    "contacts",
+                    where="display_name = ? COLLATE NOCASE AND platform = ?",
+                    params=(recipient_name, platform),
+                    limit=1,
+                )
+                if rcontacts:
+                    recipient_pid = rcontacts[0].get("platform_id", "")
+
+            session_id = ""
+            if task and hasattr(task, "context"):
+                session_id = task.context.get("_session_id", "")
+
+            await followup_watcher.register_followup(
+                connection_id=connection_id,
+                reply_to=fu_reply_to,
+                recipient=recipient_name,
+                recipient_platform_id=recipient_pid,
+                platform=platform,
+                original_content=content,
+                original_task_id=getattr(task, "id", "") if task else "",
+                follow_up_after_hours=arguments.get("follow_up_hours"),
+                max_follow_ups=arguments.get("max_follow_ups"),
+                escalate_to_owner=arguments.get("escalate_to_owner", False),
+                follow_up_style=arguments.get("follow_up_style", "friendly"),
+                custom_instruction=arguments.get("follow_up_instruction", ""),
+                session_id=session_id,
+            )
+            return HookResult()
+
+        cortex._hook_registry.register(
+            HookPoint.POST_TOOL_CALL,
+            _followup_hook,
+            name="followup_tracker",
+            priority=60,
+        )
+        cortex._followup_watcher = followup_watcher
+        _boot_log("FollowUpWatcher gestart")
 
     # --- Mesh netwerk ---
     mesh_heartbeat_task = None
@@ -1659,13 +2197,69 @@ async def _run_serve() -> None:
     if settings.streaming:
         cortex.on_token = _serve_fmt.print_token
 
+    # --- Dashboard ---
+    dashboard = None
+    if settings.dashboard_enabled:
+        from cortexbot.web.server import DashboardServer
+        dashboard = DashboardServer(
+            cortex=cortex,
+            db=db,
+            bus=bus,
+            host=settings.dashboard_host,
+            port=settings.dashboard_port,
+            api_token=settings.dashboard_token,
+        )
+        try:
+            await dashboard.start()
+            _boot_log(f"Dashboard op http://{settings.dashboard_host}:{settings.dashboard_port}")
+        except Exception as e:
+            logger.error("Dashboard start mislukt: {}", e)
+            dashboard = None
+
     stdin_task = asyncio.create_task(
         _serve_stdin_loop(
             bus, cortex, main_agent, shutdown_event,
+            restart_event=restart_event,
             render_response=_serve_fmt.render_response,
             thinking_indicator=_serve_fmt.thinking,
         )
     )
+
+    # --- Periodiek system status blok ---
+    status_loop_task = None
+    if settings.system_status_interval > 0:
+        async def _system_status_loop() -> None:
+            """Print periodiek een compact statusblok tussen de serve output."""
+            import time as _time
+
+            from cortexbot.monitor import fetch_monitor_data, render_status_block
+
+            interval = settings.system_status_interval
+            poll_interval = 10  # korte sleep voor responsive check
+            last_print = _time.monotonic()
+
+            while True:
+                try:
+                    await asyncio.sleep(poll_interval)
+                    elapsed = _time.monotonic() - last_print
+                    if elapsed < interval:
+                        continue
+                    # Stel uit als er een task panel open is
+                    if _serve_fmt._task_group_open:
+                        continue
+                    data = await fetch_monitor_data(db)
+                    panel = render_status_block(data, settings)
+                    console.print(panel)
+                    last_print = _time.monotonic()
+                except asyncio.CancelledError:
+                    break
+                except Exception:
+                    logger.exception("System status loop fout")
+                    # Wacht even voor retry, voorkom tight loop bij persistente fouten
+                    await asyncio.sleep(60)
+
+        status_loop_task = asyncio.create_task(_system_status_loop())
+        _boot_log(f"System status: elke {settings.system_status_interval}s")
 
     # --- Awakening: laat CortexBot zichzelf melden na (her)start ---
     async def _awakening() -> None:
@@ -1674,9 +2268,25 @@ async def _run_serve() -> None:
 
         has_restart_ctx = bool(cortex._restart_context)
         if has_restart_ctx:
+            # Haal sessie-ID op uit de restart context record
+            restart_session_id = ""
+            try:
+                row = await cortex._db.fetch_one(
+                    "SELECT session_id FROM restart_context "
+                    "WHERE consumed = 1 ORDER BY created_at DESC LIMIT 1"
+                )
+                if row:
+                    restart_session_id = row["session_id"]
+            except Exception:
+                pass
+
+            session_ref = f" (sessie {restart_session_id[:12]})" if restart_session_id else ""
+            ctx_summary = cortex._restart_context
             prompt = (
-                "Je bent zojuist herstart. Meld je kort aan en geef aan "
-                "dat je weer online bent. Houd het beknopt (1-2 zinnen)."
+                f"Je bent zojuist herstart{session_ref}. "
+                f"Dit was je bezig mee:\n{ctx_summary}\n\n"
+                "Meld kort dat je weer online bent en ga verder waar je was gebleven. "
+                "Verwijs concreet naar wat je aan het doen was. Houd het beknopt (1-2 zinnen)."
             )
         else:
             prompt = (
@@ -1725,6 +2335,8 @@ async def _run_serve() -> None:
     finally:
         stdin_task.cancel()
         awakening_task.cancel()
+        if status_loop_task:
+            status_loop_task.cancel()
 
         # Cleanup met timeout zodat een hangende connectie de herstart niet blokkeert
         is_restart = restart_event.is_set()
@@ -1741,8 +2353,12 @@ async def _run_serve() -> None:
                 await hypothalamus.stop()
             if memo_watcher:
                 await memo_watcher.stop()
+            if followup_watcher:
+                await followup_watcher.stop()
             if mesh_heartbeat_task:
                 mesh_heartbeat_task.cancel()
+            if dashboard:
+                await dashboard.stop()
             if mesh_server:
                 console.print("[dim]  Mesh server stoppen...[/dim]")
                 await mesh_server.stop()
@@ -1752,6 +2368,7 @@ async def _run_serve() -> None:
             console.print("[dim]  Connecties sluiten...[/dim]")
             await manager.stop_all()
             console.print("[dim]  Sessies afronden...[/dim]")
+            await cortex.shutdown()
             await cortex.session_manager.cancel_pending_compactions()
             await bus.shutdown()
             dispatch_task.cancel()
@@ -1799,6 +2416,7 @@ def chat(
     message: str = typer.Argument(None, help="Optioneel: enkel bericht (geen REPL)"),
     rebirth: bool = typer.Option(False, "--rebirth", "--reset", help="Wis alle state en start opnieuw"),
     new_session: bool = typer.Option(False, "--new", help="Start een verse sessie zonder history"),
+    debug: bool = typer.Option(False, "--debug", help="Toon per-stap timing in debug output"),
 ) -> None:
     """Start een interactieve chat sessie, of stuur een enkel bericht."""
     _setup_logging()
@@ -1811,7 +2429,7 @@ def chat(
         raise typer.Exit(1)
 
     try:
-        asyncio.run(_run_chat(message, rebirth=rebirth, new_session=new_session))
+        asyncio.run(_run_chat(message, rebirth=rebirth, new_session=new_session, debug_timing=debug))
     except Exception as e:
         if "database" in str(e).lower() or "OperationalError" in type(e).__name__:
             _handle_db_error(e)
@@ -1820,7 +2438,9 @@ def chat(
 
 
 @app.command()
-def serve() -> None:
+def serve(
+    debug: bool = typer.Option(False, "--debug", help="Toon per-stap timing in debug output"),
+) -> None:
     """Start CortexBot in headless modus (Discord, WhatsApp, etc. zonder CLI)."""
     _setup_logging()
 
@@ -1832,7 +2452,7 @@ def serve() -> None:
         raise typer.Exit(1)
 
     try:
-        asyncio.run(_run_serve())
+        asyncio.run(_run_serve(debug_timing=debug))
     except (KeyboardInterrupt, SystemExit):
         # Terminal herstellen na raw mode
         import subprocess
@@ -1888,9 +2508,14 @@ def status() -> None:
         console.print(f"  Budget vandaag: {daily_used:,} / {settings.daily_token_budget:,} tokens")
         console.print(f"  Sandbox: {sandbox_status} ({settings.sandbox_container_name})")
         console.print(f"  Connecties: {conn_count} geconfigureerd")
-        console.print(f"  Models: heavy={settings.model_heavy}")
+        console.print(f"  Models: apex={settings.model_apex}")
+        console.print(f"          expert={settings.model_expert}")
+        console.print(f"          heavy={settings.model_heavy}")
         console.print(f"          medium={settings.model_medium}")
         console.print(f"          light={settings.model_light}")
+        console.print(f"  Plan:   light={settings.model_plan_light}")
+        console.print(f"          medium={settings.model_plan_medium}")
+        console.print(f"          heavy={settings.model_plan_heavy}")
         console.print()
 
     asyncio.run(_show_status())
@@ -2110,19 +2735,51 @@ def monitor(
     _setup_logging()
 
     async def _run_monitor() -> None:
+        import sys
+        import termios
+        import tty
+
         from rich.live import Live
         from rich.text import Text
 
-        from cortexbot.monitor import fetch_monitor_data, render_dashboard
+        from cortexbot.monitor import ResourceTracker, fetch_monitor_data, render_dashboard
         from cortexbot.store.database import Database
 
         db = Database(settings.db_path)
         await db.connect()
 
+        # Resource tracker voor CPU/geheugen grafieken
+        resource_tracker = ResourceTracker(max_samples=60)
+
+        # Event dat een onmiddellijke refresh triggert
+        refresh_now = asyncio.Event()
+
+        def _key_listener() -> None:
+            """Luister naar keypresses in cbreak mode (output blijft intact)."""
+            fd = sys.stdin.fileno()
+            old_settings = termios.tcgetattr(fd)
+            try:
+                tty.setcbreak(fd)
+                while True:
+                    ch = sys.stdin.read(1)
+                    if ch == "\x12":  # Ctrl+R
+                        refresh_now.set()
+                    elif ch == "\x03":  # Ctrl+C
+                        break
+            except (OSError, ValueError):
+                pass
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+
+        # Start key listener in achtergrondthread
+        import threading
+        key_thread = threading.Thread(target=_key_listener, daemon=True)
+        key_thread.start()
+
         header = Text.assemble(
             ("  CORTEXBOT ACTIVITY MONITOR", "bold"),
             ("  ", ""),
-            (f"(refresh elke {interval}s, Ctrl+C om te stoppen)", "dim"),
+            (f"(refresh elke {interval}s | Ctrl+R refresh | Ctrl+C stop)", "dim"),
         )
 
         try:
@@ -2130,20 +2787,31 @@ def monitor(
                 console=console,
                 refresh_per_second=1,
                 screen=True,
+                vertical_overflow="crop",
             ) as live:
                 while True:
+                    refresh_now.clear()
                     data = await fetch_monitor_data(db)
-                    dashboard = render_dashboard(data, settings)
+                    resource_data = resource_tracker.sample()
+                    dashboard = render_dashboard(
+                        data, settings,
+                        resource_data=resource_data,
+                        tracker=resource_tracker,
+                    )
 
                     from rich.table import Table
-                    full = Table.grid()
+                    full = Table.grid(padding=0)
                     full.add_column()
                     full.add_row(header)
-                    full.add_row(Text(""))
                     full.add_row(dashboard)
 
                     live.update(full)
-                    await asyncio.sleep(interval)
+
+                    # Wacht op interval OF Ctrl+R (wat het eerst komt)
+                    try:
+                        await asyncio.wait_for(refresh_now.wait(), timeout=interval)
+                    except asyncio.TimeoutError:
+                        pass
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         finally:

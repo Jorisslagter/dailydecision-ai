@@ -50,6 +50,7 @@ class StdioTransport(MCPTransport):
         self._request_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._reader_task: asyncio.Task | None = None
+        self._stderr_task: asyncio.Task | None = None
 
     # Veilige env vars die naar MCP subprocessen mogen.
     # Voorkomt dat API keys, tokens etc. uitlekken.
@@ -74,8 +75,10 @@ class StdioTransport(MCPTransport):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=proc_env,
+            limit=10 * 1024 * 1024,  # 10MB buffer voor grote MCP responses (bv. Playwright snapshots)
         )
         self._reader_task = asyncio.create_task(self._read_loop())
+        self._stderr_task = asyncio.create_task(self._drain_stderr())
         logger.debug("MCP stdio transport gestart: {} {}", self._command, " ".join(self._args))
 
     async def _read_loop(self) -> None:
@@ -114,6 +117,21 @@ class StdioTransport(MCPTransport):
                 logger.error("Fout in MCP read loop: {}", e)
                 break
 
+    async def _drain_stderr(self) -> None:
+        """Lees stderr continu om pipe-deadlocks te voorkomen."""
+        if not self._process or not self._process.stderr:
+            return
+        while True:
+            try:
+                line = await self._process.stderr.readline()
+                if not line:
+                    break
+                logger.debug("MCP stderr [{}]: {}", self._command, line.decode(errors="replace").strip())
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                break
+
     async def send(self, message: dict[str, Any]) -> dict[str, Any]:
         """Stuur een JSON-RPC bericht en wacht op response."""
         if not self._process or not self._process.stdin:
@@ -139,13 +157,15 @@ class StdioTransport(MCPTransport):
 
     async def close(self) -> None:
         """Sluit het subprocess netjes af."""
-        if self._reader_task:
-            self._reader_task.cancel()
-            try:
-                await self._reader_task
-            except asyncio.CancelledError:
-                pass
-            self._reader_task = None
+        for task_attr in ("_reader_task", "_stderr_task"):
+            task = getattr(self, task_attr, None)
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                setattr(self, task_attr, None)
 
         if self._process:
             try:

@@ -1,0 +1,159 @@
+id: bulk-document-forward
+name: Bulk Document Forward
+description: Verzamel meerdere documenten (PDF's/bijlagen), vat samen, stel e-mail op en stuur door naar een contact. Optioneel Nestr taken afvinken.
+
+trigger:
+  conditions:
+    - type: has_attachments
+      value: true
+    - type: message_pattern
+      pattern: "(?i)(verzamel|stuur.*door|forward|doorsturen|eerst.*verzamelen)"
+  singleton: true
+
+settings:
+  priority: 6
+  min_trust_level: owner
+  timeout_minutes: 15
+  max_steps: 25
+  persist: true
+
+variables:
+  recipient_name:
+    type: string
+    default: ""
+  recipient_email:
+    type: string
+    default: ""
+  document_count:
+    type: integer
+    default: 0
+  summaries_ready:
+    type: boolean
+    default: false
+  email_subject:
+    type: string
+    default: ""
+  email_thread_id:
+    type: string
+    default: ""
+  email_sent:
+    type: boolean
+    default: false
+  nestr_synced:
+    type: boolean
+    default: false
+
+steps:
+  - id: collect
+    prompt_injection: |
+      De gebruiker stuurt meerdere documenten (bijlagen/PDF's) die verzameld en doorgestuurd moeten worden.
+
+      Voor elk document:
+      1. Lees en analyseer de inhoud
+      2. Maak een korte samenvatting
+      3. Houd bij hoeveel documenten er verwerkt zijn
+
+      Wacht op het signaal van de gebruiker dat alle documenten binnen zijn
+      (bijv. "dit zijn ze allemaal", "klaar", "stuur maar").
+
+      Huidige documenten: {document_count}
+    transitions:
+      - when:
+          type: message_pattern
+          pattern: "(?i)(dit zijn ze|allemaal|klaar|stuur.*maar|verzenden|forward)"
+        goto: compose
+        set:
+          summaries_ready: true
+          recipient_name: "{extract:Naar wie moeten de documenten gestuurd worden? Geef alleen de naam.}"
+      - when:
+          type: turns_in_step
+          value: 12
+        goto: compose
+
+  - id: compose
+    prompt_injection: |
+      Alle documenten zijn verzameld ({document_count} stuks). Stel nu de e-mail op.
+
+      1. Zoek het e-mailadres van {recipient_name}:
+         - Check eerst in manage_contacts
+         - Of zoek in Gmail via ext_gog_oauth_gog_exec (search from:{recipient_name})
+      2. Zoek een bestaande email thread om op te reageren (indien relevant)
+      3. Stel een professionele e-mail op met:
+         - Alle samenvattingen per document
+         - De bijlagen referenties
+      4. Gebruik ask_user om de e-mail te laten goedkeuren
+    transitions:
+      - when:
+          type: tool_called
+          tool: ask_user
+        goto: send
+        set:
+          recipient_email: "{extract:Wat is het e-mailadres van de ontvanger?}"
+      - when:
+          type: turns_in_step
+          value: 5
+        goto: send
+
+  - id: send
+    prompt_injection: |
+      Verstuur de e-mail naar {recipient_name} ({recipient_email}).
+
+      Gebruik ext_gog_oauth_gog_exec:
+        service=gmail
+        command=send --to {recipient_email} --subject "{email_subject}" --body "..." --attach <paden>
+
+      Als er een bestaande thread is ({email_thread_id}), gebruik --thread-id.
+      Voeg alle bijlagen uit de sessie toe met --attach.
+    transitions:
+      - when:
+          type: tool_called
+          tool: ext_gog_oauth_gog_exec
+        goto: sync_tasks
+        actions:
+          - type: set_variable
+            variable: email_sent
+            value: true
+      - when:
+          type: turns_in_step
+          value: 3
+        goto: sync_tasks
+
+  - id: sync_tasks
+    prompt_injection: |
+      De e-mail is verstuurd. Check nu of er gerelateerde Nestr taken zijn:
+
+      1. Zoek in Nestr: mcp_nestr_nestr_search met keywords gerelateerd aan {recipient_name} en de documenten
+      2. Als er taken gevonden worden: vink ze af via mcp_nestr_nestr_update_nest (completed=true)
+      3. Sla het resultaat op in long_term geheugen via manage_memory
+    transitions:
+      - when:
+          type: tool_called
+          tool: mcp_nestr_nestr_update_nest
+        goto: done
+        actions:
+          - type: set_variable
+            variable: nestr_synced
+            value: true
+          - type: store_memory
+            content: "Documenten ({document_count} stuks) verzameld en verstuurd naar {recipient_name} ({recipient_email}). Nestr taken afgevinkt."
+            layer: long_term
+            importance: 0.7
+      - when:
+          type: turns_in_step
+          value: 3
+        goto: done
+        actions:
+          - type: store_memory
+            content: "Documenten ({document_count} stuks) verzameld en verstuurd naar {recipient_name} ({recipient_email})."
+            layer: long_term
+            importance: 0.6
+
+  - id: done
+    prompt_injection: |
+      Bulk document forwarding afgerond:
+
+      - Documenten: {document_count}
+      - Ontvanger: {recipient_name} ({recipient_email})
+      - E-mail verstuurd: {email_sent}
+      - Nestr gesynct: {nestr_synced}
+    terminal: true

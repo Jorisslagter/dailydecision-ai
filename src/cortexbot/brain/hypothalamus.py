@@ -35,6 +35,7 @@ class ConditionType(str, Enum):
     DAY_OF_WEEK = "day_of_week"
     INTERVAL = "interval"
     FILE_EXISTS = "file_exists"
+    CIRCADIAN_PHASE = "circadian_phase"
 
 
 class PurposeCondition(BaseModel):
@@ -61,6 +62,8 @@ class Purpose(BaseModel):
     cooldown_minutes: int = 60
     notify: list[NotifyTarget] = []
     status: PurposeStatus = PurposeStatus.ACTIVE
+    prefetch: dict[str, Any] = {}
+    prefetch_timeout: int = 60
 
     @field_validator("prompt_template")
     @classmethod
@@ -100,6 +103,9 @@ class PulseResult:
 
 class PurposeEvaluator:
     """Puur rule-based condition checker. Kost 0 LLM tokens."""
+
+    def __init__(self, circadian: Any | None = None) -> None:
+        self._circadian = circadian
 
     def evaluate(
         self,
@@ -167,6 +173,8 @@ class PurposeEvaluator:
             return True, ""
         elif condition.type == ConditionType.FILE_EXISTS:
             return self._check_file_exists(condition.value)
+        elif condition.type == ConditionType.CIRCADIAN_PHASE:
+            return self._check_circadian_phase(condition.value, now)
         return False, f"onbekend condition type: {condition.type}"
 
     @staticmethod
@@ -212,6 +220,13 @@ class PurposeEvaluator:
             return True, ""
         return False, f"bestand niet gevonden: {path}"
 
+    def _check_circadian_phase(self, value: str, now: datetime) -> tuple[bool, str]:
+        """Check of huidige circadiane fase in de lijst van toegestane fases zit."""
+        if not self._circadian:
+            # Geen circadian systeem -> condition altijd True (backward compatible)
+            return True, ""
+        return self._circadian.check_phase_match(value, now)
+
 
 # --- Hypothalamus ---
 
@@ -223,15 +238,16 @@ class Hypothalamus:
         self,
         db: Database,
         settings: Any,
-        on_trigger: Callable[[str, str, int, list[NotifyTarget]], Awaitable[None]] | None = None,
+        on_trigger: Callable[[str, str, int, list[NotifyTarget], dict[str, Any], int], Awaitable[None]] | None = None,
         on_pulse: Callable[[int, list[dict[str, str]]], None] | None = None,
         known_connections: list[str] | None = None,
         error_capture: Any | None = None,
+        circadian: Any | None = None,
     ) -> None:
         self._db = db
         self._settings = settings
         self._purposes: dict[str, Purpose] = {}
-        self._evaluator = PurposeEvaluator()
+        self._evaluator = PurposeEvaluator(circadian=circadian)
         self._pulse_task: asyncio.Task | None = None
         self._on_trigger = on_trigger
         self._on_pulse = on_pulse
@@ -461,6 +477,8 @@ class Hypothalamus:
                     purpose.prompt_template,
                     purpose.max_tokens_per_run,
                     purpose.notify,
+                    purpose.prefetch,
+                    purpose.prefetch_timeout,
                 )
             except Exception as e:
                 logger.error("Trigger callback fout voor {}: {}", purpose.id, e)

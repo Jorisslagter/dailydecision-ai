@@ -58,9 +58,12 @@ prompt_template: |
 
   Als spraakbericht / bijlage sturen:
   1. sag -o /tmp/cortex_tts.mp3 "Tekst"
-  2. attach_file(file_path="/tmp/cortex_tts.mp3")
-  Dit stuurt de audio mee als bijlage bij het antwoord (werkt op Discord, WhatsApp, etc.).
+  2. Stuur het bestand via de juiste methode:
+     - Via Discord/WhatsApp: send_message(connection_id="...", content="...", file_path="/tmp/cortex_tts.mp3")
+     - Via CLI (als source): attach_file(file_path="/tmp/cortex_tts.mp3") -- NB: CLI kan geen audio afspelen,
+       stuur bij voorkeur naar Discord of WhatsApp als die beschikbaar zijn.
   Gebruik dit automatisch wanneer de gebruiker vraagt om een spraakbericht, mp3, of audiobestand.
+  Bij CLI-sessies: stuur audio altijd door naar Discord of WhatsApp in plaats van als CLI-bijlage.
 
   Richtlijnen:
   - Bij eerste gebruik: check of sag geinstalleerd is (which sag)
@@ -70,7 +73,7 @@ prompt_template: |
   - Lange teksten: gebruik --model-id eleven_flash_v2_5 voor snelheid en kosten
   - Korte expressieve tekst: gebruik default eleven_v3
   - Wanneer de gebruiker om een "spraakbericht", "mp3" of "audiobestand" vraagt:
-    sla op met -o en gebruik attach_file om het mee te sturen
+    sla op met -o en gebruik send_message(file_path=...) voor cross-connection delivery
   {user_input}
 variables:
   - name: user_input

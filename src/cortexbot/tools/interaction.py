@@ -15,6 +15,7 @@ from cortexbot.tools.base import Tool
 
 class AskUser(Tool):
     name = "ask_user"
+    is_interactive = True
     description = (
         "Stel een vraag aan de gebruiker en wacht op antwoord. "
         "Gebruik dit wanneer je input of verduidelijking nodig hebt "
@@ -24,9 +25,6 @@ class AskUser(Tool):
 
     def __init__(self, bus: MessageBus) -> None:
         self._bus = bus
-        # Wordt gezet door Cortex via handle_message context
-        self.active_source: str = ""
-        self.active_reply_to: str = ""
 
     async def execute(
         self,
@@ -47,11 +45,14 @@ class AskUser(Tool):
         if choices:
             metadata["choices"] = choices
 
+        source = self.ctx.source if self.ctx else ""
+        reply_to = self.ctx.reply_to if self.ctx else ""
+
         # Stuur vraag naar gebruiker via outbound message
         await self._bus.publish_outbound(OutboundMessage(
             content=question,
-            source=self.active_source,
-            reply_to=self.active_reply_to,
+            source=source,
+            reply_to=reply_to,
             correlation_id=correlation_id,
             metadata=metadata,
         ))
@@ -104,8 +105,6 @@ class NotifyUser(Tool):
 
     def __init__(self, bus: MessageBus) -> None:
         self._bus = bus
-        self.active_source: str = ""
-        self.active_reply_to: str = ""
 
     async def execute(self, message: str = "", **kwargs: Any) -> str:
         if not message:
@@ -114,11 +113,14 @@ class NotifyUser(Tool):
         if len(message) > self._MAX_MESSAGE_LENGTH:
             message = message[: self._MAX_MESSAGE_LENGTH]
 
+        source = self.ctx.source if self.ctx else ""
+        reply_to = self.ctx.reply_to if self.ctx else ""
+
         try:
             await self._bus.publish_outbound(OutboundMessage(
                 content=message,
-                source=self.active_source,
-                reply_to=self.active_reply_to,
+                source=source,
+                reply_to=reply_to,
                 notification_type="progress",
             ))
         except Exception as e:

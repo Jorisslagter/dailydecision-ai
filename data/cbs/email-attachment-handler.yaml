@@ -1,0 +1,93 @@
+id: email-attachment-handler
+name: Email Attachment Handler
+description: Verwerkt bijlagen uit emails (facturen, documenten, afbeeldingen)
+
+trigger:
+  conditions:
+    - type: context
+      field: email_has_attachments
+      operator: exists
+  singleton: false
+
+settings:
+  priority: 4
+  min_trust_level: owner
+  timeout_minutes: 5
+  max_steps: 10
+  persist: true
+
+variables:
+  email_id:
+    type: string
+    default: ""
+  attachment_count:
+    type: integer
+    default: 0
+  attachment_types:
+    type: string
+    default: ""
+  invoice_detected:
+    type: boolean
+    default: false
+
+steps:
+  - id: download
+    prompt_injection: |
+      Download alle bijlagen uit de email via gog_exec:
+      service=gmail, command="attachments download {email_id} --account <account>"
+      
+      Sla de bestanden op in data/attachments/emails/{email_id}/
+      
+      Analyseer de bestandstypes:
+      - PDF's: mogelijk facturen of contracten
+      - Afbeeldingen: mogelijk QR codes of screenshots
+      - Spreadsheets: mogelijk financiële data
+    transitions:
+      - when:
+          type: turns_in_step
+          value: 2
+        goto: classify
+
+  - id: classify
+    prompt_injection: |
+      Classificeer elk bestand:
+      
+      Voor PDF's:
+      - Lees de inhoud met pdf tool
+      - Detecteer of het een factuur is (keywords: factuur, invoice, totaal, bedrag, IBAN)
+      - Detecteer of het een contract is
+      
+      Voor afbeeldingen:
+      - Check op QR codes
+      - Check op screenshots van betalingen
+      
+      Als er een factuur wordt gedetecteerd: zet invoice_detected op true.
+    transitions:
+      - when:
+          type: variable_set
+          field: invoice_detected
+          operator: equals
+          value: true
+        goto: route_invoice
+      - when:
+          type: turns_in_step
+          value: 2
+        goto: done
+
+  - id: route_invoice
+    prompt_injection: |
+      Er is een factuur gedetecteerd. Trigger de invoice-processor flow
+      om de factuur te verwerken en betalingsherinneringen in te stellen.
+    actions:
+      - type: trigger_flow
+        flow_id: invoice-processor
+    transitions:
+      - when:
+          type: turns_in_step
+          value: 1
+        goto: done
+
+  - id: done
+    prompt_injection: |
+      Bijlagen verwerkt. Geef een samenvatting van wat je hebt gevonden.
+    terminal: true

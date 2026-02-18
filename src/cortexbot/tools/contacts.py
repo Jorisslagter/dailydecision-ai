@@ -18,7 +18,7 @@ from cortexbot.tools.base import Tool
 
 # Validatie constanten
 _DISPLAY_NAME_RE = re.compile(r"^[\w\s\-]{1,50}$")
-_VALID_PLATFORMS = {"discord", "cli", "whatsapp"}
+_VALID_PLATFORMS = {"discord", "cli", "whatsapp", "email"}
 _DEFAULT_PROFILE = "guest"
 
 
@@ -317,12 +317,12 @@ class ManageContacts(Tool):
                 },
                 "platform_id": {
                     "type": "string",
-                    "description": "Platform-specifieke user ID (bijv. Discord user ID).",
+                    "description": "Platform-specifieke user ID (bijv. Discord user ID, e-mailadres).",
                 },
                 "platform": {
                     "type": "string",
-                    "enum": ["discord", "cli", "whatsapp"],
-                    "description": "Het platform (discord, cli, whatsapp).",
+                    "enum": ["discord", "cli", "whatsapp", "email"],
+                    "description": "Het platform (discord, cli, whatsapp, email).",
                 },
                 "agent_profile": {
                     "type": "string",
@@ -482,7 +482,7 @@ class VerifyContact(Tool):
                 },
                 "platform": {
                     "type": "string",
-                    "enum": ["discord", "cli", "whatsapp"],
+                    "enum": ["discord", "cli", "whatsapp", "email"],
                     "description": "Het platform waarop het contact bekend is.",
                 },
                 "date_of_birth": {

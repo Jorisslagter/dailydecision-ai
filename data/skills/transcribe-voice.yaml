@@ -5,7 +5,9 @@ prompt_template: 'Je taak is om een spraakbericht te transcriberen naar tekst.
 
   Stappen:
 
-  1. Zoek het meest recente spraakbericht (.ogg of .wav) in data/attachments/
+  1. Zoek het meest recente spraakbericht (.ogg of .wav) via: find data/attachments -type f \( -name "*.ogg" -o -name "*.wav" -o -name "*.mp3" \) -printf "%T@ %p\n" 2>/dev/null | sort -rn | head -1 | cut -d" " -f2
+     Als dat niets vindt, probeer ook: find data/attachments -type f \( -name "*.ogg" -o -name "*.wav" -o -name "*.mp3" \) 2>/dev/null | head -1
+     (Gebruik altijd relatieve paden vanuit de project root, NIET /workspace)
 
   2. Converteer naar WAV formaat: ffmpeg -i [input] -ar 16000 -ac 1 -c:a pcm_s16le
   /tmp/voice_input.wav -y
@@ -22,5 +24,5 @@ prompt_template: 'Je taak is om een spraakbericht te transcriberen naar tekst.
   Antwoord kort en direct.'
 description: Transcribeer een spraakbericht naar tekst
 trigger:
-  pattern: (spraak|voice|audio|verstaan|wat zei|transcribeer)
+  pattern: (transcribeer|wat zei|wat staat er|verstaan\?|spraakbericht.*(tekst|lezen|uitlezen)|voice.*(transcri|tekst))
 permission: read

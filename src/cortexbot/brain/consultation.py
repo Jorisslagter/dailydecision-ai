@@ -172,6 +172,7 @@ class ConsultationEngine:
             model=model,
             temperature=0.3,
             max_tokens=512,
+            caller="consultation",
         )
 
         # Parse JSON uit response
@@ -237,6 +238,7 @@ class ConsultationEngine:
                     model=self._settings.model_light,
                     temperature=0.1,
                     max_tokens=256,
+                    caller="consultation",
                 ),
                 timeout=_CONSULTATION_TIMEOUT,
             )

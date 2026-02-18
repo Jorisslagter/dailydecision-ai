@@ -1,0 +1,36 @@
+id: followup-compose
+name: Follow-up Compose
+description: Begeleidt de LLM bij het formuleren van een contextbewust follow-up bericht
+
+trigger:
+  conditions:
+    - type: context
+      field: is_followup_task
+      operator: equals
+      value: true
+  singleton: false
+
+settings:
+  priority: 5
+  min_trust_level: owner
+  timeout_minutes: 5
+  max_steps: 5
+  persist: false
+
+steps:
+  - id: compose
+    prompt_injection: |
+      Je stuurt een follow-up bericht. Houd het kort, persoonlijk en niet opdringerig.
+      Refereer subtiel aan het originele onderwerp zonder het letterlijk te herhalen.
+      Gebruik send_message om het bericht te versturen.
+      BELANGRIJK: stuur GEEN track_follow_up mee om loops te voorkomen.
+    transitions:
+      - when:
+          type: tool_called
+          tool: send_message
+        goto: done
+
+  - id: done
+    prompt_injection: |
+      Het follow-up bericht is verstuurd. Rond af met respond_to_user.
+    terminal: true

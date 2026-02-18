@@ -124,6 +124,13 @@ export class BaileysClient {
         const isGroup = jid.endsWith("@g.us");
         const participant = msg.key.participant ?? jid;
 
+        // Extract quoted message text if this is a reply
+        const m = this.unwrapMessage(msg);
+        const contextInfo = m?.extendedTextMessage?.contextInfo;
+        const quotedText = contextInfo?.quotedMessage?.conversation
+          || contextInfo?.quotedMessage?.extendedTextMessage?.text
+          || undefined;
+
         this.onEvent({
           type: "message",
           data: {
@@ -137,6 +144,7 @@ export class BaileysClient {
             isGroup,
             groupJid: isGroup ? jid : null,
             groupSubject: null, // Resolved lazily if needed
+            quotedText,
             ...mediaInfo,
           },
         });
@@ -144,11 +152,24 @@ export class BaileysClient {
     });
   }
 
+  /** Unwrap message wrappers (ephemeral, viewOnce, etc.) to get the actual message content. */
+  private unwrapMessage(msg: BaileysEventMap["messages.upsert"]["messages"][0]): any {
+    let m: any = msg.message;
+    if (!m) return null;
+    // Peel off wrapper layers used by disappearing messages, view-once, etc.
+    if (m.ephemeralMessage?.message) m = m.ephemeralMessage.message;
+    if (m.viewOnceMessage?.message) m = m.viewOnceMessage.message;
+    if (m.viewOnceMessageV2?.message) m = m.viewOnceMessageV2.message;
+    if (m.documentWithCaptionMessage?.message) m = m.documentWithCaptionMessage.message;
+    return m;
+  }
+
   private extractText(msg: BaileysEventMap["messages.upsert"]["messages"][0]): string | null {
-    const m = msg.message;
+    const m = this.unwrapMessage(msg);
     if (!m) return null;
     // Only extract text from conversation or extendedTextMessage (not media captions)
-    return m.conversation ?? m.extendedTextMessage?.text ?? null;
+    // Use || instead of ?? because protobuf defaults string fields to "" (not undefined)
+    return m.conversation || m.extendedTextMessage?.text || null;
   }
 
   private async extractMedia(msg: BaileysEventMap["messages.upsert"]["messages"][0]): Promise<{
@@ -163,7 +184,7 @@ export class BaileysClient {
     mediaHeight?: number;
     mediaDuration?: number;
   } | null> {
-    const m = msg.message;
+    const m = this.unwrapMessage(msg);
     if (!m) return null;
 
     // Check various media message types
@@ -236,9 +257,12 @@ export class BaileysClient {
     }
   }
 
-  async sendMessage(jid: string, text: string): Promise<void> {
+  async sendMessage(jid: string, text: string, quotedId?: string): Promise<void> {
     if (!this.sock) throw new Error("Not connected");
-    await this.sock.sendMessage(jid, { text });
+    const opts = quotedId
+      ? { quoted: { key: { remoteJid: jid, id: quotedId }, message: {} } as any }
+      : undefined;
+    await this.sock.sendMessage(jid, { text }, opts);
   }
 
   // Max 16MB base64 payload (~12MB decoded)
@@ -262,7 +286,7 @@ export class BaileysClient {
     "image/webp",
   ]);
 
-  async sendMedia(jid: string, media: SendMedia): Promise<void> {
+  async sendMedia(jid: string, media: SendMedia, quotedId?: string): Promise<void> {
     if (!this.sock) throw new Error("Not connected");
 
     // Validate base64: only allow valid base64 characters
@@ -285,6 +309,9 @@ export class BaileysClient {
     }
 
     const buffer = Buffer.from(media.data, "base64");
+    const opts = quotedId
+      ? { quoted: { key: { remoteJid: jid, id: quotedId }, message: {} } as any }
+      : undefined;
 
     switch (media.type) {
       case "image":
@@ -292,7 +319,7 @@ export class BaileysClient {
           image: buffer,
           mimetype: media.mimetype,
           caption: media.caption,
-        });
+        }, opts);
         break;
 
       case "video":
@@ -300,7 +327,7 @@ export class BaileysClient {
           video: buffer,
           mimetype: media.mimetype,
           caption: media.caption,
-        });
+        }, opts);
         break;
 
       case "audio":
@@ -308,7 +335,7 @@ export class BaileysClient {
           audio: buffer,
           mimetype: media.mimetype,
           ptt: media.ptt ?? false,
-        });
+        }, opts);
         break;
 
       case "document":
@@ -316,14 +343,14 @@ export class BaileysClient {
           document: buffer,
           mimetype: media.mimetype,
           fileName: media.filename ?? "document",
-        });
+        }, opts);
         break;
 
       case "sticker":
         await this.sock.sendMessage(jid, {
           sticker: buffer,
           mimetype: media.mimetype,
-        });
+        }, opts);
         break;
 
       default:

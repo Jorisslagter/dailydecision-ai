@@ -22,7 +22,18 @@ class InboundMessage:
     source: str = ""  # Connection ID ("discord-main", "cli")
     reply_to: str = ""  # Platform-specifieke bestemming (channel ID, DM ID)
     correlation_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    source_message_id: str = ""  # Platform-specifiek message ID (voor reply-to)
     agent_profile: AgentProfile | None = None
+    timestamp: datetime = field(default_factory=datetime.now)
+
+
+@dataclass
+class Interrupt:
+    """Cross-session notificatie: bericht van andere source terwijl een sessie actief is."""
+
+    content: str
+    source: str  # Connection ID
+    urgency: str = "normal"  # "low", "normal", "urgent"
     timestamp: datetime = field(default_factory=datetime.now)
 
 
@@ -38,5 +49,6 @@ class OutboundMessage:
     success: bool = True
     notification_type: str = ""  # "", "background_complete", "system_info"
     metadata: dict = field(default_factory=dict)
+    source_message_id: str = ""  # Platform-specifiek message ID (voor reply-to)
     attachments: list[Attachment] = field(default_factory=list)
     timestamp: datetime = field(default_factory=datetime.now)

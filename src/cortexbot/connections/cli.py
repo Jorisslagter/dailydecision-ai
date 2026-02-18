@@ -8,10 +8,11 @@ import select
 import sys
 import termios
 import threading
+import time
 import tty
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from loguru import logger
 from prompt_toolkit import PromptSession
@@ -33,20 +34,25 @@ _TOOLBAR_STYLE = Style.from_dict({
 })
 
 
-def _listen_for_escape(stop_event: threading.Event) -> bool:
-    """Luister naar Escape keypress in cbreak terminal mode.
+def _listen_for_escape(stop_event: threading.Event, on_level: Callable[[int], None] | None = None) -> int:
+    """Luister naar Escape keypresses in cbreak terminal mode met multi-press detectie.
 
-    Draait op een aparte thread via run_in_executor. Gebruikt cbreak mode
-    zodat output processing (Rich, newlines) intact blijft.
+    Gradaties:
+    - 1x Escape → STREAM stop (level 1)
+    - 2x Escape binnen 1.5s → GRACEFUL stop (level 2)
+    - 3x Escape binnen 3.0s → HARD stop (level 3)
 
-    Returns True als Escape gedetecteerd is, False als gestopt via stop_event.
+    on_level wordt aangeroepen bij elke level-verhoging.
+    Returns het bereikte cancel level (0 als gestopt via stop_event).
     """
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
     try:
         tty.setcbreak(fd)
+        press_times: list[float] = []
+        level = 0
+
         while not stop_event.is_set():
-            # Poll stdin met korte timeout zodat we stop_event kunnen checken
             ready, _, _ = select.select([fd], [], [], 0.1)
             if ready:
                 ch = os.read(fd, 1)
@@ -54,16 +60,69 @@ def _listen_for_escape(stop_event: threading.Event) -> bool:
                     # Check of dit een escape sequence is (arrow key etc.)
                     seq_ready, _, _ = select.select([fd], [], [], 0.05)
                     if seq_ready:
-                        # Escape sequence (bijv. \x1b[A) -- consumeer en negeer
                         seq = os.read(fd, 1)
                         if seq == b"[":
-                            os.read(fd, 1)  # Code byte (A/B/C/D)
+                            os.read(fd, 1)
                         continue
-                    # Bare Escape (geen sequence volgde)
-                    return True
-        return False
+
+                    # Bare Escape
+                    now = time.monotonic()
+                    press_times.append(now)
+
+                    # Bepaal level op basis van recente presses
+                    recent = [t for t in press_times if now - t <= 3.0]
+                    press_times = recent  # Prune oude presses
+
+                    if len(recent) >= 3:
+                        new_level = 3
+                    elif len(recent) >= 2 and (now - recent[-2]) <= 1.5:
+                        new_level = 2
+                    else:
+                        new_level = 1
+
+                    if new_level > level:
+                        level = new_level
+                        if on_level:
+                            on_level(level)
+
+                    # Bij HARD: stop direct
+                    if level >= 3:
+                        return level
+
+                    # Bij eerste press: wacht even voor mogelijke dubbel/drievoudig
+                    if level == 1:
+                        # Wacht max 1.5s op meer presses
+                        deadline = now + 1.5
+                        while time.monotonic() < deadline and not stop_event.is_set():
+                            sub_ready, _, _ = select.select([fd], [], [], 0.1)
+                            if sub_ready:
+                                ch2 = os.read(fd, 1)
+                                if ch2 == b"\x1b":
+                                    seq_ready2, _, _ = select.select([fd], [], [], 0.05)
+                                    if seq_ready2:
+                                        seq2 = os.read(fd, 1)
+                                        if seq2 == b"[":
+                                            os.read(fd, 1)
+                                        continue
+                                    now2 = time.monotonic()
+                                    press_times.append(now2)
+                                    recent2 = [t for t in press_times if now2 - t <= 3.0]
+                                    press_times = recent2
+                                    if len(recent2) >= 3:
+                                        level = 3
+                                        if on_level:
+                                            on_level(level)
+                                        return level
+                                    elif len(recent2) >= 2:
+                                        level = 2
+                                        if on_level:
+                                            on_level(level)
+                                        return level
+                        return level
+
+        return 0
     except (OSError, ValueError):
-        return False
+        return 0
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
@@ -452,19 +511,29 @@ class CLIConnectionAdapter(ConnectionAdapter):
         await asyncio.sleep(0.05)
 
     def _start_escape_listener(self) -> tuple[threading.Event, asyncio.Task]:
-        """Start een nieuwe escape listener. Returns (stop_event, task)."""
+        """Start een nieuwe escape listener met multi-press detectie. Returns (stop_event, task)."""
         stop_event = threading.Event()
         loop = asyncio.get_event_loop()
 
+        _LEVEL_LABELS = {
+            1: "\n  [yellow]Stream gestopt (Esc)[/yellow]",
+            2: "\n  [yellow bold]Afronden... (2x Esc)[/yellow bold]",
+            3: "\n  [red bold]Afgebroken (3x Esc)[/red bold]",
+        }
+
+        def _on_level(level: int) -> None:
+            """Callback vanuit escape thread bij elke level-verhoging."""
+            if self._cortex:
+                self._cortex.request_cancel(level)
+
         async def _listener() -> None:
-            escaped = await loop.run_in_executor(
-                None, _listen_for_escape, stop_event
+            level = await loop.run_in_executor(
+                None, _listen_for_escape, stop_event, _on_level
             )
-            if escaped and self._cortex:
-                self._cortex.request_cancel()
+            if level > 0:
                 self._thinking_stop()
                 self._formatter.console.print(
-                    "\n  [yellow]Onderbroken (Esc)[/yellow]"
+                    _LEVEL_LABELS.get(level, f"\n  [yellow]Onderbroken (level {level})[/yellow]")
                 )
 
         return stop_event, asyncio.create_task(_listener())

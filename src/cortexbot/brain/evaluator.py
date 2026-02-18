@@ -91,6 +91,7 @@ class ResponseEvaluator:
                 model=self._model,
                 temperature=0.2,
                 max_tokens=150,
+                caller="evaluator",
             )
 
             raw = llm_response.content.strip()

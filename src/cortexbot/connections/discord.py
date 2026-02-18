@@ -136,6 +136,7 @@ class DiscordAdapter(ConnectionAdapter):
                 session_id=str(message.author.id),
                 source=self.adapter_id,
                 reply_to=str(message.channel.id),
+                source_message_id=str(message.id),
                 agent_profile=resolved_profile,
             )
             # Metadata voor logging/debugging
@@ -145,6 +146,14 @@ class DiscordAdapter(ConnectionAdapter):
                 "discord_display_name": message.author.display_name,
                 "discord_channel": channel_desc,
             }
+            # Quoted message text (als dit een reply is)
+            if message.reference and message.reference.message_id:
+                try:
+                    ref_msg = await message.channel.fetch_message(message.reference.message_id)
+                    if ref_msg.content:
+                        inbound.task.context["quoted_text"] = ref_msg.content
+                except (discord.NotFound, discord.HTTPException):
+                    pass
             # Contact info meegeven als context
             if contact_info:
                 inbound.task.context["contact"] = {
@@ -367,6 +376,7 @@ class DiscordAdapter(ConnectionAdapter):
         Fallback volgorde voor bestemming:
         1. reply_to (kanaal/DM ID)
         2. metadata.recipient_id (Discord user ID -> DM aanmaken)
+        3. owner_id uit connection settings (DM naar eigenaar)
         """
         # Stop typing indicator voor dit kanaal
         if message.reply_to:
@@ -374,7 +384,7 @@ class DiscordAdapter(ConnectionAdapter):
 
         channel = None
 
-        if message.reply_to:
+        if message.reply_to and message.reply_to.isdigit():
             channel = self._client.get_channel(int(message.reply_to))
             if channel is None:
                 try:
@@ -385,6 +395,12 @@ class DiscordAdapter(ConnectionAdapter):
         elif message.metadata.get("recipient_id"):
             # Cross-connectie: open DM met de recipient
             channel = await self._get_or_create_dm(message.metadata["recipient_id"])
+
+        # Fallback: DM naar owner_id uit connection settings
+        if channel is None:
+            owner_id = self.config.settings.get("owner_id", "")
+            if owner_id and owner_id.isdigit():
+                channel = await self._get_or_create_dm(owner_id)
 
         if channel is None:
             logger.warning("Geen bestemming gevonden in outbound message voor {}", self.adapter_id)
@@ -413,13 +429,25 @@ class DiscordAdapter(ConnectionAdapter):
 
         chunks = self._chunk_message(content)
 
+        # Bouw message reference voor reply-to (alleen eerste chunk)
+        msg_ref = None
+        if message.source_message_id and message.source_message_id.isdigit() and message.reply_to:
+            msg_ref = discord.MessageReference(
+                message_id=int(message.source_message_id),
+                channel_id=int(message.reply_to),
+                fail_if_not_exists=False,
+            )
+
         for idx, chunk in enumerate(chunks):
             try:
+                kwargs: dict[str, Any] = {}
                 # Stuur files alleen mee bij het eerste chunk
                 if idx == 0 and discord_files:
-                    await channel.send(chunk, files=discord_files)
-                else:
-                    await channel.send(chunk)
+                    kwargs["files"] = discord_files
+                # Reply-to alleen op eerste chunk
+                if idx == 0 and msg_ref:
+                    kwargs["reference"] = msg_ref
+                await channel.send(chunk, **kwargs)
             except discord.HTTPException as e:
                 logger.error(
                     "Fout bij verzenden naar kanaal {}: {}", message.reply_to, e

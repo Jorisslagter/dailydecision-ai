@@ -9,7 +9,15 @@ import pytest
 
 from cortexbot.bus.events import OutboundMessage
 from cortexbot.bus.queue import MessageBus
+from cortexbot.models.context import ExecutionContext, set_current_context
 from cortexbot.tools.interaction import NotifyUser
+
+
+def _set_ctx(source: str = "", reply_to: str = "", session_id: str = "test-sess") -> None:
+    """Helper: zet een ExecutionContext voor tests."""
+    set_current_context(ExecutionContext(
+        session_id=session_id, source=source, reply_to=reply_to,
+    ))
 
 
 # --- NotifyUser tool tests ---
@@ -20,8 +28,7 @@ async def test_notify_user_publishes_outbound():
     bus = MessageBus()
     bus.register_adapter("test")
     tool = NotifyUser(bus)
-    tool.active_source = "test"
-    tool.active_reply_to = "user123"
+    _set_ctx(source="test", reply_to="user123")
 
     result = await tool.execute(message="Even bezig...")
 
@@ -48,7 +55,7 @@ async def test_notify_user_truncates_long_message():
     bus = MessageBus()
     bus.register_adapter("test")
     tool = NotifyUser(bus)
-    tool.active_source = "test"
+    _set_ctx(source="test")
 
     long_msg = "x" * 600
     result = await tool.execute(message=long_msg)
@@ -62,7 +69,7 @@ async def test_notify_user_survives_bus_error():
     """Als de bus faalt, crasht de tool niet."""
     bus = MessageBus()
     tool = NotifyUser(bus)
-    tool.active_source = "test"
+    _set_ctx(source="test")
 
     # Mock publish_outbound om een fout te gooien
     with patch.object(bus, "publish_outbound", side_effect=RuntimeError("bus down")):

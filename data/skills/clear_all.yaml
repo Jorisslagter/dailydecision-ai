@@ -17,4 +17,7 @@ prompt_template: |
 variables:
   - name: user_input
     default: ""
+direct_tool: manage_session
+direct_tool_args:
+  action: clear_all
 permission: write

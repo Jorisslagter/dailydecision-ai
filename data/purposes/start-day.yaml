@@ -1,0 +1,45 @@
+id: start-day
+name: Ochtend Briefing
+prefetch:
+  accounts:
+    command: gog auth list --json
+  calendar:
+    command: gog cal events list --from today --to tomorrow --json
+    after: accounts
+    for_each: accounts
+  inbox:
+    command: gog gmail messages search 'is:unread newer_than:12h' --max 10 --json
+    after: accounts
+    for_each: accounts
+  memos:
+    tool: manage_memos
+    args:
+      action: "list"
+  memory:
+    tool: manage_memory
+    args:
+      action: "recall"
+      query: "gisteren vandaag planning taken"
+prompt_template: >
+  De werkdag begint. Geef een ochtend-briefing op basis van deze data:
+
+  Agenda vandaag: {calendar}
+  Inbox highlights: {inbox}
+  Openstaande memo's: {memos}
+  Herinneringen: {memory}
+
+  Geef een kort, actionable overzicht. Begin met de agenda.
+description: Automatische ochtend-briefing met agenda, inbox en taken
+conditions:
+- type: circadian_phase
+  value: "ochtend"
+- type: time_window
+  value: "08:00-09:00"
+priority: 8
+max_daily_runs: 1
+max_tokens_per_run: 50000
+cooldown_minutes: 720
+prefetch_timeout: 90
+notify:
+- target: discord-main
+status: active

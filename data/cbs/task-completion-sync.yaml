@@ -1,0 +1,118 @@
+id: task-completion-sync
+name: Task Completion Sync
+description: Na het afronden van een taak automatisch geheugen opslaan, open taken/memo's checken en gerelateerde Nestr taken afvinken
+
+trigger:
+  conditions:
+    - type: message_pattern
+      pattern: "(?i)(als gedaan|afgerond|is klaar|voltooid|taak.*(opslaan|afvinken)|check.*af|vink.*af)"
+  singleton: false
+
+settings:
+  priority: 4
+  min_trust_level: owner
+  timeout_minutes: 5
+  max_steps: 10
+  persist: false
+
+variables:
+  task_description:
+    type: string
+    default: ""
+  memory_stored:
+    type: boolean
+    default: false
+  nestr_checked:
+    type: boolean
+    default: false
+  open_tasks_count:
+    type: integer
+    default: 0
+  open_memos_count:
+    type: integer
+    default: 0
+
+steps:
+  - id: store_memory
+    prompt_injection: |
+      Een taak is zojuist afgerond. Sla het resultaat op in het lange-termijn geheugen.
+
+      Gebruik manage_memory met:
+        action=store
+        content="{task_description}"
+        layer=long_term
+
+      Voeg relevante tags toe (bijv. onderwerp, contact, actie).
+    transitions:
+      - when:
+          type: tool_called
+          tool: manage_memory
+        goto: check_open_work
+        actions:
+          - type: set_variable
+            variable: memory_stored
+            value: true
+      - when:
+          type: turns_in_step
+          value: 2
+        goto: check_open_work
+
+  - id: check_open_work
+    prompt_injection: |
+      Check of er openstaand werk is:
+
+      1. manage_tasks action=list -- hoeveel open taken zijn er?
+      2. manage_memos action=list -- zijn er openstaande memo's?
+
+      Sla de aantallen op en meld ze kort aan de gebruiker.
+    transitions:
+      - when:
+          type: composite
+          logic: or
+          conditions:
+            - type: tool_called
+              tool: manage_tasks
+            - type: turns_in_step
+              value: 2
+        goto: sync_nestr
+
+  - id: sync_nestr
+    prompt_injection: |
+      Zoek in Nestr naar taken die gerelateerd zijn aan de afgeronde taak.
+
+      1. mcp_nestr_nestr_search met keywords uit {task_description}
+      2. Als je relevante taken vindt die als klaar gemarkeerd kunnen worden:
+         mcp_nestr_nestr_update_nest met completed=true
+      3. Als er geen match is, sla deze stap over
+
+      Wees conservatief: vink alleen taken af die duidelijk overeenkomen.
+    transitions:
+      - when:
+          type: tool_called
+          tool: mcp_nestr_nestr_update_nest
+        goto: done
+        actions:
+          - type: set_variable
+            variable: nestr_checked
+            value: true
+      - when:
+          type: tool_called
+          tool: mcp_nestr_nestr_search
+        goto: done
+        actions:
+          - type: set_variable
+            variable: nestr_checked
+            value: true
+      - when:
+          type: turns_in_step
+          value: 3
+        goto: done
+
+  - id: done
+    prompt_injection: |
+      Taak-afrondingsync voltooid:
+      - Geheugen: {memory_stored}
+      - Nestr gesynct: {nestr_checked}
+      - Open taken: {open_tasks_count}
+      - Open memo's: {open_memos_count}
+    terminal: true

@@ -80,4 +80,5 @@ class ConnectionConfig:
     enabled: bool = True
     scope: ConnectionScope = ConnectionScope.ALL
     permissions: ConnectionPermissions = field(default_factory=ConnectionPermissions)
+    interrupt_policy: str = "always"  # "always", "urgent-only", "never"
     settings: dict = field(default_factory=dict)  # Adapter-specifiek

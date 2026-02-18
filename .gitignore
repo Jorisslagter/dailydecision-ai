@@ -29,6 +29,7 @@ data/identity/
 # Bridges
 bridges/whatsapp-baileys/auth/
 bridges/whatsapp-baileys/node_modules/
+data/whatsapp-auth/
 
 # Runtime data
 data/extensions/tool_logger/data/
@@ -38,6 +39,10 @@ data/knowledge/
 data/plans/
 workspace/
 voice_input.txt
+voice.txt
+data/generated/
+web/node_modules/
+web/dist/
 
 # Misc
 .env.blocked

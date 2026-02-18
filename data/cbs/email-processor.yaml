@@ -1,0 +1,133 @@
+id: email-processor
+name: Email Processor
+description: Hoofdflow die elke geopende email verwerkt en sub-flows triggert
+
+trigger:
+  conditions:
+    - type: skill_active
+      value: gog
+    - type: message_pattern
+      pattern: "(?i)((email|mail|inbox|bericht).*(open|lees|bekijk|check)|(open|lees|bekijk|check).*(email|mail|inbox))"
+  singleton: false
+
+settings:
+  priority: 5
+  min_trust_level: owner
+  timeout_minutes: 10
+  max_steps: 15
+  persist: true
+
+variables:
+  email_id:
+    type: string
+    default: ""
+  email_subject:
+    type: string
+    default: ""
+  email_from:
+    type: string
+    default: ""
+  email_body:
+    type: string
+    default: ""
+  has_attachments:
+    type: boolean
+    default: false
+  has_invoice:
+    type: boolean
+    default: false
+  has_contacts:
+    type: boolean
+    default: false
+  task_found:
+    type: boolean
+    default: false
+
+steps:
+  - id: analyze
+    prompt_injection: |
+      Je verwerkt een email. Analyseer de inhoud:
+      1. Check of er bijlagen zijn (facturen, PDF's, etc.)
+      2. Detecteer of er contactinformatie in staat (namen, emails, telefoonnummers)
+      3. Zoek naar betalingsinformatie (bedragen, deadlines, IBAN)
+      
+      Sla de bevindingen op in de flow variabelen:
+      - has_attachments: true als er bijlagen zijn
+      - has_invoice: true als het een factuur lijkt (keywords: factuur, invoice, betalen, bedrag)
+      - has_contacts: true als er nieuwe contacten in staan
+    transitions:
+      - when:
+          type: variable_set
+          field: has_attachments
+          operator: equals
+          value: true
+        goto: check_tasks
+        actions:
+          - type: trigger_flow
+            flow_id: email-attachment-handler
+      - when:
+          type: turns_in_step
+          value: 2
+        goto: check_tasks
+
+  - id: check_tasks
+    prompt_injection: |
+      Zoek in Nestr naar taken die refereren aan deze email of onderwerp.
+      Gebruik nestr_search met query: "fields.email.id:{email_id}" of zoek op onderwerp.
+      
+      Als je een taak vindt: update de status en noteer dat in de taak.
+      Zet task_found op true als je iets vindt.
+    transitions:
+      - when:
+          type: tool_called
+          tool: mcp_nestr_nestr_update_nest
+        goto: extract_contacts
+        actions:
+          - type: set_variable
+            variable: task_found
+            value: true
+      - when:
+          type: turns_in_step
+          value: 2
+        goto: extract_contacts
+
+  - id: extract_contacts
+    prompt_injection: |
+      Als has_contacts true is: extraheer contactinformatie en sla op via manage_contacts.
+      Zoek naar:
+      - Namen in de signature
+      - Email adressen
+      - Telefoonnummers
+      - Bedrijfsnamen
+      
+      Voeg toe met platform="email" en relevante notes.
+    transitions:
+      - when:
+          type: tool_called
+          tool: manage_contacts
+        goto: finalize
+      - when:
+          type: variable_set
+          field: has_contacts
+          operator: equals
+          value: false
+        goto: finalize
+
+  - id: finalize
+    prompt_injection: |
+      Email verwerking afgerond. Geef een kort overzicht:
+      - Taak gevonden en geüpdatet? {task_found}
+      - Bijlagen verwerkt? {has_attachments}
+      - Contacten toegevoegd? {has_contacts}
+      - Factuur gedetecteerd? {has_invoice}
+      
+      Als has_invoice true is, trigger de invoice-processor flow.
+    actions:
+      - type: trigger_flow
+        flow_id: invoice-processor
+        conditions:
+          - type: variable_set
+            field: has_invoice
+            operator: equals
+            value: true
+    terminal: true

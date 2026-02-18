@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import importlib.util
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,16 @@ from cortexbot.extensions.context import ExtensionContext
 from cortexbot.models.extensions import ExtensionManifest
 from cortexbot.tools.base import Tool
 from cortexbot.tools.registry import ToolRegistry
+
+
+@dataclass
+class StartupError:
+    """Fout die optrad tijdens het laden van een extension bij startup."""
+
+    extension_id: str
+    error: str
+    ext_dir: Path
+    manifest_path: Path
 
 
 def _sha256_file(path: Path) -> str:
@@ -71,6 +82,7 @@ class ExtensionRegistry:
 
         self._manifests: dict[str, ExtensionManifest] = {}
         self._instances: dict[str, Extension] = {}
+        self.startup_errors: list[StartupError] = []
 
     async def load_all(self) -> int:
         """Laad alle enabled extensions uit de extensions directory. Retourneert aantal."""
@@ -91,6 +103,12 @@ class ExtensionRegistry:
                     count += 1
             except Exception as e:
                 logger.error("Extension '{}' laden mislukt: {}", ext_dir.name, e)
+                self.startup_errors.append(StartupError(
+                    extension_id=ext_dir.name,
+                    error=str(e),
+                    ext_dir=ext_dir,
+                    manifest_path=manifest_path,
+                ))
 
         return count
 
@@ -126,6 +144,21 @@ class ExtensionRegistry:
         # (ToolRegistry heeft geen unregister, dus we skippen dit voor nu)
 
         self._manifests.pop(extension_id, None)
+
+    async def retry_failed(self, extension_id: str) -> bool:
+        """Probeer een eerder mislukte extension opnieuw te laden. Retourneert True bij succes."""
+        match = next((e for e in self.startup_errors if e.extension_id == extension_id), None)
+        if not match:
+            return False
+        try:
+            loaded = await self._load_extension(match.ext_dir, match.manifest_path)
+            if loaded:
+                self.startup_errors = [e for e in self.startup_errors if e.extension_id != extension_id]
+                logger.info("Extension '{}' alsnog geladen na startup fout", extension_id)
+                return True
+        except Exception as e:
+            logger.error("Extension '{}' retry mislukt: {}", extension_id, e)
+        return False
 
     def list_extensions(self) -> list[ExtensionManifest]:
         """Lijst alle geladen extensions."""

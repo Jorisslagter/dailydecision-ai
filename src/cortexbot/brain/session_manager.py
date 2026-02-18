@@ -21,15 +21,23 @@ Schrijf een beknopte lijst van feiten, maximaal 10 items. Geen inleiding, alleen
 CONVERSATIE:
 {conversation}"""
 
-SUMMARIZE_PROMPT = """Vat deze conversatie samen in een beknopte paragraaf.
-Behoud de belangrijkste context zodat een vervolggesprek naadloos kan doorgaan.
+SUMMARIZE_PROMPT = """Vat deze conversatie samen zodat een vervolggesprek naadloos kan doorgaan.
 Maximaal {max_tokens} woorden.
 {previous_summary_section}
 BELANGRIJKE FEITEN (behoud deze):
 {facts}
 
 CONVERSATIE:
-{conversation}"""
+{conversation}
+
+Structureer je samenvatting als volgt:
+1. **Context**: Wat was het onderwerp en wat is er besproken/gedaan?
+2. **Resultaten**: Wat is er bereikt, welke tools zijn gebruikt, wat waren de uitkomsten?
+3. **Openstaand**: Welke verzoeken, vragen of taken zijn nog NIET afgerond? Wat wacht op een reactie van de user? Welke keuzes zijn aangeboden maar nog niet beantwoord?
+4. **Recente interactie**: Wat waren de laatste 2-3 uitwisselingen (user + assistant) letterlijk?
+
+Sectie 3 (Openstaand) en 4 (Recente interactie) zijn KRITIEK -- zonder deze verliest het vervolggesprek context.
+Laat secties weg als ze leeg zijn."""
 
 
 class SessionManager:
@@ -124,6 +132,35 @@ class SessionManager:
             (session_id,),
         )
 
+    async def update_metadata(self, session_id: str, updates: dict[str, Any]) -> None:
+        """Merge updates in bestaande session metadata (atomisch via SELECT+UPDATE)."""
+        row = await self._db.fetch_one(
+            "SELECT metadata FROM sessions WHERE id = ?", (session_id,),
+        )
+        if not row:
+            return
+        try:
+            current = json.loads(row["metadata"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            current = {}
+        current.update(updates)
+        await self._db.execute(
+            "UPDATE sessions SET metadata = ? WHERE id = ?",
+            (json.dumps(current), session_id),
+        )
+
+    async def get_metadata(self, session_id: str) -> dict[str, Any]:
+        """Return parsed metadata dict voor een sessie."""
+        row = await self._db.fetch_one(
+            "SELECT metadata FROM sessions WHERE id = ?", (session_id,),
+        )
+        if not row:
+            return {}
+        try:
+            return json.loads(row["metadata"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            return {}
+
     async def list_sessions(self, limit: int = 10) -> list[dict[str, Any]]:
         """Lijst van recente sessies."""
         return await self._db.query(
@@ -138,6 +175,30 @@ class SessionManager:
         return await self._db.fetch_one(
             "SELECT * FROM sessions WHERE id = ?", (session_id,)
         )
+
+    async def get_active_session_by_source(
+        self, source: str
+    ) -> tuple[str, str, str] | None:
+        """Zoek de meest recente actieve sessie voor een bepaalde source.
+
+        Returns (session_id, reply_to, user_id) of None als er geen actieve sessie is.
+        """
+        row = await self._db.fetch_one(
+            "SELECT id, user_id, metadata FROM sessions "
+            "WHERE source = ? AND status = 'active' "
+            "ORDER BY last_active DESC LIMIT 1",
+            (source,),
+        )
+        if not row:
+            return None
+        meta: dict = {}
+        if row["metadata"]:
+            try:
+                meta = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else row["metadata"]
+            except (ValueError, TypeError):
+                pass
+        reply_to = str(meta.get("reply_to", ""))
+        return (row["id"], reply_to, str(row["user_id"] or ""))
 
     # --- Session end / reset ---
 
@@ -174,6 +235,7 @@ class SessionManager:
             model=self._compaction_model,
             temperature=0.3,
             max_tokens=self._settings.compaction_summary_max_tokens,
+            caller="compaction",
         )
         summary = summary_response.content
 
@@ -243,6 +305,7 @@ class SessionManager:
             model=self._compaction_model,
             temperature=0.3,
             max_tokens=self._settings.compaction_summary_max_tokens,
+            caller="compaction",
         )
         summary = summary_response.content
 
@@ -318,7 +381,7 @@ class SessionManager:
             "SELECT role, content, tool_calls, tool_call_id, token_count "
             "FROM conversation_history "
             "WHERE session_id = ? AND is_compacted = 0 "
-            "ORDER BY created_at DESC",
+            "ORDER BY created_at DESC, id DESC",
             (session_id,),
         )
         rows = await cursor.fetchall()
@@ -454,6 +517,7 @@ class SessionManager:
             model=self._compaction_model,
             temperature=0.3,
             max_tokens=512,
+            caller="compaction",
         )
         facts = facts_response.content
 
@@ -474,6 +538,7 @@ class SessionManager:
             model=self._compaction_model,
             temperature=0.4,
             max_tokens=self._settings.compaction_summary_max_tokens,
+            caller="compaction",
         )
         summary = summary_response.content
 

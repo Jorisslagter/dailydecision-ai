@@ -18,10 +18,21 @@ class Settings(BaseSettings):
     openrouter_api_key: SecretStr = SecretStr("")
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
 
-    # Model tiers
+    # Model tiers (5-tier systeem)
+    model_apex: str = "anthropic/claude-opus-4-6"
+    model_expert: str = "anthropic/claude-sonnet-4-5"
     model_heavy: str = "minimax/minimax-m2.5"
     model_medium: str = "minimax/minimax-m2.5"
     model_light: str = "minimax/minimax-m2.5"
+
+    # Plan tiers (apart van execution tiers)
+    model_plan_light: str = "google/gemini-2.5-flash"
+    model_plan_medium: str = "anthropic/claude-sonnet-4-5"
+    model_plan_heavy: str = "anthropic/claude-opus-4-6"
+
+    # Legacy alias: model_plan -> model_plan_medium
+    # Deprecated: gebruik model_plan_light/medium/heavy
+    model_plan: str = ""
 
     # Vision model voor afbeeldingen (leeg = strip images naar tekst)
     model_vision: str = ""
@@ -37,7 +48,7 @@ class Settings(BaseSettings):
     daily_token_budget: int = 0  # 0 = uitgeschakeld (cost is primair)
     max_iterations: int = 25
     max_tokens_per_task: int = 0  # Max tokens per taak (0 = onbeperkt)
-    daily_budget_usd: float = 25.00  # Dagelijks cost limiet in USD
+    daily_budget_usd: float = 0.0  # Dagelijks cost limiet in USD (0 = uitgeschakeld)
     max_cost_per_task: float = 0.0  # Max cost per taak in USD (0 = onbeperkt)
 
     # Platform tokens (optioneel -- worden gelezen door connection adapters)
@@ -82,12 +93,16 @@ class Settings(BaseSettings):
     session_min_messages: int = 6  # Minimum berichten in context (3 user/assistant pairs)
     session_context_max_tokens: int = 32000
     compaction_token_threshold: int = 32000
-    compaction_message_threshold: int = 40
-    compaction_recent_keep: int = 10
-    compaction_summary_max_tokens: int = 800
+    compaction_message_threshold: int = 60
+    compaction_recent_keep: int = 20
+    compaction_summary_max_tokens: int = 1500
 
     # Connections
     connections_config_path: Path = Path("data/connections.json")
+
+    # Circadiaans ritme
+    circadian_enabled: bool = True
+    circadian_config_path: Path = Path("data/circadian.yaml")
 
     # Hypothalamus (Purpose Driver)
     purpose_enabled: bool = True
@@ -108,6 +123,9 @@ class Settings(BaseSettings):
     # Skills
     skills_dir: Path = Path("data/skills")
 
+    # CBS Flows
+    cbs_dir: Path = Path("data/cbs")
+
     # MCP (Model Context Protocol)
     mcp_enabled: bool = True
     mcp_config_path: Path = Path("data/mcp.json")
@@ -117,6 +135,14 @@ class Settings(BaseSettings):
     memo_reminder_hours: str = "4,24,48,168"  # Komma-gescheiden uren voor reminders
     memo_expiry_hours: int = 168  # Na hoeveel uur een memo verloopt (1 week)
 
+    # Follow-up tracking ("Vinger aan de Pols")
+    followup_enabled: bool = True
+    followup_check_interval: int = 300  # Seconden tussen pulse checks
+    followup_default_hours: float = 24.0  # Standaard wachttijd voor follow-up
+    followup_max_default: int = 2  # Max aantal follow-ups per bericht
+    followup_expire_after_days: int = 14  # Na hoeveel dagen een follow-up verloopt
+    followup_budget_per_followup: int = 5000  # Token budget per follow-up bericht
+
     # Extensions
     extensions_enabled: bool = True
     extensions_dir: Path = Path("data/extensions")
@@ -125,16 +151,16 @@ class Settings(BaseSettings):
     # Consultation (stall recovery)
     consultation_enabled: bool = True
     consultation_models: list[str] = [
-        "anthropic/claude-sonnet-4-5",
-        "openai/gpt-4o",
         "google/gemini-2.5-flash",
+        "openai/gpt-4o",
+        "anthropic/claude-sonnet-4-5",
     ]
 
     # Plan Mode
     plan_mode_enabled: bool = True
     plan_mode_require_approval: bool = True
     plan_reviewer_models: list[str] = [
-        "anthropic/claude-sonnet-4-5",
+        "google/gemini-2.5-flash",
         "openai/gpt-4o",
     ]
 
@@ -142,6 +168,9 @@ class Settings(BaseSettings):
     debounce_default_seconds: float = 1.5
     debounce_overrides: dict[str, float] = {"cli": 0.5, "serve-stdin": 0.5}
     debounce_max_wait_seconds: float = 5.0  # Harde limiet: batch wordt geforceerd na max_wait
+
+    # Ambient context (CortexAmbient daemon)
+    ambient_url: str = "http://127.0.0.1:7201"
 
     # Mesh netwerk
     mesh_enabled: bool = False
@@ -166,10 +195,34 @@ class Settings(BaseSettings):
     sandbox_src_readonly: bool = True  # src/ en tests/ read-only mounten
     sandbox_network_mode: str = "none"  # none, bridge, of custom network naam
 
+    # System status (periodiek statusblok in serve mode)
+    system_status_interval: int = 600  # seconden tussen statusblokken (0 = uitgeschakeld)
+
     # Hormonaal systeem
     hormonal_enabled: bool = True
     hormonal_owner_only: bool = True  # Alleen actief voor owner trust level
-    hormonal_heartbeat_interval: int = 120  # seconden tussen heartbeats
+    hormonal_heartbeat_interval: int = 600  # seconden tussen heartbeats
+
+    # Pipeline optimalisatie
+    async_post_processing: bool = True  # Learning/reflection als background task (niet-blokkerend)
+    hormonal_skip_short_messages: bool = True  # Skip LLM hormonal analyse voor korte berichten
+
+    # Claude Agent SDK (gratis reasoning via Claude Code abonnement)
+    claude_code_enabled: bool = False
+    claude_code_models: list[str] = [
+        "anthropic/claude-opus-4-6",
+        "anthropic/claude-sonnet-4-5",
+    ]
+    claude_code_callers: list[str] = [
+        "planner",
+        "cerebellum",
+        "consultation",
+        "compaction",
+        "hormonal",
+        "evaluator",
+        "knowledge_extractor",
+        "cbs",
+    ]
 
     # Self-healing
     auto_heal_enabled: bool = True
@@ -179,6 +232,12 @@ class Settings(BaseSettings):
     # Response evaluatie
     response_evaluation_enabled: bool = True
     response_evaluation_min_budget: int = 500  # Minimum tokens over voor evaluatie
+
+    # Dashboard
+    dashboard_enabled: bool = True
+    dashboard_port: int = 8420
+    dashboard_host: str = "127.0.0.1"
+    dashboard_token: str = ""  # API token (leeg = geen auth, veilig op localhost)
 
     # Runtime settings (kunnen on-the-fly veranderen)
     streaming: bool = True

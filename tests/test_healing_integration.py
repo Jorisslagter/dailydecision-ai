@@ -72,7 +72,7 @@ async def test_self_healing_full_flow(httpx_mock, settings: Settings, db: Databa
     # Vang debug output op
     debug_log: list[str] = []
 
-    def on_debug(module: str, message: str):
+    def on_debug(module: str, message: str, elapsed_ms: int | None = None):
         line = f"  [{module}] {message}"
         debug_log.append(line)
         print(line)
@@ -284,7 +284,7 @@ async def test_healing_not_triggered_on_clean_task(
 
     debug_log: list[str] = []
 
-    def on_debug(module: str, message: str):
+    def on_debug(module: str, message: str, elapsed_ms: int | None = None):
         debug_log.append(f"[{module}] {message}")
 
     httpx_mock.add_response(
@@ -329,7 +329,7 @@ async def test_healing_blocked_on_healing_cycle(
 
     debug_log: list[str] = []
 
-    def on_debug(module: str, message: str):
+    def on_debug(module: str, message: str, elapsed_ms: int | None = None):
         debug_log.append(f"[{module}] {message}")
 
     # Reusable fallback

@@ -17,6 +17,9 @@ BatchKey = tuple[str, str, str]  # (source, reply_to, session_id)
 
 
 class MessageBus:
+    # Maximaal aantal concurrent sessie-handlers
+    MAX_CONCURRENT_SESSIONS = 10
+
     def __init__(self) -> None:
         self._inbound: asyncio.Queue[InboundMessage] = asyncio.Queue()
         self._outbound: asyncio.Queue[OutboundMessage] = asyncio.Queue()
@@ -38,6 +41,10 @@ class MessageBus:
         self._busy_buffers: dict[BatchKey, list[InboundMessage]] = {}
         self._debounce_enabled: bool = False
         self._background_tasks: list[asyncio.Task[None]] = []
+        # Concurrent session handling
+        self._active_tasks: set[asyncio.Task[None]] = set()
+        self._concurrency_sem = asyncio.Semaphore(self.MAX_CONCURRENT_SESSIONS)
+        self._shutting_down: bool = False
 
     def configure_debounce(
         self,
@@ -59,6 +66,10 @@ class MessageBus:
             self._adapter_queues[adapter_id] = asyncio.Queue()
 
     async def publish_inbound(self, message: InboundMessage) -> None:
+        # Geen nieuwe berichten accepteren tijdens shutdown
+        if self._shutting_down:
+            logger.debug("Bericht geweigerd tijdens shutdown: {}", message.source)
+            return
         # Short-circuit: resolve reply waiters direct bij publicatie.
         # Dit voorkomt deadlocks: de handler die op de reply wacht blokkeert
         # de dispatcher, waardoor de reply nooit verwerkt zou worden.
@@ -224,10 +235,11 @@ class MessageBus:
     # --- Batch processor ---
 
     async def _batch_processor(self) -> None:
-        """Verwerkt ready batches sequentieel per key.
+        """Verwerkt ready batches concurrent per sessie.
 
-        Verwerking is bewust sequentieel: per batch key wordt maar 1 taak
-        tegelijk verwerkt. Dit garandeert sessie-integriteit.
+        Per batch key wordt maar 1 taak tegelijk verwerkt (via _processing_keys).
+        Verschillende sessies draaien concurrent via asyncio.create_task().
+        Een semaphore beperkt het totaal aantal gelijktijdige handlers.
         """
         while True:
             batch = await self._ready_batches.get()
@@ -242,6 +254,14 @@ class MessageBus:
             # Voor bypass berichten die direct in ready_batches gaan, alsnog toevoegen.
             self._processing_keys.add(key)
 
+            # Dispatch als concurrent task -- verschillende sessies lopen parallel
+            task = asyncio.create_task(self._handle_batch(key, merged))
+            self._active_tasks.add(task)
+            task.add_done_callback(self._active_tasks.discard)
+
+    async def _handle_batch(self, key: BatchKey, merged: InboundMessage) -> None:
+        """Verwerk een batch onder semaphore met error handling en busy buffer check."""
+        async with self._concurrency_sem:
             try:
                 for handler in self._handlers:
                     await handler(merged)
@@ -310,13 +330,35 @@ class MessageBus:
         self._batch_first_arrival.clear()
         self._busy_buffers.clear()
 
-    async def shutdown(self) -> None:
-        """Graceful shutdown: annuleer timers en background tasks."""
+    async def shutdown(self, drain_timeout: float = 5.0) -> None:
+        """Graceful shutdown: stop nieuwe berichten, drain lopende handlers, dan cleanup.
+
+        1. Stop nieuwe inbound berichten
+        2. Annuleer debounce timers en flush pending batches
+        3. Wacht tot lopende handlers klaar zijn (met timeout)
+        4. Cancel alleen wat na de timeout nog draait
+        """
+        self._shutting_down = True
         self._cleanup_timers()
+
+        # Stop feeder/processor background tasks (die lezen van queues)
         for task in self._background_tasks:
             if not task.done():
                 task.cancel()
         self._background_tasks.clear()
+
+        # Wacht tot lopende batch handlers klaar zijn
+        active = [t for t in self._active_tasks if not t.done()]
+        if active:
+            logger.info("Wacht op {} lopende handler(s) (max {}s)...", len(active), drain_timeout)
+            _done, pending = await asyncio.wait(active, timeout=drain_timeout)
+            if pending:
+                logger.warning("{} handler(s) niet klaar na {}s, forceer cancel", len(pending), drain_timeout)
+                for task in pending:
+                    task.cancel()
+                # Wacht kort op cancel completion
+                await asyncio.wait(pending, timeout=1.0)
+        self._active_tasks.clear()
 
     # --- Reply waiter mechanisme (voor AskUser) ---
 

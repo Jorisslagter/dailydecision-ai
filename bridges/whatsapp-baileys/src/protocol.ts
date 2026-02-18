@@ -24,6 +24,7 @@ export interface MessageEvent {
     isGroup: boolean;
     groupJid: string | null;
     groupSubject: string | null;
+    quotedText?: string; // Text of the message being replied to
     hasMedia?: boolean;
     mediaType?: "image" | "video" | "audio" | "document" | "sticker";
     mediaUrl?: string;
@@ -81,6 +82,7 @@ export interface SendCommand {
   jid: string;
   text?: string;
   media?: SendMedia;
+  quoted?: string; // Message ID to reply to
 }
 
 export interface PresenceCommand {

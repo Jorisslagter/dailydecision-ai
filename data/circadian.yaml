@@ -1,0 +1,39 @@
+# Circadiaans ritme -- bepaalt welk gedrag wanneer gepast is.
+# Timezone: Europe/Amsterdam (gebruikt zoneinfo, fallback naar lokale tijd)
+timezone: Europe/Amsterdam
+
+phases:
+  - id: nacht
+    window: "18:00-08:00"
+    days: [mon, tue, wed, thu, fri]
+    label: "Nacht / Vrij"
+    description: "Zelfverbetering en voorbereiding. Geen klantcontact."
+    restrictions: [no_client_messaging]
+
+  - id: ochtend
+    window: "08:00-10:00"
+    days: [mon, tue, wed, thu, fri]
+    label: "Ochtend / Meetings"
+    description: "Email checks, voorbereiding, reageren op berichten. Houd ruimte voor meetings."
+    restrictions: []
+
+  - id: focus
+    window: "10:00-17:00"
+    days: [mon, tue, wed, thu, fri]
+    label: "Focus & Werk"
+    description: "Deep work tijd. Alle taken toegestaan."
+    restrictions: []
+
+  - id: afrondend
+    window: "17:00-18:00"
+    days: [mon, tue, wed, thu, fri]
+    label: "Afrondend"
+    description: "Wrap-up en voorbereiding voor morgen."
+    restrictions: []
+
+  - id: weekend
+    window: "00:00-23:59"
+    days: [sat, sun]
+    label: "Weekend"
+    description: "Geen werk. Zelfverbetering en leren toegestaan."
+    restrictions: [no_client_messaging, no_work]

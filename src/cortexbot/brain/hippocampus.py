@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from cortexbot.config import Settings
+from cortexbot.models.context import get_current_context
 from cortexbot.models.types import Memory
 from cortexbot.store.database import Database
 
@@ -50,18 +51,35 @@ class Hippocampus:
         self._settings = settings
         self._db = db
         self._llm = llm
-        self._working: dict[str, Any] = {}
+        # Session-scoped working memory: session_id -> {key: value}
+        self._working: dict[str, dict[str, Any]] = {}
 
     # --- Working Memory (vluchtig, per sessie) ---
 
-    def working_set(self, key: str, value: Any) -> None:
-        self._working[key] = value
+    def _resolve_session_id(self, session_id: str | None = None) -> str:
+        """Resolve session_id: expliciet meegegeven, of uit ExecutionContext, of '_global'."""
+        if session_id:
+            return session_id
+        ctx = get_current_context()
+        return ctx.session_id if ctx else "_global"
 
-    def working_get(self, key: str, default: Any = None) -> Any:
-        return self._working.get(key, default)
+    def working_set(self, key: str, value: Any, session_id: str | None = None) -> None:
+        sid = self._resolve_session_id(session_id)
+        if sid not in self._working:
+            self._working[sid] = {}
+        self._working[sid][key] = value
 
-    def working_clear(self) -> None:
-        self._working.clear()
+    def working_get(self, key: str, default: Any = None, session_id: str | None = None) -> Any:
+        sid = self._resolve_session_id(session_id)
+        return self._working.get(sid, {}).get(key, default)
+
+    def working_clear(self, session_id: str | None = None) -> None:
+        sid = self._resolve_session_id(session_id)
+        self._working.pop(sid, None)
+
+    def clear_session(self, session_id: str) -> None:
+        """Ruim working memory op voor een specifieke sessie."""
+        self._working.pop(session_id, None)
 
     # --- Short-term Memory ---
 
@@ -429,11 +447,12 @@ class Hippocampus:
         """Retourneer geheugen statistieken."""
         short_count = await self._db.count("memories", "layer = 'short_term'")
         long_count = await self._db.count("memories", "layer = 'long_term'")
+        working_count = sum(len(v) for v in self._working.values())
         return {
-            "working": len(self._working),
+            "working": working_count,
             "short_term": short_count,
             "long_term": long_count,
-            "total": short_count + long_count + len(self._working),
+            "total": short_count + long_count + working_count,
         }
 
     # --- Delete ---

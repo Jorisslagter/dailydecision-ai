@@ -1,0 +1,20 @@
+id: end_day
+name: Einde van de dag
+description: Sluit de dag af met een samenvatting en eventuele herinneringen voor morgen
+trigger:
+  command: "/end_day"
+  pattern: "einde.*dag|dag.*afsluiten|end.*day|welterusten|slaap.*lekker|tot.*morgen"
+prompt_template: |
+  De gebruiker wil de dag afsluiten. Geef een warme afsluiting met:
+
+  1. Een korte samenvatting van wat jullie vandaag besproken/gedaan hebben (gebruik sessiegeheugen)
+  2. Eventuele openstaande taken of herinneringen voor morgen
+  3. Een persoonlijke groet / wens voor de avond
+
+  Houd het kort en warm. Geen opsommingen van alles, focus op de highlights.
+
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: read

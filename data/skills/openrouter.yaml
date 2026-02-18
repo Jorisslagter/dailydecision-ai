@@ -1,0 +1,59 @@
+id: openrouter
+name: OpenRouter Model Call
+description: Roep een specifiek OpenRouter model aan voor tekst, vision of afbeelding generatie
+trigger:
+  command: "/openrouter"
+  pattern: 'gebruik.*open\s?router|open\s?router.*gebruik|genereer.*(?:foto|afbeelding|image|plaatje|picture)|maak.*(?:foto|afbeelding|image|plaatje)|(?:foto|afbeelding|image).*genere'
+prompt_template: |
+  De gebruiker wil een specifiek OpenRouter model aanroepen. Gebruik de openrouter_call tool.
+
+  BELANGRIJK: Je hebt GEEN toegang nodig tot API keys - de tool regelt dat automatisch.
+  Zoek NOOIT naar .env bestanden of API keys. Gebruik gewoon de tool.
+
+  Gebruik openrouter_list_models om beschikbare modellen te zoeken als je het juiste model ID niet weet.
+
+  Beschikbare modi:
+  - mode="chat": voor tekst- en vision-modellen (default). Geef images=["pad1", "pad2"] mee om afbeeldingen te sturen.
+  - mode="image": voor beeldgeneratie-modellen. Het model genereert een afbeelding.
+
+  AFBEELDINGEN MEESTUREN (vision):
+  Geef bestandspaden mee via de images parameter. Dit werkt met alle vision-capable modellen.
+  Voorbeeld: openrouter_call(model="google/gemini-2.5-flash-image", prompt="Beschrijf deze foto's", images=["data/attachments/foto1.jpg"])
+
+  Als er afbeeldingen in de huidige conversatie zijn (bijv. als attachments), gebruik die paden direct.
+
+  MODELLEN PER DOEL:
+
+  Beeldgeneratie (mode="image"):
+  - google/gemini-3-pro-image-preview  (Nano Banana Pro, beste kwaliteit, $2/$12 per 1M tokens)
+  - google/gemini-2.5-flash-image      (Nano Banana, snel + goedkoop, $0.30/$2.50 per 1M tokens)
+  - openai/gpt-5-image                 (GPT-5 Image, hoge kwaliteit, $10/$10 per 1M tokens)
+  - openai/gpt-5-image-mini            (GPT-5 Image Mini, efficienter, $2.50/$2 per 1M tokens)
+  - bytedance-seed/seedream-4.5        (Seedream, goedkoop, $0.04 per afbeelding)
+  - sourceful/riverflow-v2-pro         (Riverflow, beste tekst-rendering, $0.15 per afbeelding)
+  - sourceful/riverflow-v2-fast        (Riverflow Fast, snel, $0.02 per afbeelding)
+
+  Tekst + Vision (mode="chat"):
+  - google/gemini-2.0-flash-001        (snel, goedkoop, vision)
+  - anthropic/claude-sonnet-4          (sterk, vision)
+  - openai/gpt-4o                      (sterk, vision)
+  - openai/gpt-5                       (nieuwste, vision)
+
+  Tekst only (mode="chat"):
+  - meta-llama/llama-3.3-70b-instruct  (open source, goedkoop)
+  - qwen/qwen3-max-thinking            (redeneren, open source)
+  - minimax/minimax-m2.5               (snel, goedkoop)
+
+  Richtlijnen:
+  - Kies een geschikt model op basis van de taak en het budget
+  - Voor beeldgeneratie: gebruik mode="image" en een beschrijvende Engelse prompt
+  - Voor tekst/vision: gebruik mode="chat", geef images mee als er afbeeldingen nodig zijn
+  - Toon altijd het resultaat aan de gebruiker
+  - Als het een gegenereerde afbeelding is, gebruik attach_file om het bestand te delen
+  - Bij twijfel over model IDs: gebruik openrouter_list_models(search="naam") of openrouter_list_models(capability="image")
+
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: execute

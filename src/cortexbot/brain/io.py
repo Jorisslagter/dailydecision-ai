@@ -6,9 +6,14 @@ De CLIAdapter is verplaatst naar cortexbot.connections.cli.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import re
 import sys
 import textwrap
+import time as _time
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -17,15 +22,53 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.markup import escape as rich_escape
 from rich.panel import Panel
+from rich.table import Table
 from rich.text import Text
 
 import difflib
+from collections import Counter
 from pathlib import PurePosixPath
 
 from cortexbot.bus.events import OutboundMessage
+from cortexbot.models.context import get_current_context
 from cortexbot.models.types import Task
 from cortexbot.security.secrets import redact_text
 from cortexbot.security.validation import sanitize_input
+
+
+# --- Session Panel State ---
+
+_SOURCE_COLORS: dict[str, str] = {
+    "discord": "cyan",
+    "whatsapp": "yellow",
+    "cli": "white",
+    "hypothalamus": "magenta",
+}
+
+
+def _color_for_source(source: str) -> str:
+    """Bepaal kleur op basis van source naam."""
+    for prefix, color in _SOURCE_COLORS.items():
+        if prefix in source:
+            return color
+    return "blue"
+
+
+@dataclass
+class _SessionPanel:
+    """Panel state voor een individuele sessie."""
+
+    session_id: str
+    source: str
+    color: str
+    open: bool = False
+    opened_at: float = field(default_factory=_time.monotonic)
+    last_ts: str = ""
+    streamed: bool = False
+    stream_line_open: bool = False
+
+
+_MAX_PANELS = 20
 
 # Backwards compat alias
 from cortexbot.connections.cli import CLIConnectionAdapter as CLIAdapter  # noqa: F401
@@ -147,8 +190,8 @@ class ThinkingIndicator:
         self._prev_task_lines = 0
 
     def add_tokens(self, count: int) -> None:
-        """Voeg tokens toe aan de teller (voor live weergave)."""
-        self._tokens += count
+        """Zet de token teller (cumulatief totaal vanuit de agent loop)."""
+        self._tokens = count
 
     @property
     def is_active(self) -> bool:
@@ -261,6 +304,7 @@ MODULE_COLORS: dict[str, str] = {
     "Cerebellum": "bold magenta",
     "SubCortex": "bold cyan",
     "Healing": "bold red",
+    "CBS": "bold blue",
 }
 
 # Backwards compat alias
@@ -270,7 +314,7 @@ _MODULE_COLORS = MODULE_COLORS
 _VISIBLE_MODULES = frozenset({
     "Cortex", "Amygdala", "Tools", "Cerebellum", "Router", "LLM",
     "Strategies", "Skills", "Hippocampus", "Planner", "Mentions",
-    "SubCortex", "Healing", "Hormonal",
+    "SubCortex", "Healing", "Hormonal", "Circadian", "CBS",
 })
 
 
@@ -284,18 +328,93 @@ class ServeFormatter:
     # Prefix breedte: "  │  HH:MM:SS  MODULE_NAME  " = ~31 chars
     _PREFIX_WIDTH = 31
 
-    def __init__(self, console: Console | None = None, toolbar_mode: bool = False) -> None:
+    def __init__(self, console: Console | None = None, toolbar_mode: bool = False, debug_timing: bool = False) -> None:
         self.console = console or Console()
         self._task_group_open = False
         self._last_ts = ""
         self._streamed = False
         self._stream_line_open = False  # True als er een streaming regel zonder newline openstaat
         self.debug_enabled = True
+        self.debug_timing = debug_timing
         self.thinking = ThinkingIndicator(
             prefix="  \033[2m│\033[0m ",
             toolbar_mode=toolbar_mode,
         )
         self._tool_display = ToolDisplayRenderer(self.console, ts_fn=self._ts_col)
+
+        # Session-aware state
+        self._panels: OrderedDict[str, _SessionPanel] = OrderedDict()
+        self._output_lock = asyncio.Lock()
+
+    # --- Session context helpers ---
+
+    def _current_session_id(self) -> str:
+        """Haal session_id op uit ExecutionContext (async-safe)."""
+        ctx = get_current_context()
+        return ctx.session_id if ctx else ""
+
+    def _current_source(self) -> str:
+        """Haal source op uit ExecutionContext."""
+        ctx = get_current_context()
+        return ctx.source if ctx else ""
+
+    def _get_or_create_panel(self, sid: str, source: str) -> _SessionPanel:
+        """Haal bestaand panel op of maak nieuw aan. Ruimt oude panels op."""
+        if sid in self._panels:
+            return self._panels[sid]
+        # Cleanup: verwijder gesloten panels als we over de limiet gaan
+        if len(self._panels) >= _MAX_PANELS:
+            to_remove = [
+                k for k, p in self._panels.items()
+                if not p.open
+            ]
+            for k in to_remove[:len(self._panels) - _MAX_PANELS + 1]:
+                del self._panels[k]
+        panel = _SessionPanel(
+            session_id=sid,
+            source=source,
+            color=_color_for_source(source),
+        )
+        self._panels[sid] = panel
+        return panel
+
+    def _open_panels(self) -> list[_SessionPanel]:
+        """Geef alle open panels in insertie-volgorde (oudste eerst)."""
+        return [p for p in self._panels.values() if p.open]
+
+    def _is_concurrent(self) -> bool:
+        """Zijn er meerdere sessies tegelijk open?"""
+        return len(self._open_panels()) > 1
+
+    def _outer_panel(self) -> _SessionPanel | None:
+        """Geef het oudste open panel (de 'buitenste' sessie)."""
+        for p in self._panels.values():
+            if p.open:
+                return p
+        return None
+
+    def _margin_prefix(self, sid: str = "", for_pipe: bool = True) -> str:
+        """Geef de juiste marge-prefix voor de huidige session context.
+
+        Bij een enkele sessie: standaard │ marge.
+        Bij concurrent: buitenste sessie dikke ┃ in kleur, binnenste ingesprongen.
+        """
+        open_panels = self._open_panels()
+        if len(open_panels) <= 1:
+            # Standaard: enkel panel of geen panels
+            if for_pipe and self._task_group_open:
+                return "  [dim]│[/dim] "
+            return "  "
+
+        outer = open_panels[0]
+        oc = outer.color
+
+        if not sid or sid == outer.session_id:
+            # Buitenste sessie: gekleurde dikke marge
+            return f"  [{oc}]┃[/{oc}] "
+        else:
+            # Binnenste sessie: buitenmarge + indent + eigen │
+            return f"  [{oc}]┃[/{oc}]  [dim]│[/dim] "
 
     def _truncate(self, msg: str, extra_prefix: int = 0) -> str:
         """Kap bericht af zodat het op 1 regel past binnen de console.
@@ -321,8 +440,27 @@ class ServeFormatter:
 
     def task_start(self, source: str, description: str, ctx: dict) -> None:
         """Render de header van een nieuwe taak-groep met source en sender info."""
+        sid = self._current_session_id()
+
+        # Session panel registreren
+        if sid:
+            panel = self._get_or_create_panel(sid, source)
+            was_concurrent = self._is_concurrent()
+            panel.open = True
+
+            # Context-switch separator als er al een ander panel open is
+            if was_concurrent:
+                outer = self._outer_panel()
+                if outer and outer.session_id != sid:
+                    c = outer.color
+                    self.console.print(
+                        f"  [{c}]┃[/{c}][dim]─ ── {source} "
+                        f"──────────────────────────────[/dim]"
+                    )
+
         if self._task_group_open:
-            self.console.print("  [dim]╰──────────────────────────────────────────────[/dim]")
+            prefix = self._margin_prefix(sid, for_pipe=False)
+            self.console.print(f"{prefix}[dim]╰──────────────────────────────────────────────[/dim]")
         self._task_group_open = True
         self._last_ts = ""  # Reset zodat eerste regel in groep altijd tijd toont
         self.thinking.reset()
@@ -371,9 +509,17 @@ class ServeFormatter:
                     icons.append("file")
             att_str = " [magenta]+" + ", ".join(icons) + "[/magenta]"
 
-        self.console.print(f"\n  [dim]╭─[/dim]{sender_str} [bold]{desc}[/bold]{att_str}")
+        # Quoted message (reply-to) indicator
+        margin = self._margin_prefix(sid, for_pipe=False)
+        quoted = ctx.get("quoted_text", "")
+        if quoted:
+            q = quoted[:50] + "..." if len(quoted) > 50 else quoted
+            self.console.print(f"\n{margin}[dim]╭─[/dim]{sender_str} [dim italic]> {q}[/dim italic]")
+            self.console.print(f"{margin}[dim]│[/dim]  [bold]{desc}[/bold]{att_str}")
+        else:
+            self.console.print(f"\n{margin}[dim]╭─[/dim]{sender_str} [bold]{desc}[/bold]{att_str}")
 
-    def debug(self, mod: str, msg: str) -> None:
+    def debug(self, mod: str, msg: str, elapsed_ms: int | None = None) -> None:
         """Toon een debug regel met module kleuren en task groepering."""
         logger.debug("{}: {}", mod, msg)
 
@@ -384,6 +530,7 @@ class ServeFormatter:
             return
 
         self._end_stream_line()
+        sid = self._current_session_id()
 
         # Taak start wordt via on_task_start afgehandeld
         if mod == "Cortex" and msg.startswith("Taak ontvangen"):
@@ -397,28 +544,46 @@ class ServeFormatter:
             raw_preview = msg.split(":", 1)[1].strip() if ":" in msg.split("->", 1)[-1] else ""
             max_preview = self.console.width - len(target) - 8
             preview = raw_preview[:max_preview] if len(raw_preview) > max_preview else raw_preview
-            self.console.print(f"  [dim]╰─>[/dim] [bold cyan]{target}[/bold cyan] {rich_escape(preview)}")
+            prefix = self._margin_prefix(sid, for_pipe=False)
+            self.console.print(f"{prefix}[dim]╰─>[/dim] [bold cyan]{target}[/bold cyan] {rich_escape(preview)}")
             self._task_group_open = False
+            self._close_session_panel()
             return
 
         self.thinking.stop()
         ts = self._ts_col()
         color = MODULE_COLORS.get(mod, "dim")
+        prefix = self._margin_prefix(sid)
+
+        # Format timing suffix
+        timing_str = ""
+        if self.debug_timing and elapsed_ms is not None and elapsed_ms > 0:
+            timing_str = f"{elapsed_ms}ms"
 
         # Klaar-stats
         if mod == "Cortex" and msg.startswith("Klaar:"):
-            self.console.print(f"  [dim]│[/dim]  {ts}  [green]{rich_escape(self._truncate(msg))}[/green]")
+            self.console.print(f"{prefix} {ts}  [green]{rich_escape(self._truncate(msg))}[/green]")
             return
 
         # Achtergrondnotificatie
         if mod == "Cortex" and msg.startswith("Achtergrondnotificatie:"):
-            prefix = "  [dim]│[/dim] " if self._task_group_open else "  "
             self.console.print(f"{prefix} {ts}  [dim italic]{rich_escape(self._truncate(msg))}[/dim italic]")
             return
 
         # Reguliere debug met module kleuren
-        prefix = "  [dim]│[/dim] " if self._task_group_open else "  "
-        self.console.print(f"{prefix} {ts}  [{color}]{mod:>12}[/{color}]  {rich_escape(self._truncate(msg))}")
+        if timing_str:
+            # Bericht afkappen met ruimte voor timing rechts
+            timing_width = len(timing_str) + 2  # spatie + timing
+            truncated = self._truncate(msg, extra_prefix=timing_width)
+            base = f"{prefix} {ts}  [{color}]{mod:>12}[/{color}]  {rich_escape(truncated)}"
+            # Bereken padding via vaste breedtes:
+            # prefix zichtbaar: "  │  " (5) of "  " (2), ts = 8, module = 12, separators
+            prefix_w = 5 if self._task_group_open else 3
+            plain_len = prefix_w + 8 + 2 + 12 + 2 + len(truncated)
+            pad = max(1, self.console.width - plain_len - len(timing_str))
+            self.console.print(f"{base}{' ' * pad}[dim yellow]{timing_str}[/dim yellow]")
+        else:
+            self.console.print(f"{prefix} {ts}  [{color}]{mod:>12}[/{color}]  {rich_escape(self._truncate(msg))}")
 
     def agent_context(self, name: str, trust: str, perm: str, model: str | None = None) -> None:
         """Toon agent context regel."""
@@ -429,13 +594,16 @@ class ServeFormatter:
         if model:
             parts.append(model)
         ctx = " / ".join(parts)
-        prefix = "  [dim]│[/dim] " if self._task_group_open else "  "
+        sid = self._current_session_id()
+        prefix = self._margin_prefix(sid)
         self.console.print(f"{prefix} {ts}  [bold cyan]{'Agent':>12}[/bold cyan]  [dim]{ctx}[/dim]")
 
     def _render_closing(self, content: str) -> None:
         """Render de ╰─ sluiting met (afgekapt) antwoord."""
         if not self._task_group_open:
             return
+        sid = self._current_session_id()
+        margin = self._margin_prefix(sid, for_pipe=False)
         max_w = self.console.width - 6
         if max_w < 40:
             max_w = 40
@@ -447,26 +615,46 @@ class ServeFormatter:
             else:
                 wrapped.extend(textwrap.wrap(line, width=max_w) or [""])
         if wrapped:
-            self.console.print(f"  [dim]╰─[/dim] {rich_escape(wrapped[0])}")
+            self.console.print(f"{margin}[dim]╰─[/dim] {rich_escape(wrapped[0])}")
             for wl in wrapped[1:]:
-                self.console.print(f"     {rich_escape(wl)}")
+                self.console.print(f"{margin}     {rich_escape(wl)}")
         else:
-            self.console.print("  [dim]╰─[/dim]")
+            self.console.print(f"{margin}[dim]╰─[/dim]")
         self._task_group_open = False
+
+    def _close_session_panel(self) -> None:
+        """Sluit het huidige session panel en toon context-switch separator indien nodig."""
+        sid = self._current_session_id()
+        panel = self._panels.get(sid) if sid else None
+        if panel:
+            panel.open = False
+
+        # Als er nog andere sessies open zijn, toon "terug naar" separator
+        remaining = self._open_panels()
+        if remaining:
+            outer = remaining[0]
+            c = outer.color
+            self.console.print(
+                f"  [{c}]┃[/{c}][dim]─ ── {outer.source} "
+                f"──────────────────────────────[/dim]"
+            )
 
     def render_response(self, content: str) -> None:
         """Render antwoord binnen het task panel (╰─ sluiting)."""
         self._end_stream_line()
         self.thinking.stop()
+        sid = self._current_session_id()
         if self._streamed:
             # Content is al gestreamd -- toon alsnog het antwoord in de sluiting
             self._render_closing(content)
             self._streamed = False
         elif self._task_group_open:
-            self.console.print("  [dim]│[/dim]")
+            prefix = self._margin_prefix(sid)
+            self.console.print(f"{prefix}")
             self._render_closing(content)
         else:
             self.console.print(f"\n[bold]cortex>[/bold] {rich_escape(content)}\n")
+        self._close_session_panel()
 
     def format_response(self, message: OutboundMessage) -> None:
         """Toon het antwoord in serve-stijl (voor chat modus single-message)."""
@@ -480,6 +668,10 @@ class ServeFormatter:
         elif message.success:
             if self._task_group_open:
                 self.render_response(content)
+                # render_response doet al _close_session_panel
+                self._streamed = False
+                self.thinking.reset()
+                return
             else:
                 self.console.print()
                 self.console.print(Markdown(content))
@@ -516,6 +708,7 @@ class ServeFormatter:
                 footer = " | ".join(parts)
                 self.console.print(Text(f"  [{footer}]", style="dim"))
 
+        self._close_session_panel()
         self._streamed = False
         self.thinking.reset()
 
@@ -526,37 +719,84 @@ class ServeFormatter:
         self.thinking.stop()
 
     _STREAM_PREFIX = "  \033[2m│\033[0m  "
+    _STREAM_PREFIX_WIDTH = 5  # Zichtbare breedte: "  │  "
+
+    # ANSI kleurcodes voor stream prefix
+    _ANSI_COLORS: dict[str, str] = {
+        "cyan": "\033[36m",
+        "yellow": "\033[33m",
+        "white": "\033[37m",
+        "magenta": "\033[35m",
+        "blue": "\033[34m",
+    }
+
+    def _stream_prefix_for_session(self, sid: str = "") -> tuple[str, int]:
+        """Geef ANSI stream prefix en zichtbare breedte voor de huidige sessie.
+
+        Returns: (prefix_string, visible_width)
+        """
+        open_panels = self._open_panels()
+        if len(open_panels) <= 1:
+            return self._STREAM_PREFIX, self._STREAM_PREFIX_WIDTH
+
+        outer = open_panels[0]
+        ansi_c = self._ANSI_COLORS.get(outer.color, "\033[34m")
+        reset = "\033[0m"
+
+        if not sid or sid == outer.session_id:
+            # Buitenste: "  ┃  "
+            return f"  {ansi_c}┃{reset}  ", 5
+        else:
+            # Binnenste: "  ┃  │  "
+            return f"  {ansi_c}┃{reset}  \033[2m│\033[0m  ", 8
 
     def print_token(self, token: str) -> None:
         """Print een streaming token binnen het task panel (╭─│╰─ structuur).
 
         Gebruikt uitsluitend raw print() (geen Rich console.print) om
         buffering-conflicts tussen Rich en stdout te voorkomen.
+        Wrapt automatisch op terminal breedte zodat tekst binnen de │ border blijft.
         """
         self.thinking.stop()
+        sid = self._current_session_id()
+        stream_pfx, stream_pfx_w = self._stream_prefix_for_session(sid)
+
         if not self._streamed:
             # Start streaming: lege │ regel als separator
             sys.stdout.flush()
             if self._task_group_open:
-                print("  \033[2m│\033[0m")  # Lege panel regel
+                print(stream_pfx.rstrip())  # Lege panel regel
             else:
                 print()
             self._streamed = True
+            self._stream_col = 0  # Huidige kolom positie op de regel
             # Prefix voor eerste streaming regel
-            print(self._STREAM_PREFIX, end="", flush=True)
+            print(stream_pfx, end="", flush=True)
+            self._stream_col = stream_pfx_w
             self._stream_line_open = True
 
-        # Print token in een keer, vervang newlines door newline + prefix
-        if "\n" in token:
-            parts = token.split("\n")
-            for i, part in enumerate(parts):
-                if i > 0:
-                    print(f"\n{self._STREAM_PREFIX}", end="")
-                if part:
-                    print(part, end="")
-            sys.stdout.flush()
-        else:
-            print(token, end="", flush=True)
+        # Verwijder \r (carriage return) die sommige modellen sturen
+        token = token.replace("\r", "")
+
+        # Bereken beschikbare breedte
+        try:
+            term_width = os.get_terminal_size().columns
+        except OSError:
+            term_width = 120
+        max_col = term_width - 1  # Voorkom dat terminal zelf wrapt
+
+        for ch in token:
+            if ch == "\n":
+                print(f"\n{stream_pfx}", end="")
+                self._stream_col = stream_pfx_w
+            else:
+                # Soft-wrap als we de terminal breedte naderen
+                if self._stream_col >= max_col:
+                    print(f"\n{stream_pfx}", end="")
+                    self._stream_col = stream_pfx_w
+                print(ch, end="")
+                self._stream_col += 1
+        sys.stdout.flush()
         self._stream_line_open = True
 
     def _end_stream_line(self) -> None:
@@ -566,17 +806,33 @@ class ServeFormatter:
             self._stream_line_open = False
 
     def print_notification(self, message: OutboundMessage) -> None:
-        """Toon een achtergrondnotificatie subtiel."""
+        """Toon een achtergrondnotificatie subtiel, met urgentie-styling voor interrupts."""
         self.thinking.stop()
-        label = message.notification_type.replace("_", " ").title()
-        prefix = "  [dim]│[/dim] " if self._task_group_open else "  "
-        self.console.print(f"{prefix}[dim italic]{label}: {message.content}[/dim italic]")
+        sid = self._current_session_id()
+        prefix = self._margin_prefix(sid)
+
+        if message.notification_type == "interrupt":
+            urgency = message.metadata.get("urgency", "normal")
+            source = message.metadata.get("interrupt_source", "?")
+            if urgency == "urgent":
+                self.console.print(
+                    f"{prefix}[bold yellow]>> [{source}] {message.content}[/bold yellow]"
+                )
+            else:
+                self.console.print(
+                    f"{prefix}[dim cyan]> [{source}] {message.content}[/dim cyan]"
+                )
+        else:
+            label = message.notification_type.replace("_", " ").title()
+            self.console.print(f"{prefix}[dim italic]{label}: {message.content}[/dim italic]")
 
     def tool_display(self, tool_name: str, arguments: dict, result: str) -> None:
         """Render een tool call als gestructureerde visuele output."""
         self._end_stream_line()
         self.thinking.stop()
-        self._tool_display.render(tool_name, arguments, result, self._task_group_open)
+        sid = self._current_session_id()
+        prefix = self._margin_prefix(sid)
+        self._tool_display.render(tool_name, arguments, result, self._task_group_open, prefix_override=prefix)
 
     def print_welcome(self) -> None:
         self.console.print()
@@ -630,6 +886,7 @@ class ToolDisplayRenderer:
     def __init__(self, console: Console | None = None, ts_fn: Any = None) -> None:
         self.console = console or Console()
         self._ts_fn = ts_fn  # Callback naar ServeFormatter._ts_col()
+        self._prefix_override: str | None = None  # Tijdelijke state tijdens render()
 
     @staticmethod
     def _pluralize(count: int, singular: str = "regel") -> str:
@@ -668,12 +925,14 @@ class ToolDisplayRenderer:
     def _header_prefix(self, in_task_group: bool) -> str:
         """Geef prefix met timestamp, uitgelijnd zoals debug regels."""
         ts = self._ts_fn() if self._ts_fn else "        "
-        pipe = "  [dim]│[/dim] " if in_task_group else "  "
+        po = self._prefix_override
+        pipe = po if po else ("  [dim]│[/dim] " if in_task_group else "  ")
         return f"{pipe} {ts} "
 
     def _detail_prefix(self, in_task_group: bool) -> str:
         """Geef prefix voor detail-regels (diff, preview, output)."""
-        pipe = "  [dim]│[/dim] " if in_task_group else "  "
+        po = self._prefix_override
+        pipe = po if po else ("  [dim]│[/dim] " if in_task_group else "  ")
         # 8 spaties voor timestamp + extra indentatie
         return f"{pipe} {'':8s}  "
 
@@ -683,22 +942,27 @@ class ToolDisplayRenderer:
         arguments: dict,
         result: str,
         in_task_group: bool = False,
+        prefix_override: str | None = None,
     ) -> None:
         """Render tool output naar de console."""
-        renderer = {
-            "edit_file": self._render_edit,
-            "write_file": self._render_write,
-            "read_file": self._render_read,
-            "list_dir": self._render_list_dir,
-            "shell_exec": self._render_shell,
-            "spawn_agent": self._render_spawn,
-            "spawn_agents": self._render_spawn_multi,
-        }.get(tool_name)
+        self._prefix_override = prefix_override
+        try:
+            renderer = {
+                "edit_file": self._render_edit,
+                "write_file": self._render_write,
+                "read_file": self._render_read,
+                "list_dir": self._render_list_dir,
+                "shell_exec": self._render_shell,
+                "spawn_agent": self._render_spawn,
+                "spawn_agents": self._render_spawn_multi,
+            }.get(tool_name)
 
-        if renderer:
-            renderer(arguments, result, in_task_group)
-        else:
-            self._render_generic(tool_name, arguments, result, in_task_group)
+            if renderer:
+                renderer(arguments, result, in_task_group)
+            else:
+                self._render_generic(tool_name, arguments, result, in_task_group)
+        finally:
+            self._prefix_override = None
 
     def _tool_header(self, label: str, color: str, detail: str, in_tg: bool) -> None:
         """Print een tool header-regel in dezelfde kolom-layout als debug regels."""
@@ -811,6 +1075,127 @@ class ToolDisplayRenderer:
         path = args.get("path", args.get("directory", "."))
         self._tool_header("ListDir", "bold blue", rich_escape(str(path)), in_tg)
 
+    @staticmethod
+    def _detect_output_structure(lines: list[str]) -> str:
+        """Detecteer of shell output tabulair, key-value of vrije tekst is.
+
+        Returns: 'table', 'keyvalue', of 'plain'.
+        """
+        if not lines:
+            return "plain"
+
+        # Key-value detectie: regels met pattern "key<whitespace>value"
+        # waar key een enkel woord is (geen spaties) en value de rest
+        kv_count = 0
+        for line in lines[:20]:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            # Match: "key    value" of "key\tvalue" (key zonder spaties, gevolgd door 2+ spaces of tab)
+            if re.match(r"^[a-zA-Z_][\w.-]*\s{2,}\S", stripped) or re.match(r"^[a-zA-Z_][\w.-]*\t\S", stripped):
+                kv_count += 1
+        non_empty = sum(1 for l in lines[:20] if l.strip())
+        if non_empty >= 3 and kv_count / max(non_empty, 1) >= 0.6:
+            return "keyvalue"
+
+        # Tabel detectie: header + data regels met consistent aantal tab-gescheiden kolommen
+        tab_lines = [l for l in lines[:20] if "\t" in l and l.strip()]
+        if len(tab_lines) >= 2:
+            col_counts = [len(l.split("\t")) for l in tab_lines]
+            # Als minstens 70% dezelfde kolomcount heeft, is het een tabel
+            most_common_count, freq = Counter(col_counts).most_common(1)[0]
+            if most_common_count >= 2 and freq / len(tab_lines) >= 0.7:
+                return "table"
+
+        return "plain"
+
+    def _render_shell_table(self, lines: list[str], in_tg: bool) -> None:
+        """Render tabulaire shell output als een nette tabel."""
+
+        # Split op tabs, gebruik eerste regel als header
+        tab_lines = [l for l in lines if "\t" in l and l.strip()]
+        if not tab_lines:
+            return
+
+        # Bepaal of eerste regel een header is (alle-caps of korte labels)
+        first_cols = tab_lines[0].split("\t")
+        is_header = all(
+            c.strip().isupper() or c.strip().replace("_", "").isalpha()
+            for c in first_cols if c.strip()
+        )
+
+        table = Table(
+            show_header=is_header,
+            border_style="bright_black",
+            padding=(0, 1),
+            show_edge=False,
+            row_styles=["dim", ""],
+        )
+
+        if is_header:
+            for col in first_cols:
+                table.add_column(col.strip(), style="bold", no_wrap=True)
+            data_lines = tab_lines[1:]
+        else:
+            # Geen header: anonieme kolommen
+            col_count = len(first_cols)
+            for _ in range(col_count):
+                table.add_column(no_wrap=True)
+            data_lines = tab_lines
+
+        for line in data_lines[:_MAX_SHELL_OUTPUT_LINES]:
+            cols = line.split("\t")
+            # Pad of trim kolommen zodat ze matchen
+            while len(cols) < len(table.columns):
+                cols.append("")
+            table.add_row(*[c.strip() for c in cols[:len(table.columns)]])
+
+        dp = self._detail_prefix(in_tg)
+        # Render table naar string en print met juiste indentatie
+        with self.console.capture() as capture:
+            self.console.print(table)
+        for tl in capture.get().rstrip().splitlines():
+            self.console.print(f"{dp} {'':>12}  {tl}")
+
+        rest = len(data_lines) - _MAX_SHELL_OUTPUT_LINES
+        if rest > 0:
+            self._detail_line(f"[dim]... +{rest} {self._pluralize(rest)}[/dim]", in_tg)
+
+    def _render_shell_keyvalue(self, lines: list[str], in_tg: bool) -> None:
+        """Render key-value shell output als uitgelijnd blok."""
+        pairs: list[tuple[str, str]] = []
+        body_lines: list[str] = []
+        in_body = False
+
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                if pairs:
+                    in_body = True
+                continue
+            # Key-value regel
+            kv = re.match(r"^([a-zA-Z_][\w.-]*)\s{2,}(.+)", stripped) or re.match(r"^([a-zA-Z_][\w.-]*)\t(.+)", stripped)
+            if kv and not in_body:
+                pairs.append((kv.group(1), kv.group(2).strip()))
+            else:
+                in_body = True
+                body_lines.append(line)
+
+        if pairs:
+            max_key = max(len(k) for k, _ in pairs)
+            for key, val in pairs:
+                self._detail_line(
+                    f"[cyan]{rich_escape(key):>{max_key}}[/cyan]  {rich_escape(val)}",
+                    in_tg,
+                )
+
+        # Body (bijv. email content) als vrije tekst
+        for bl in body_lines[:_MAX_SHELL_OUTPUT_LINES]:
+            self._detail_line(f"[dim]{rich_escape(bl)}[/dim]", in_tg)
+        rest = len(body_lines) - _MAX_SHELL_OUTPUT_LINES
+        if rest > 0:
+            self._detail_line(f"[dim]... +{rest} {self._pluralize(rest)}[/dim]", in_tg)
+
     def _render_shell(self, args: dict, result: str, in_tg: bool) -> None:
         command = args.get("command", "?")
         bg = args.get("background", False)
@@ -833,11 +1218,18 @@ class ToolDisplayRenderer:
 
         if output and output != "(geen output)":
             lines = output.splitlines()
-            for line in lines[:_MAX_SHELL_OUTPUT_LINES]:
-                self._detail_line(f"[dim]{rich_escape(line)}[/dim]", in_tg)
-            if len(lines) > _MAX_SHELL_OUTPUT_LINES:
-                rest = len(lines) - _MAX_SHELL_OUTPUT_LINES
-                self._detail_line(f"[dim]... +{rest} {self._pluralize(rest)}[/dim]", in_tg)
+            structure = self._detect_output_structure(lines)
+
+            if structure == "table":
+                self._render_shell_table(lines, in_tg)
+            elif structure == "keyvalue":
+                self._render_shell_keyvalue(lines, in_tg)
+            else:
+                for line in lines[:_MAX_SHELL_OUTPUT_LINES]:
+                    self._detail_line(f"[dim]{rich_escape(line)}[/dim]", in_tg)
+                if len(lines) > _MAX_SHELL_OUTPUT_LINES:
+                    rest = len(lines) - _MAX_SHELL_OUTPUT_LINES
+                    self._detail_line(f"[dim]... +{rest} {self._pluralize(rest)}[/dim]", in_tg)
 
     def _render_spawn(self, args: dict, result: str, in_tg: bool) -> None:
         role = args.get("role", "default")
@@ -877,10 +1269,121 @@ class ToolDisplayRenderer:
             if parts:
                 self._detail_line(", ".join(parts), in_tg)
 
+    def _render_structured_output(self, output: str, in_tg: bool) -> None:
+        """Render output met automatische structuurdetectie (JSON, tabel, KV, plain)."""
+        if not output or output == "(geen output)":
+            return
+
+        stripped = output.strip()
+
+        # Error detectie
+        if stripped.startswith("Error ") or stripped.startswith("error:"):
+            self._detail_line(f"[red]{rich_escape(stripped[:200])}[/red]", in_tg)
+            return
+
+        # JSON detectie
+        if (stripped.startswith("{") or stripped.startswith("[")) and len(stripped) > 2:
+            try:
+                parsed = json.loads(stripped)
+                self._render_json_compact(parsed, in_tg)
+                return
+            except (json.JSONDecodeError, ValueError):
+                pass
+
+        # Tabel/KV/plain detectie
+        lines = output.splitlines()
+        structure = self._detect_output_structure(lines)
+
+        if structure == "table":
+            self._render_shell_table(lines, in_tg)
+        elif structure == "keyvalue":
+            self._render_shell_keyvalue(lines, in_tg)
+        else:
+            for line in lines[:_MAX_SHELL_OUTPUT_LINES]:
+                self._detail_line(f"[dim]{rich_escape(line)}[/dim]", in_tg)
+            if len(lines) > _MAX_SHELL_OUTPUT_LINES:
+                rest = len(lines) - _MAX_SHELL_OUTPUT_LINES
+                self._detail_line(f"[dim]... +{rest} {self._pluralize(rest)}[/dim]", in_tg)
+
+    def _render_json_compact(self, data: Any, in_tg: bool, max_lines: int = _MAX_SHELL_OUTPUT_LINES) -> None:
+        """Render JSON data als compacte, leesbare output."""
+        if isinstance(data, dict):
+            # Filter lege waarden voor compactere output
+            items = [(k, v) for k, v in data.items() if v is not None and v != ""]
+
+            # Platte dict: toon als key-value
+            if all(not isinstance(v, (dict, list)) for _, v in items):
+                if not items:
+                    self._detail_line("[dim](geen data)[/dim]", in_tg)
+                    return
+                max_key = max(len(str(k)) for k, _ in items)
+                for key, val in items[:max_lines]:
+                    val_str = str(val)
+                    if len(val_str) > 80:
+                        val_str = val_str[:77] + "..."
+                    self._detail_line(
+                        f"[cyan]{rich_escape(str(key)):>{max_key}}[/cyan]  {rich_escape(val_str)}",
+                        in_tg,
+                    )
+                if len(items) > max_lines:
+                    self._detail_line(f"[dim]... +{len(items) - max_lines} velden[/dim]", in_tg)
+                return
+
+            # Dict met geneste structuren: toon top-level keys met type info
+            for key, val in items[:max_lines]:
+                if isinstance(val, list):
+                    self._detail_line(
+                        f"[cyan]{rich_escape(str(key))}[/cyan]: [dim]\\[{len(val)} items][/dim]",
+                        in_tg,
+                    )
+                elif isinstance(val, dict):
+                    preview = ", ".join(f"{k}={v}" for k, v in list(val.items())[:3])
+                    if len(preview) > 60:
+                        preview = preview[:57] + "..."
+                    self._detail_line(
+                        f"[cyan]{rich_escape(str(key))}[/cyan]: {{{rich_escape(preview)}}}",
+                        in_tg,
+                    )
+                elif val is None:
+                    continue
+                else:
+                    val_str = str(val)
+                    if len(val_str) > 60:
+                        val_str = val_str[:57] + "..."
+                    self._detail_line(
+                        f"[cyan]{rich_escape(str(key))}[/cyan]: {rich_escape(val_str)}",
+                        in_tg,
+                    )
+            return
+
+        if isinstance(data, list):
+            if not data:
+                self._detail_line("[dim]\\[leeg][/dim]", in_tg)
+                return
+            # Lijst: toon items compact
+            for i, item in enumerate(data[:max_lines]):
+                if isinstance(item, dict):
+                    # Toon platte dict items als 1-regel samenvatting
+                    parts = []
+                    for k, v in list(item.items())[:4]:
+                        vs = str(v) if v is not None else "null"
+                        if len(vs) > 25:
+                            vs = vs[:22] + "..."
+                        parts.append(f"[cyan]{rich_escape(str(k))}[/cyan]={rich_escape(vs)}")
+                    self._detail_line(f"[dim]{i + 1}.[/dim] {', '.join(parts)}", in_tg)
+                else:
+                    self._detail_line(f"[dim]{i + 1}.[/dim] {rich_escape(str(item)[:80])}", in_tg)
+            if len(data) > max_lines:
+                self._detail_line(f"[dim]... +{len(data) - max_lines} items[/dim]", in_tg)
+            return
+
+        # Fallback: gewoon als tekst
+        self._detail_line(f"[dim]{rich_escape(str(data)[:200])}[/dim]", in_tg)
+
     def _render_generic(self, tool_name: str, args: dict, result: str, in_tg: bool) -> None:
         # Korte args preview
         arg_parts = []
-        for k, v in list(args.items())[:2]:
+        for k, v in list(args.items())[:3]:
             sv = str(v)
             if len(sv) > 30:
                 sv = sv[:27] + "..."
@@ -892,10 +1395,7 @@ class ToolDisplayRenderer:
         self._tool_header(label, color, rich_escape(args_str), in_tg)
 
         if result:
-            preview = result[:100].replace("\n", " ")
-            if len(result) > 100:
-                preview += "..."
-            self._detail_line(f"[dim]{rich_escape(preview)}[/dim]", in_tg)
+            self._render_structured_output(result, in_tg)
 
 
 class OutputFormatter(ServeFormatter):

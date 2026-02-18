@@ -46,6 +46,8 @@ class Skill:
     variables: list[SkillVariable] = field(default_factory=list)
     permission: str = "read"
     min_trust_level: str = "owner"  # owner/trusted/external
+    direct_tool: str = ""  # tool naam voor directe executie (bypassed LLM)
+    direct_tool_args: dict = field(default_factory=dict)  # statische tool args
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Skill:
@@ -72,4 +74,6 @@ class Skill:
             variables=variables,
             permission=data.get("permission", "read"),
             min_trust_level=data.get("min_trust_level", "owner"),
+            direct_tool=data.get("direct_tool", ""),
+            direct_tool_args=data.get("direct_tool_args", {}),
         )

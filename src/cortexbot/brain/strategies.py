@@ -79,10 +79,16 @@ class Decompose(Strategy):
             "4. Combineer de resultaten tot een samenhangend geheel"
         )
 
+    _TASK_KEYWORDS = ("complex", "groot", "meerdere", "stappen", "analyseer")
+
     def should_use(self, task: Task) -> float:
         desc = task.description.lower()
-        if any(kw in desc for kw in ("complex", "groot", "meerdere", "stappen", "analyseer")):
+        has_keywords = any(kw in desc for kw in self._TASK_KEYWORDS)
+        if has_keywords:
             return 0.8
+        # Korte berichten zonder taak-keywords zijn conversationeel
+        if len(task.description) < 120:
+            return 0.0
         if len(task.description) > 200:
             return 0.6
         return 0.2
@@ -125,8 +131,8 @@ class StrategySelector:
             # Combineer fitness (70%) met historische prestatie (30%)
             combined = 0.7 * fitness + 0.3 * ema
 
-            # Hormonale voorkeur bonus
-            if preference and strategy.name.value == preference:
+            # Hormonale voorkeur bonus (alleen als fitness > 0)
+            if preference and strategy.name.value == preference and fitness > 0:
                 combined += 0.2
 
             if combined > best_score:

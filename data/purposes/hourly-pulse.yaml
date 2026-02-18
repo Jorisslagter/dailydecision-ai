@@ -1,0 +1,36 @@
+id: hourly-pulse
+name: Uurlijkse Pulse
+prefetch:
+  accounts:
+    command: gog auth list --json
+  calendar:
+    command: gog cal events list --from now --to +1h --json
+    after: accounts
+    for_each: accounts
+  memos:
+    tool: manage_memos
+    args:
+      action: "list"
+prompt_template: >
+  Uurlijkse pulse data:
+
+  Agenda komend uur: {calendar}
+  Memo's: {memos}
+
+  Als er niks urgents is, antwoord dan ALLEEN: "Pulse: niks bijzonders."
+  Als er WEL iets is, geef een beknopt overzicht.
+description: Uurlijkse heartbeat voor CBS flows om op in te haken
+conditions:
+- type: interval
+  value: 60 minutes
+- type: circadian_phase
+  value: "ochtend,focus,afrondend"
+priority: 2
+max_daily_runs: 12
+max_tokens_per_run: 15000
+cooldown_minutes: 55
+prefetch_timeout: 45
+notify:
+- target: discord-main
+  only: important
+status: active

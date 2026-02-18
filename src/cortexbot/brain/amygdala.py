@@ -97,6 +97,41 @@ _PATH_ARGUMENTS: dict[str, set[str]] = {
 }
 
 
+def _is_real_dangerous_path(value: str, dangerous_path: str) -> bool:
+    """Check of een dangerous path echt als systeempad voorkomt in de waarde.
+
+    Voorkomt false positives zoals `.venv/bin/ruff` voor `/bin`.
+    Een match is echt als het dangerous path:
+    - aan het begin van de string staat, of
+    - voorafgegaan wordt door whitespace of een shell-operator,
+    EN niet voorafgegaan wordt door een pad-component (bijv. `.venv/`).
+    """
+    # Zoek alle voorkomens van het dangerous path in de value
+    start = 0
+    while True:
+        idx = value.find(dangerous_path, start)
+        if idx == -1:
+            return False
+
+        # Check of het een echt pad is: moet aan begin staan of na whitespace/shell-op
+        if idx == 0:
+            return True
+
+        preceding_char = value[idx - 1]
+        # Als het voorafgegaan wordt door een pad-separator, is het een subpad
+        # (bijv. `.venv/bin` -> `/bin` is subpad, niet systeempad)
+        if preceding_char in "/\\":
+            # Dit is een subpad zoals .venv/bin -- geen systeempad
+            start = idx + len(dangerous_path)
+            continue
+
+        # Na whitespace of shell-operator is het een echt argument
+        if preceding_char in " \t;|&\n":
+            return True
+
+        start = idx + len(dangerous_path)
+
+
 @dataclass
 class RiskAssessment:
     level: RiskLevel
@@ -154,11 +189,12 @@ class Amygdala:
             value = tool_call.arguments.get(key)
             if isinstance(value, str):
                 for dangerous_path in _DANGEROUS_PATHS:
-                    if dangerous_path in value:
-                        if any(safe in value for safe in _SAFE_PATH_EXCEPTIONS):
-                            continue
-                        reasons.append(f"Gevaarlijk pad: {dangerous_path}")
-                        return RiskAssessment(RiskLevel.CRITICAL, reasons, blocked=True)
+                    if not _is_real_dangerous_path(value, dangerous_path):
+                        continue
+                    if any(safe in value for safe in _SAFE_PATH_EXCEPTIONS):
+                        continue
+                    reasons.append(f"Gevaarlijk pad: {dangerous_path}")
+                    return RiskAssessment(RiskLevel.CRITICAL, reasons, blocked=True)
 
         # Check tool-specifieke patronen
         patterns = _DANGEROUS_TOOL_ARGS.get(tool_call.name, [])

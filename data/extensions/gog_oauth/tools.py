@@ -15,12 +15,22 @@ from cortexbot.models.types import PermissionLevel
 from cortexbot.security.sandbox import _HOST_ENV_WHITELIST, _truncate_output
 from cortexbot.tools.base import Tool
 
+from pathlib import Path
+
 import runner as gog_runner
 
 # Module-level runner referentie, gezet door GOGExtension.setup()
 # NB: _runner IS het runner module (gedeeld via sys.modules), dus
 # _runner._gog_path en _runner._allowed_services zijn altijd actueel.
 _runner = gog_runner
+
+# Attachments directory voor downloads
+_ATTACHMENTS_DIR = Path(__file__).resolve().parent.parent.parent / "attachments"
+
+# Commando-patronen die bijlagen downloaden
+_ATTACHMENT_COMMANDS = re.compile(
+    r"^(attachment\b|thread\s+(get|attachments)\b.*--download)"
+)
 
 # Patronen die duiden op een verlopen/ingetrokken OAuth token
 _AUTH_ERROR_PATTERNS = [
@@ -43,6 +53,15 @@ _auth_processes: dict[str, subprocess.Popen] = {}
 def _is_auth_error(output: str) -> bool:
     """Check of de output duidt op een OAuth authenticatie probleem."""
     return any(p.search(output) for p in _AUTH_ERROR_PATTERNS)
+
+
+def _decode_escape_sequences(text: str) -> str:
+    """Zet letterlijke \\n, \\t, \\r om naar echte newlines/tabs/returns.
+
+    Bewust simpele .replace() i.p.v. unicode_escape codec -- die laatste
+    breekt op niet-ASCII tekst (bijv. Nederlandse tekens met accenten).
+    """
+    return text.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r")
 
 
 def _validate_command_parts(parts: list[str]) -> str | None:
@@ -95,7 +114,12 @@ class GogExec(Tool):
     name = "gog_exec"
     description = (
         "Voer een Google Workspace commando uit via de gog CLI. "
-        "Ondersteunt gmail, cal, drive, contacts, tasks, sheets, docs, slides, people. "
+        "Ondersteunt gmail, calendar, drive, contacts, tasks, sheets, docs, slides, people. "
+        "Gmail threads: gebruik 'thread get <threadId> --full' om een volledige thread te lezen. "
+        "LEES ALTIJD DE THREAD voor volledige context, niet alleen individuele berichten. "
+        "Bijlagen: 'thread attachments <threadId> --download' downloadt alle bijlagen, "
+        "'attachment <messageId> <attachmentId>' downloadt een enkele bijlage. "
+        "Downloads worden automatisch opgeslagen in data/attachments/. "
         "Voor auth add: stap 1 zonder redirect_url geeft de auth URL, "
         "stap 2 met redirect_url voltooit de authenticatie."
     )
@@ -110,9 +134,12 @@ class GogExec(Tool):
         json_output = kwargs.get("json_output", True)
         redirect_url = kwargs.get("redirect_url", "").strip()
 
-        # Valideer service
+        # Valideer service (met alias-mapping voor veelgemaakte fouten)
+        # NB: gog CLI gebruikt "calendar" als service naam
+        _SERVICE_ALIASES = {"cal": "calendar", "gcal": "calendar", "google_calendar": "calendar"}
         if not service:
             return "Error: 'service' is verplicht"
+        service = _SERVICE_ALIASES.get(service, service)
         if service not in _runner._allowed_services:
             return (
                 f"Error: service '{service}' niet toegestaan. "
@@ -124,6 +151,9 @@ class GogExec(Tool):
             command_parts = shlex.split(command) if command else []
         except ValueError as e:
             return f"Error: ongeldige command syntax: {e}"
+
+        # Decode escape sequences (LLM stuurt \n als letterlijke tekens)
+        command_parts = [_decode_escape_sequences(p) for p in command_parts]
 
         # Valideer op geblokkeerde flags
         error = _validate_command_parts(command_parts)
@@ -138,10 +168,27 @@ class GogExec(Tool):
         # want gog gebruikt geneste subcommands die dat niet ondersteunen)
         args = [service, *command_parts]
 
+        # Attachment downloads: stel output directory in en gebruik langere timeout
+        is_attachment_download = (
+            service == "gmail"
+            and _ATTACHMENT_COMMANDS.search(command)
+        )
+        timeout = 30
+        if is_attachment_download:
+            timeout = 120
+            _ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+            # Voeg --out/--out-dir toe als die niet al gezet is
+            if "--out-dir" not in command and "--out" not in command:
+                # thread commando's gebruiken --out-dir, attachment gebruikt --out
+                if "thread" in command:
+                    args.extend(["--out-dir", str(_ATTACHMENTS_DIR)])
+                else:
+                    args.extend(["--out", str(_ATTACHMENTS_DIR)])
+
         if json_output:
             args.append("--json")
 
-        result = _runner.run(args)
+        result = _runner.run(args, timeout=timeout)
 
         # Check op auth errors
         combined_output = f"{result.stdout}\n{result.stderr}"
@@ -162,10 +209,21 @@ class GogExec(Tool):
             return f"Error (exit {result.returncode}): {error_msg}"
 
         # Geef gestructureerde output terug
+        output = ""
         if result.json_data is not None:
-            return _format_json(result.json_data)
+            output = _format_json(result.json_data)
+        else:
+            output = result.stdout.strip() or "(geen output)"
 
-        return result.stdout.strip() or "(geen output)"
+        # Bij attachment downloads: meld de opgeslagen bestanden
+        if is_attachment_download and result.returncode == 0:
+            saved = _list_recent_attachments()
+            if saved:
+                output += "\n\nBijlagen opgeslagen in data/attachments/:\n" + "\n".join(
+                    f"  - {f}" for f in saved
+                )
+
+        return output
 
     async def _handle_auth_add(self, command_parts: list[str], redirect_url: str) -> str:
         """Twee-fase auth add flow.
@@ -291,9 +349,9 @@ class GogExec(Tool):
             "properties": {
                 "service": {
                     "type": "string",
-                    "description": "Google service (gmail, cal, drive, contacts, tasks, sheets, docs, slides, people, auth)",
+                    "description": "Google service: gmail, calendar (NOT 'cal'), drive, contacts, tasks, sheets, docs, slides, people, auth",
                     "enum": sorted(_runner._allowed_services) if _runner._allowed_services else [
-                        "auth", "gmail", "cal", "drive", "contacts", "tasks",
+                        "auth", "gmail", "calendar", "drive", "contacts", "tasks",
                         "sheets", "docs", "slides", "people",
                     ],
                 },
@@ -320,6 +378,21 @@ class GogExec(Tool):
             },
             "required": ["service", "command"],
         }
+
+
+def _list_recent_attachments(max_age_seconds: int = 30) -> list[str]:
+    """Lijst bestanden in de attachments dir die recent zijn aangemaakt."""
+    import time
+
+    if not _ATTACHMENTS_DIR.exists():
+        return []
+
+    cutoff = time.time() - max_age_seconds
+    recent = []
+    for f in _ATTACHMENTS_DIR.iterdir():
+        if f.is_file() and f.stat().st_mtime >= cutoff:
+            recent.append(f.name)
+    return sorted(recent)
 
 
 def _format_json(data: Any, max_items: int = 50) -> str:

@@ -77,9 +77,9 @@ wss.on("connection", (ws) => {
         case "send": {
           try {
             if (cmd.media) {
-              await baileys.sendMedia(cmd.jid, cmd.media);
+              await baileys.sendMedia(cmd.jid, cmd.media, cmd.quoted);
             } else if (cmd.text) {
-              await baileys.sendMessage(cmd.jid, cmd.text);
+              await baileys.sendMessage(cmd.jid, cmd.text, cmd.quoted);
             }
             send({ type: "send_ack", id: cmd.id, success: true });
           } catch (err) {

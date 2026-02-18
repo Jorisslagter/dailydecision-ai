@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import threading
 import time
-from datetime import datetime
+from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -30,10 +32,12 @@ from cortexbot.brain.router import Router
 from cortexbot.brain.session_manager import SessionManager
 from cortexbot.brain.strategies import StrategySelector
 from cortexbot.brain.task_tracker import TaskTracker
+from cortexbot.brain.text_patterns import REFERENCE_WORDS, is_short_reply
 from cortexbot.brain.warning_capture import WarningCapture
-from cortexbot.bus.events import InboundMessage, OutboundMessage
+from cortexbot.bus.events import InboundMessage, Interrupt, OutboundMessage
 from cortexbot.bus.queue import MessageBus
 from cortexbot.config import Settings
+from cortexbot.models.context import ExecutionContext, set_current_context
 from cortexbot.models.agents import AgentProfile
 from cortexbot.models.skills import Skill
 from cortexbot.models.types import CycleResult, ExecutionMode, ModelTier, RiskLevel, Task, ToolCall
@@ -455,6 +459,8 @@ class Cortex:
         self._consultation = ConsultationEngine(llm, settings)
         self._planner = Planner(llm, self._consultation, settings)
         self._session_manager = SessionManager(db, settings, error_capture=self._error_capture)
+        from cortexbot.brain.failure_registry import FailureRegistry
+        self._failure_registry = FailureRegistry(db)
         self._attachment_manager = AttachmentManager(Path(settings.attachments_dir))
         self._mention_resolver = MentionResolver(
             db, settings.connections_config_path, self._hippocampus
@@ -486,14 +492,28 @@ class Cortex:
         # CBS Flow engine -- wordt extern gezet door cli.py
         self._cbs_engine: Any = None
 
+        # Circadian systeem -- wordt extern gezet door cli.py
+        self._circadian: Any = None
+
         # Hook registry -- wordt extern gezet door cli.py
         self._hook_registry: Any = None
+
+        # Extension registry -- wordt extern gezet door cli.py (voor startup healing)
+        self._extension_registry: Any = None
 
         # Restart context -- wordt geladen bij initialize
         self._restart_context: str = ""
 
-        # Cancellation -- kan extern getriggerd worden (bijv. Escape in CLI)
-        self._cancel_event = asyncio.Event()
+        # Cancellation -- driegradig: 0=geen, 1=stream stop, 2=graceful, 3=hard
+        self._cancel_level: int = 0
+        self._cancel_lock = threading.Lock()
+        self._current_llm_task: asyncio.Task | None = None
+
+        # Cross-session interrupts -- berichten van andere sources tijdens actieve sessie
+        self._pending_interrupts: deque[Interrupt] = deque(maxlen=3)
+        self._active_sessions: dict[str, dict[str, str]] = {}  # session_id -> {source, user_key}
+        self._interrupt_depth: int = 0  # Voorkom feedback loops
+        self._interrupt_policies: dict[str, str] = {}  # source -> "always"|"urgent-only"|"never"
 
         # Budget recovery -- slaat originele taak op bij budget-uitputting
         self._pending_budget: dict[str, dict[str, Any]] = {}  # session_id -> {task, agent_profile}
@@ -832,13 +852,85 @@ class Cortex:
             risk_level="low",
         )
 
-    def request_cancel(self) -> None:
-        """Verzoek om de huidige taak te annuleren (bijv. via Escape)."""
-        self._cancel_event.set()
+    def request_cancel(self, level: int = 3) -> None:
+        """Verzoek om de huidige taak te annuleren.
+
+        Levels: 1=stream stop, 2=graceful (loop stopt na huidige stap), 3=hard (direct cancel).
+        """
+        with self._cancel_lock:
+            self._cancel_level = max(self._cancel_level, level)
+        # HARD: cancel de actieve LLM task als die er is
+        if level >= 3 and self._current_llm_task and not self._current_llm_task.done():
+            self._current_llm_task.cancel()
+
+    @property
+    def cancel_level(self) -> int:
+        with self._cancel_lock:
+            return self._cancel_level
 
     @property
     def is_cancelled(self) -> bool:
-        return self._cancel_event.is_set()
+        return self.cancel_level > 0
+
+    async def inject_interrupt(self, content: str, source: str, urgency: str = "normal") -> None:
+        """Injecteer een cross-session interrupt (bericht van andere source).
+
+        Wordt gedraineerd bij de volgende agent loop iteratie.
+        Max 3 pending interrupts; oudste worden gedropt.
+        Slaat de interrupt ook op in actieve sessie-history zodat context behouden blijft.
+        """
+        interrupt = Interrupt(content=content, source=source, urgency=urgency)
+        self._pending_interrupts.append(interrupt)
+        logger.debug("Interrupt geïnjecteerd van {}: {:.60}", source, content)
+
+        # Persisteer interrupt in actieve sessie-history zodat context niet verloren gaat
+        # bij volgende berichten (ook na compaction)
+        notification_text = f"[NOTIFICATIE van {source}]: {content}"
+        for sid in list(self._active_sessions.keys()):
+            try:
+                await self._session_manager.add_message(sid, "system", notification_text)
+            except Exception as e:
+                logger.warning("Kon interrupt niet opslaan in sessie {}: {}", sid, e)
+
+        # Publiceer visuele notificatie naar alle actieve adapters
+        await self._bus.publish_outbound(OutboundMessage(
+            content=f"[{source}] {content[:120]}",
+            notification_type="interrupt",
+            metadata={"urgency": urgency, "interrupt_source": source},
+        ))
+
+    # Urgentie keywords voor "urgent-only" interrupt policy
+    _URGENT_KEYWORDS = frozenset({
+        "urgent", "spoed", "noodgeval", "asap", "direct",
+        "belangrijk", "help", "alarm", "emergency", "important",
+    })
+
+    def _get_interrupt_policy(self, source: str) -> str:
+        """Haal interrupt policy op voor een source."""
+        return self._interrupt_policies.get(source, "always")
+
+    def _should_interrupt(self, message: InboundMessage, policy: str) -> bool:
+        """Bepaal of een bericht een interrupt moet genereren op basis van policy."""
+        if policy == "always":
+            return True
+        if policy == "never":
+            return False
+        if policy == "urgent-only":
+            urgency = self._detect_urgency(message.task.description)
+            return urgency == "urgent"
+        return True  # Onbekende policy: default naar always
+
+    def _detect_urgency(self, text: str) -> str:
+        """Detecteer urgentie van een bericht via keywords en hormonaal systeem."""
+        words = set(text.lower().split())
+        if words & self._URGENT_KEYWORDS:
+            return "urgent"
+        # Hormonaal: hoog cortisol verlaagt de drempel
+        if self._settings.hormonal_enabled:
+            cortisol = self._hormonal._hormones.get("cortisol")
+            if cortisol and cortisol.level > 0.7:
+                return "urgent"
+        return "normal"
 
     @property
     def hippocampus(self) -> Hippocampus:
@@ -913,6 +1005,94 @@ class Cortex:
                 self._debug("Cortex", f"Attachment cleanup: {removed} oude bestanden verwijderd")
         except Exception as e:
             logger.warning("Attachment cleanup bij opstarten mislukt: {}", e)
+
+        # Startup errors van extensies door de healer laten diagnosticeren
+        await self._heal_startup_errors()
+
+    async def _heal_startup_errors(self) -> None:
+        """Laat de self-healer startup errors van mislukte extensies diagnosticeren en fixen."""
+        registry = self._extension_registry
+        if not registry or not registry.startup_errors:
+            return
+
+        from cortexbot.brain.subcortex import SubCortex
+
+        budget = self._router.budget
+        if budget.effective_remaining < self._settings.auto_heal_min_budget:
+            logger.debug("Startup healing overgeslagen: onvoldoende budget")
+            return
+
+        healer_model = self._settings.auto_heal_model or self._settings.model_light
+        all_tools = {tool.name: tool for tool in self._tools.list_tools()}
+
+        for err in list(registry.startup_errors):
+            self._debug("Healing", f"Startup fout diagnosticeren: extension '{err.extension_id}': {err.error}")
+            logger.info("Startup healing voor extension '{}': {}", err.extension_id, err.error)
+
+            # Backoff: dezelfde fingerprint als de error string
+            fingerprint = f"startup:{err.extension_id}:{err.error[:80]}"
+            if not self._healing_tracker.can_heal(fingerprint):
+                self._debug("Healing", f"Startup healing backoff voor '{err.extension_id}'")
+                continue
+            self._healing_tracker.record_attempt(fingerprint)
+
+            try:
+                subcortex = SubCortex(
+                    llm=self._llm,
+                    tools=all_tools,
+                    amygdala=self._amygdala,
+                    parent_budget=budget,
+                    model=healer_model,
+                    depth=0,
+                )
+
+                heal_result = await subcortex.run(
+                    task=(
+                        f"Extension '{err.extension_id}' kon niet laden bij startup.\n\n"
+                        f"Foutmelding: {err.error}\n"
+                        f"Extension directory: {err.ext_dir}\n\n"
+                        "Diagnosticeer de root cause. Controleer of de benodigde env vars "
+                        "in het .env bestand staan en of de configuratie klopt.\n"
+                        "Als je een fix kunt doorvoeren (bijv. .env aanvullen, config aanpassen), doe dat.\n\n"
+                        "Begin je antwoord met FIX_APPLIED als je een wijziging hebt doorgevoerd, "
+                        "of NO_FIX als je alleen diagnosticeert."
+                    ),
+                    role="healer",
+                )
+
+                fix_applied = heal_result.response.strip().startswith("FIX_APPLIED")
+
+                # Log
+                try:
+                    await self._db.insert("healing_log", {
+                        "task_id": f"startup:{err.extension_id}",
+                        "severity": "critical",
+                        "trigger_reason": f"startup error: {err.error[:200]}",
+                        "healing_response": heal_result.response[:1000],
+                        "success": 1 if heal_result.success else 0,
+                        "tokens_used": heal_result.tokens_used,
+                    })
+                except Exception as e:
+                    logger.warning("Startup healing log opslaan mislukt: {}", e)
+
+                self._debug(
+                    "Healing",
+                    f"Startup healer klaar voor '{err.extension_id}' (fix={fix_applied}): "
+                    f"{heal_result.response[:120]}"
+                )
+
+                # Bij fix: probeer de extensie opnieuw te laden
+                if fix_applied and heal_result.success:
+                    self._debug("Healing", f"Fix toegepast -- retry extension '{err.extension_id}'")
+                    reloaded = await registry.retry_failed(err.extension_id)
+                    if reloaded:
+                        self._debug("Healing", f"Extension '{err.extension_id}' alsnog geladen")
+                        logger.info("Startup healing geslaagd: extension '{}' herladen", err.extension_id)
+                    else:
+                        self._debug("Healing", f"Extension '{err.extension_id}' retry mislukt na fix")
+
+            except Exception as e:
+                logger.warning("Startup healing voor '{}' mislukt: {}", err.extension_id, e)
 
     async def shutdown(self) -> None:
         """Wacht op lopende achtergrondtaken (compactie etc.) voor graceful shutdown."""
@@ -1173,7 +1353,12 @@ class Cortex:
         session_id: str | None = None,
     ) -> CycleResult:
         """Verwerk een taak door de volledige pipeline."""
-        self._cancel_event.clear()
+        # Alleen cancel_level resetten als er geen andere actieve sessies zijn
+        # (anders wist een nieuwe taak de cancel van een lopende taak)
+        if not self._active_sessions:
+            with self._cancel_lock:
+                self._cancel_level = 0
+            self._current_llm_task = None
         start_time = time.monotonic()
         res_before = sample_resources()
         self._router.reset_task_budget()
@@ -1436,7 +1621,19 @@ class Cortex:
                     self._debug("Skills", f"Skill '{skill.id}' al actief in sessie, overgeslagen")
                 else:
                     rendered = self._skill_registry.render(skill, task.description)
+                    # Injecteer attachment-paden in de gerenderde prompt
+                    if task.attachments:
+                        att_paths = [
+                            att.file_path for att in task.attachments
+                            if att.file_path
+                        ]
+                        if att_paths:
+                            rendered += (
+                                "\n\nBESCHIKBARE BESTANDEN (uit deze conversatie):\n"
+                                + "\n".join(f"- {p}" for p in att_paths)
+                            )
                     self._debug("Skills", f"Skill '{skill.id}' geactiveerd", elapsed_ms=self._step_timer.lap())
+                    task.original_description = task.description
                     task.description = rendered
                     task.context["skill_id"] = skill.id
                     if _sid:
@@ -1643,7 +1840,7 @@ class Cortex:
                                 success=False,
                                 response=(
                                     f"Plan afgekeurd door reviewers:\n{review_feedback}\n\n"
-                                    f"{plan.to_rich_display()}"
+                                    f"{plan.to_rich_display() if on_token else plan.to_display()}"
                                 ),
                                 strategy=strategy.name.value,
                                 tokens_used=review.total_tokens,
@@ -1658,7 +1855,7 @@ class Cortex:
                         rejection_msg = (
                             f"Ik heb een plan gemaakt maar de reviewers keuren het af:\n\n"
                             f"{review_feedback}\n\n"
-                            f"{plan.to_rich_display()}"
+                            f"{plan.to_rich_display() if on_token else plan.to_display()}"
                         )
                         try:
                             answer = await ask_user.execute(
@@ -1703,7 +1900,7 @@ class Cortex:
                                 success=False,
                                 response=(
                                     f"Plan afgekeurd door reviewers:\n{review_feedback}\n\n"
-                                    f"{plan.to_rich_display()}"
+                                    f"{plan.to_rich_display() if on_token else plan.to_display()}"
                                 ),
                                 strategy=strategy.name.value,
                                 tokens_used=review.total_tokens,
@@ -1716,10 +1913,13 @@ class Cortex:
                 # Gebruikersgoedkeuring -- sla over als review al door gebruiker is goedgekeurd
                 if self._settings.plan_mode_require_approval and not user_approved_override:
                     self._thinking(None)
-                    plan_display = plan.to_rich_display()
+                    plan_display = plan.to_rich_display() if on_token else plan.to_display()
                     approval_msg = plan_display
                     if review_feedback:
-                        approval_msg += f"\n\n[dim]Review: {review_feedback[:200]}[/dim]"
+                        if on_token:
+                            approval_msg += f"\n\n[dim]Review: {review_feedback[:200]}[/dim]"
+                        else:
+                            approval_msg += f"\n\nReview: {review_feedback[:200]}"
 
                     ask_user = self._tools.get("ask_user")
                     if ask_user:
@@ -1796,7 +1996,12 @@ class Cortex:
 
         # 4f. CBS Flow check + prompt injection
         if self._cbs_engine and session_id:
+            flows_before = {f["flow_id"] for f in self._cbs_engine.get_active_flows(session_id)}
             await self._cbs_engine.check_triggers(task, agent_trust, session_id)
+            flows_after = self._cbs_engine.get_active_flows(session_id)
+            for f in flows_after:
+                if f["flow_id"] not in flows_before:
+                    self._debug("CBS", f"Flow '{f['flow_name']}' geactiveerd (stap: {f['current_step']})")
             cbs_prompt = self._cbs_engine.get_prompt_injection(session_id)
             if cbs_prompt:
                 system_prompt += "\n\n" + cbs_prompt
@@ -1811,18 +2016,47 @@ class Cortex:
             f"{now.strftime('%H:%M')} ({now.strftime('%Y-%m-%d')})"
         )
 
+        # 4h. Circadian context
+        if self._circadian:
+            phase = self._circadian.get_current_phase(now)
+            if phase:
+                circadian_ctx = self._circadian.get_prompt_context(now)
+                system_prompt += "\n\n" + circadian_ctx
+                restrictions = f" | restricties: {', '.join(phase.restrictions)}" if phase.restrictions else ""
+                self._debug("Circadian", f"Fase: {phase.label} ({phase.id}){restrictions}")
+
         # 4b. Skill context injecteren
         skill_id = task.context.get("skill_id")
         if skill_id and self._skill_registry:
             skill = self._skill_registry.get(skill_id)
             if skill:
-                system_prompt += (
-                    f"\n\nACTIEVE SKILL: {skill.name}\n"
-                    f"Beschrijving: {skill.description}\n"
-                    "Het gebruikersbericht bevat de skill-instructies. "
-                    "Voer deze instructies direct uit via de beschikbare tools. "
-                    "Maak geen plan, vraag geen bevestiging -- voer gewoon uit."
-                )
+                # Check of een CBS flow deze skill begeleidt (skill_active trigger)
+                _cbs_guides_skill = False
+                if self._cbs_engine and session_id:
+                    for f in self._cbs_engine.get_active_flows(session_id):
+                        flow_def = self._cbs_engine._registry.get(f["flow_id"])
+                        if flow_def and flow_def.trigger.conditions:
+                            for cond in flow_def.trigger.conditions:
+                                if cond.type == "skill_active" and cond.value == skill_id:
+                                    _cbs_guides_skill = True
+                                    break
+                        if _cbs_guides_skill:
+                            break
+
+                if _cbs_guides_skill:
+                    system_prompt += (
+                        f"\n\nACTIEVE SKILL: {skill.name}\n"
+                        "Een CBS flow begeleidt deze skill stap-voor-stap.\n"
+                        "Volg de instructies in <cbs-flow-context> -- die hebben voorrang."
+                    )
+                else:
+                    system_prompt += (
+                        f"\n\nACTIEVE SKILL: {skill.name}\n"
+                        f"Beschrijving: {skill.description}\n"
+                        "Het gebruikersbericht bevat de skill-instructies. "
+                        "Voer deze instructies direct uit via de beschikbare tools. "
+                        "Maak geen plan, vraag geen bevestiging -- voer gewoon uit."
+                    )
 
         # 4c. Mention context injecteren
         mentions = task.context.get("mentions", [])
@@ -1864,7 +2098,17 @@ class Cortex:
                     "(action='update', platform_id, platform, display_name)."
                 )
 
-        # 4d. Afbeelding-hint: als de gebruiker een afbeelding stuurt, zorg dat het model
+        # 4d. Read-only connection: alleen relay, niet antwoorden
+        if task.context.get("connection_read_only"):
+            system_prompt += (
+                "\n\nBELANGRIJK: Dit bericht komt van een READ-ONLY verbinding. "
+                "Je kunt NIET antwoorden naar deze persoon. Voer PRECIES deze twee stappen uit:\n"
+                "1. Roep relay_to_owner EENMALIG aan met een beknopte samenvatting van het bericht en de afzender.\n"
+                "2. Roep daarna respond_to_user aan met een lege bevestiging om de sessie te sluiten.\n"
+                "Roep relay_to_owner NOOIT meer dan één keer aan. Genereer GEEN antwoord voor de afzender."
+            )
+
+        # 4e. Afbeelding-hint: als de gebruiker een afbeelding stuurt, zorg dat het model
         # deze erkent en erop reageert (ook bij eerste kennismaking)
         if task.attachments and any(
             att.content_type.startswith("image/") and att.data for att in task.attachments
@@ -1885,14 +2129,20 @@ class Cortex:
             # Voeg extracted_text toe zodat context behouden blijft in latere beurten
             session_text = task.description
 
-            # Verrijk korte referentiële antwoorden met context van het laatste
-            # assistant-bericht, zodat de betekenis compaction overleeft
-            if self._is_short_reply(session_text):
+            # Verrijk korte referentiële antwoorden met context van recente berichten,
+            # zodat de betekenis compaction en context-verlies overleeft
+            if is_short_reply(session_text):
                 last_text = await self._get_last_assistant_text(session_id)
                 if last_text:
                     context_preview = self._truncate_on_word_boundary(last_text)
                     session_text = f"{session_text}\n<reply_context>{context_preview}</reply_context>"
                     self._debug("Cortex", f"Kort antwoord verrijkt met context: {context_preview[:60]}")
+                # Bij verwijswoorden: ook recente notificaties meenemen
+                if REFERENCE_WORDS.search(session_text):
+                    notif_text = await self._get_recent_notification_context(session_id)
+                    if notif_text:
+                        session_text = f"{session_text}\n<notification_context>{notif_text}</notification_context>"
+                        self._debug("Cortex", f"Notificatie-context toegevoegd: {notif_text[:60]}")
 
             if task.attachments:
                 for att in task.attachments:
@@ -1920,6 +2170,27 @@ class Cortex:
                     "role": "system",
                     "content": f"EERDERE CONVERSATIE (samengevat):\n{summary}",
                 })
+
+            # Relay context injecteren (Fix 3: overleeft compaction)
+            session_meta = await self._session_manager.get_metadata(session_id)
+            last_relay = session_meta.get("last_relay")
+            if last_relay:
+                try:
+                    relay_ts = datetime.fromisoformat(last_relay["timestamp"])
+                    age_min = (datetime.now(timezone.utc) - relay_ts).total_seconds() / 60
+                    if age_min < 30:
+                        messages.append({
+                            "role": "system",
+                            "content": (
+                                f"RECENTE RELAY CONTEXT: Bericht van {last_relay['sender_name']} "
+                                f"via {last_relay['sender_platform']}. "
+                                f"Antwoord via: send_message("
+                                f"connection_id=\"{last_relay['connection_id']}\", "
+                                f"reply_to=\"{last_relay['reply_to']}\")"
+                            ),
+                        })
+                except (KeyError, ValueError):
+                    pass  # Ongeldige relay metadata, skip
 
             # Voeg recente conversatieberichten toe
             # Vervang het laatste bericht (huidig user bericht) met Vision content als er attachments zijn
@@ -1967,31 +2238,31 @@ class Cortex:
 
         tool_schemas = [] if force_chat else self._tools.get_schemas_for_agent(agent_profile)
 
-        # EXTERNAL agents met tools krijgen minimaal MEDIUM tier --
-        # light modellen kunnen complexe protocols (receptionist flow) niet volgen
+        # EXTERNAL agents met tools krijgen minimaal HEAVY tier --
+        # light/medium modellen kunnen complexe protocols (receptionist flow) niet volgen
         min_tier = None
-        # Plan mode: complex genoeg voor zwaarste model, tenzij budget al krap is
+        # Plan mode: minimaal EXPERT tier, tenzij budget al krap is
         if plan_context:
             _budget = self._router.budget
             _bpct = _budget.cost_budget_pct if _budget.daily_cost_limit > 0 else (
                 _budget.effective_remaining / max(_budget.task_limit, 1)
                 if _budget.task_limit > 0 else 1.0
             )
-            min_tier = ModelTier.HEAVY if _bpct > 0.3 else ModelTier.MEDIUM
-        # Afbeeldingen vereisen minimaal MEDIUM tier (Vision-capable model)
+            min_tier = ModelTier.HEAVY
+        # Afbeeldingen vereisen minimaal HEAVY tier (Vision-capable model)
         has_images = any(
             att.content_type.startswith("image/") and att.data
             for att in task.attachments
         ) if task.attachments else False
         if has_images:
-            min_tier = ModelTier.MEDIUM
-        # Conversaties met historie OF vorige context vereisen minimaal MEDIUM tier --
-        # light modellen verliezen multi-turn context te snel
+            min_tier = ModelTier.HEAVY
+        # Conversaties met historie OF vorige context vereisen minimaal HEAVY tier --
+        # light/medium modellen verliezen multi-turn context te snel
         has_prior_context = history_depth >= 2 or summary is not None
         if has_prior_context and not is_external:
-            min_tier = ModelTier.MEDIUM
+            min_tier = ModelTier.HEAVY
         if is_external and tool_schemas:
-            min_tier = ModelTier.MEDIUM
+            min_tier = ModelTier.HEAVY
 
         # Hormonale tier bias
         _h_tier_bias = self._hormonal.get_behavioral_modifiers().get("tier_bias", 0) if _hormonal_active else 0
@@ -2006,11 +2277,7 @@ class Cortex:
             routed.model = self._router._tier_models[ModelTier.LIGHT]
             self._debug("Router", "Awakening override: LIGHT tier geforceerd")
 
-        # Decompose strategie: gebruik model_plan (reasoning model) voor uitvoering
-        if strategy.name.value == "decompose" and self._settings.model_plan and not _is_awakening:
-            routed.model = self._settings.model_plan
-            routed.tier = ModelTier.HEAVY
-            self._debug("Router", f"Decompose override: {routed.model}")
+        # Decompose strategie: laat de router beslissen, geen tier override meer
 
         # Vision model override: als er images zijn en een vision model geconfigureerd is
         if has_images and self._settings.model_vision:
@@ -2026,7 +2293,7 @@ class Cortex:
 
         # Hormonale events op basis van tier
         if _hormonal_active:
-            if routed.tier == ModelTier.HEAVY:
+            if routed.tier in (ModelTier.APEX, ModelTier.EXPERT):
                 self._hormonal.emit("complex_task")
             elif routed.tier == ModelTier.LIGHT:
                 self._hormonal.emit("simple_task")
@@ -2042,14 +2309,16 @@ class Cortex:
         _pre_loop_cost = total_cost
         iterations = 0
         final_response = ""
+        tool_history: list[dict] = []
         task_errors: list[str] = []
 
         # Start warning capture voor deze cycle
         warning_capture = WarningCapture(task.id)
         warning_capture.start()
+        budget_exhausted = False
 
         try:
-            final_response, total_tokens, iterations, total_cost, consult_tokens, tool_history = await self._run_agent_loop(
+            final_response, total_tokens, iterations, total_cost, consult_tokens, tool_history, budget_exhausted = await self._run_agent_loop(
                 messages=routed.messages,
                 model=routed.model,
                 tools=tool_schemas,
@@ -2081,7 +2350,9 @@ class Cortex:
                 )
 
         # Budget recovery: sla originele taak op als budget opraakt
-        if "Wat wil je doen?" in final_response and "budget is op" in final_response.lower():
+        if budget_exhausted:
+            if not final_response:
+                logger.warning("budget_exhausted=True maar response is leeg — UX toont niets aan gebruiker")
             if session_id:
                 self._pending_budget[session_id] = {
                     "task": task,
@@ -2170,6 +2441,7 @@ class Cortex:
             warnings=warning_messages,
             tool_history=tool_history,
             is_healing_cycle=is_healing,
+            budget_exhausted=budget_exhausted,
             perf_metrics={
                 "mem_before_mb": perf_metrics_data.mem_before_mb,
                 "mem_after_mb": perf_metrics_data.mem_after_mb,
@@ -2358,6 +2630,14 @@ class Cortex:
                     except Exception as e:
                         logger.warning("Post-processing: insight cleanup overgeslagen: {}", e)
 
+                    # Decay elke cleanup (idempotent, max 1x/24h)
+                    try:
+                        decayed = await self._cerebellum.apply_decay()
+                        if decayed:
+                            self._debug("Cerebellum", "Importance decay toegepast")
+                    except Exception as e:
+                        logger.warning("Post-processing: insight decay overgeslagen: {}", e)
+
                     # Curator elke 4e cleanup (= elke 200 taken)
                     self._cleanups_since_curation += 1
                     if self._cleanups_since_curation >= 4:
@@ -2367,6 +2647,14 @@ class Cortex:
                             self._debug("Cerebellum", f"Curator: {stats}")
                         except Exception as e:
                             logger.warning("Post-processing: insight curation overgeslagen: {}", e)
+
+                        # CBS promotie samen met curator
+                        try:
+                            promo_stats = await self._cerebellum.check_promotions()
+                            if promo_stats["promoted"] > 0:
+                                self._debug("Cerebellum", f"CBS promotie: {promo_stats}")
+                        except Exception as e:
+                            logger.warning("Post-processing: CBS promotie overgeslagen: {}", e)
 
             logger.debug("Post-processing afgerond voor taak {}", task.id)
 
@@ -2426,12 +2714,16 @@ class Cortex:
         session_id: str | None = None,
         task_errors: list[str] | None = None,
         hormonal_active: bool = False,
-    ) -> tuple[str, int, int, float, int, list[tuple[str, dict]]]:
-        """Draai de agent loop: LLM call -> tool calls -> herhaal. Returns (response, tokens, iterations, cost_usd, consultation_tokens, tool_history)."""
+    ) -> tuple[str, int, int, float, int, list[tuple[str, dict]], bool]:
+        """Draai de agent loop: LLM call -> tool calls -> herhaal. Returns (response, tokens, iterations, cost_usd, consultation_tokens, tool_history, budget_exhausted)."""
         total_tokens = 0
         consultation_tokens = 0
         total_cost = 0.0
         max_iter = agent_profile.max_iterations if agent_profile else self._settings.max_iterations
+        # Task context kan max_iterations overschrijven (bijv. impulse acties)
+        ctx_max = task.context.get("max_iterations")
+        if isinstance(ctx_max, int) and 1 <= ctx_max <= max_iter:
+            max_iter = ctx_max
         # Hormonale iteratie modifier (alleen als hormonal actief was voor deze taak)
         if self._settings.hormonal_enabled:
             iter_mod = self._hormonal.get_behavioral_modifiers().get("iteration_modifier", 0)
@@ -2452,10 +2744,24 @@ class Cortex:
         last_tool_names: list[str] = []  # Tool calls van vorige iteratie (voor progress)
 
         for iteration in range(max_iter):
-            # Cancellation check
-            if self._cancel_event.is_set():
-                self._debug("Cortex", "Taak onderbroken door gebruiker")
-                return "Taak onderbroken.", total_tokens, iteration, total_cost, consultation_tokens, progress.get_recent_calls(10)
+            # Cancellation check (GRACEFUL en HARD stoppen de loop)
+            if self.cancel_level >= 2:
+                self._debug("Cortex", f"Taak onderbroken door gebruiker (level {self.cancel_level})")
+                return "Taak onderbroken.", total_tokens, iteration, total_cost, consultation_tokens, progress.get_recent_calls(10), False
+
+            # Drain pending interrupts als context voor de LLM
+            if self._pending_interrupts:
+                drained = list(self._pending_interrupts)
+                self._pending_interrupts.clear()
+                for intr in drained:
+                    messages.append({
+                        "role": "system",
+                        "content": (
+                            f"[NOTIFICATIE van {intr.source}]: {intr.content}\n"
+                            "Vermeld deze notificatie kort in je antwoord als het relevant is."
+                        ),
+                    })
+                self._debug("Cortex", f"{len(drained)} interrupt(s) geïnjecteerd in context")
 
             # Budget check met graceful afbouw
             budget = self._router.budget
@@ -2478,7 +2784,7 @@ class Cortex:
                     "2. **Eenmalig** -- +$0.50 voor vandaag\n"
                     "3. **Verhogen** -- dagelijks budget permanent verdubbelen\n"
                     "4. **Uitzetten** -- budget uitzetten voor deze taak"
-                ), total_tokens, iteration, total_cost, consultation_tokens, progress.get_recent_calls(10)
+                ), total_tokens, iteration, total_cost, consultation_tokens, progress.get_recent_calls(10), True
 
             # Activeer graceful afbouw als budget < 15% over is
             budget_pct = budget.cost_budget_pct if budget.daily_cost_limit > 0 else (
@@ -2616,7 +2922,34 @@ class Cortex:
             active_tools = [] if winding_down else tools
             self._debug("LLM", f"Iteratie {iteration + 1}/{max_iter} -- aanvraag naar {model}..." + (" (afronden)" if winding_down else ""))
             self._thinking("Manifesting...")
-            response = await self._llm.chat(messages, model, active_tools, on_token=on_token)
+
+            # Wrap LLM call in eigen task zodat cancel() de HTTP request direct stopt
+            cancel_check = lambda: self.cancel_level >= 1  # noqa: E731
+            llm_task = asyncio.create_task(
+                self._llm.chat(
+                    messages, model, active_tools, on_token=on_token,
+                    cancel_check=cancel_check,
+                )
+            )
+            self._current_llm_task = llm_task
+            try:
+                response = await llm_task
+            except asyncio.CancelledError:
+                self._debug("Cortex", "LLM call hard geannuleerd")
+                return "Taak afgebroken.", total_tokens, iteration + 1, total_cost, consultation_tokens, progress.get_recent_calls(10), False
+            finally:
+                self._current_llm_task = None
+
+            # Cancel check na LLM call (vangt race condition: cancel arriveert net na response)
+            if self.cancel_level >= 2:
+                self._debug("Cortex", f"Taak onderbroken na LLM response (level {self.cancel_level})")
+                return "Taak onderbroken.", total_tokens, iteration + 1, total_cost, consultation_tokens, progress.get_recent_calls(10), False
+
+            # Na STREAM cancel (level 1): behandel partial response als final
+            if self.cancel_level == 1 and response.content:
+                self._debug("Cortex", "Stream gestopt, partial response als antwoord")
+                return response.content, total_tokens, iteration + 1, total_cost, consultation_tokens, progress.get_recent_calls(10), False
+
             total_tokens += response.tokens_used
             if self.on_thinking_tokens:
                 self.on_thinking_tokens(total_tokens)
@@ -2629,7 +2962,7 @@ class Cortex:
             # Geen tool calls -> klaar
             if not response.tool_calls:
                 self._debug("LLM", f"Antwoord ontvangen ({response.tokens_used} tokens)", elapsed_ms=self._step_timer.lap())
-                return response.content, total_tokens, iteration + 1, total_cost, consultation_tokens, progress.get_recent_calls(10)
+                return response.content, total_tokens, iteration + 1, total_cost, consultation_tokens, progress.get_recent_calls(10), False
 
             # Voeg assistant message toe met tool calls
             tool_calls_data = [
@@ -2693,22 +3026,44 @@ class Cortex:
                         tc = ToolCall(name=tc.name, arguments=hr.data, id=tc.id)
 
                 if not hook_blocked:
-                    # Betere thinking label voor subagents
-                    if tc.name in ("spawn_agent", "spawn_agents"):
-                        role = tc.arguments.get("role", "default")
-                        self._thinking(f"subagent ({role})...")
-                        self._debug("SubCortex", f"Subagent gestart: rol={role}")
-                    elif tc.name == "ask_user":
-                        # Toon ask_user direct zodat de gebruiker ziet dat er een vraag komt
-                        question = tc.arguments.get("question", "")
-                        preview = question[:40] + "..." if len(question) > 40 else question
-                        if self.on_tool_display:
-                            self.on_tool_display(tc.name, tc.arguments, "")
-                        self._thinking(None)
+                    # CBS dry-run interceptie: simuleer side-effect tools
+                    if (
+                        self._cbs_engine
+                        and session_id
+                        and self._cbs_engine.is_dry_run(session_id)
+                        and self._cbs_engine.is_side_effect_tool(tc.name, tc.arguments)
+                    ):
+                        result = self._cbs_engine.format_dry_run_result(tc.name, tc.arguments)
+                        self._debug("CBS", f"DRY RUN: {tc.name} gesimuleerd")
                     else:
-                        self._thinking(f"{tc.name}...")
-                    result = await self._execute_tool_call(tc, task, agent_profile=agent_profile, loop_tools=loop_tools)
-                    self._thinking(None)
+                        # Betere thinking label voor subagents
+                        if tc.name in ("spawn_agent", "spawn_agents"):
+                            role = tc.arguments.get("role", "default")
+                            self._thinking(f"subagent ({role})...")
+                            self._debug("SubCortex", f"Subagent gestart: rol={role}")
+                        elif tc.name == "ask_user":
+                            # Toon ask_user direct zodat de gebruiker ziet dat er een vraag komt
+                            question = tc.arguments.get("question", "")
+                            preview = question[:40] + "..." if len(question) > 40 else question
+                            if self.on_tool_display:
+                                self.on_tool_display(tc.name, tc.arguments, "")
+                            self._thinking(None)
+                        else:
+                            self._thinking(f"{tc.name}...")
+                        # Known failure check (Fix 5): waarschuw maar voer WEL uit
+                        failure_warning = await self._failure_registry.check(tc.name, tc.arguments)
+                        result = await self._execute_tool_call(tc, task, agent_profile=agent_profile, loop_tools=loop_tools)
+                        self._thinking(None)
+
+                        # Known failure tracking (Fix 5)
+                        is_err = result.startswith(("Error", "GEBLOKKEERD", "Onbekende tool", "Onvoldoende permissies")) or "Exit code: 1" in result[:100]
+                        if is_err:
+                            await self._failure_registry.record_failure(tc.name, tc.arguments, result[:200])
+                        else:
+                            await self._failure_registry.clear_failure(tc.name, tc.arguments)
+
+                        if failure_warning and is_err:
+                            result = f"{failure_warning}\n\n{result}"
 
                 # POST_TOOL_CALL hook
                 if self._hook_registry:
@@ -2728,17 +3083,17 @@ class Cortex:
                 for tc in exec_tool_calls
             )
 
-            if self._cancel_event.is_set():
+            if self.cancel_level >= 2:
                 self._debug("Cortex", "Taak onderbroken door gebruiker (tijdens tool calls)")
-                return "Taak onderbroken.", total_tokens, iteration + 1, total_cost, consultation_tokens, progress.get_recent_calls(10)
+                return "Taak onderbroken.", total_tokens, iteration + 1, total_cost, consultation_tokens, progress.get_recent_calls(10), False
 
             if has_interactive or len(exec_tool_calls) == 1:
                 # Sequentieel: interactieve tools of slechts 1 tool call
                 tool_results: list[tuple[ToolCall, str]] = []
                 for tc in exec_tool_calls:
-                    if self._cancel_event.is_set():
+                    if self.cancel_level >= 2:
                         self._debug("Cortex", "Taak onderbroken door gebruiker (tijdens tool calls)")
-                        return "Taak onderbroken.", total_tokens, iteration + 1, total_cost, consultation_tokens, progress.get_recent_calls(10)
+                        return "Taak onderbroken.", total_tokens, iteration + 1, total_cost, consultation_tokens, progress.get_recent_calls(10), False
                     tool_results.append(await _execute_single(tc))
             else:
                 # Parallel: meerdere niet-interactieve tools, max 5 concurrent
@@ -2768,8 +3123,12 @@ class Cortex:
                     result.startswith(("Error", "GEBLOKKEERD", "Onbekende tool", "Onvoldoende permissies"))
                     or "Exit code: 1" in result[:100]
                 )
-                if is_tool_error and task_errors is not None:
-                    task_errors.append(f"tools/{tc.name}: {result[:200]}")
+                if is_tool_error:
+                    progress.record_error()
+                    if task_errors is not None:
+                        task_errors.append(f"tools/{tc.name}: {result[:200]}")
+                else:
+                    progress.record_success()
                 if self.on_tool_display and tc.name != "ask_user":
                     self.on_tool_display(tc.name, tc.arguments, result)
                 elif not self.on_tool_display:
@@ -2787,6 +3146,58 @@ class Cortex:
                         session_id, "tool", result,
                         tool_call_id=tc.id,
                     )
+
+            # Sluit iteratie-batch af voor progress tracking
+            progress.end_iteration()
+
+            # Vangnet: auto-termineer na relay_to_owner op read-only connecties
+            # Voorkomt dat de LLM dezelfde relay meerdere keren verstuurt.
+            if task.context.get("connection_read_only") and any(
+                tc.name == "relay_to_owner" and not result.startswith(("Error", "GEBLOKKEERD"))
+                for tc, result in tool_results
+            ):
+                self._debug("Cortex", "Read-only relay voltooid, loop beëindigd")
+                return "", total_tokens, iteration + 1, total_cost, consultation_tokens, progress.get_recent_calls(10), False
+
+            # Error escalatie (Fix 1): bij 3+ opeenvolgende errors, dwing koerswijziging
+            if progress.should_escalate():
+                can_continue = progress.consume_escalation()
+                if not can_continue:
+                    # Harde stop na 2 escalaties (review feedback: voorkom oneindige loop)
+                    self._debug("Cortex", "Harde stop: 2x error escalatie bereikt")
+                    return (
+                        "Ik loop herhaaldelijk tegen fouten aan en kan deze taak niet voltooien. "
+                        "Kun je meer context geven of een andere aanpak voorstellen?"
+                    ), total_tokens, iteration + 1, total_cost, consultation_tokens, progress.get_recent_calls(10)
+                messages.append({
+                    "role": "system",
+                    "content": (
+                        "WAARSCHUWING: Je laatste 3+ tool calls zijn mislukt. "
+                        "STOP met deze aanpak. Kies een van deze opties:\n"
+                        "1. Gebruik respond_to_user om de gebruiker te vragen om hulp\n"
+                        "2. Probeer een fundamenteel andere strategie\n"
+                        "3. Geef op en leg uit wat er mis gaat\n"
+                        "Herhaal NIET dezelfde of vergelijkbare acties."
+                    ),
+                })
+                self._debug("Cortex", f"Error escalatie na {progress._consecutive_errors} errors")
+
+            # Iteratie checkpoint (Fix 7): bij 10+ iteraties zonder response, dwing samenvatting
+            progress.record_iteration()
+            if progress.should_checkpoint():
+                progress.reset_response_counter()
+                messages.append({
+                    "role": "system",
+                    "content": (
+                        "CHECKPOINT: Je bent al 10+ iteraties bezig zonder de gebruiker te antwoorden. "
+                        "Gebruik NU respond_to_user om:\n"
+                        "1. Een tussenstand te geven van wat je hebt gedaan\n"
+                        "2. Te vragen of je op het juiste spoor zit\n"
+                        "3. Of het resultaat te presenteren als je klaar bent\n"
+                        "Ga NIET verder zonder de gebruiker te betrekken."
+                    ),
+                })
+                self._debug("Cortex", f"Iteratie checkpoint na {progress._iterations_without_response} iteraties")
 
             # Context size check (eenmalig, na alle tool calls van deze iteratie)
             if not context_hint_sent:
@@ -2809,20 +3220,34 @@ class Cortex:
 
             # CBS Flow transition evaluatie
             if self._cbs_engine and session_id:
+                _cbs_before = {
+                    f["flow_id"]: f["current_step"]
+                    for f in self._cbs_engine.get_active_flows(session_id)
+                }
                 await self._cbs_engine.evaluate_transitions(
                     session_id,
                     llm_response=response.content or "",
                     tool_calls=[(tc.name, tc.arguments) for tc, _ in tool_results],
                     user_message=task.description,
                 )
+                _cbs_after = self._cbs_engine.get_active_flows(session_id)
+                _cbs_after_ids = {f["flow_id"] for f in _cbs_after}
+                for f in _cbs_after:
+                    old_step = _cbs_before.get(f["flow_id"])
+                    if old_step and old_step != f["current_step"]:
+                        self._debug("CBS", f"Flow '{f['flow_name']}': {old_step} -> {f['current_step']}")
+                for flow_id, old_step in _cbs_before.items():
+                    if flow_id not in _cbs_after_ids:
+                        self._debug("CBS", f"Flow '{flow_id}' voltooid")
 
             # respond_to_user stopt de loop na andere tools
             if respond_tc:
+                progress.reset_response_counter()
                 final_msg = respond_tc.arguments.get("message", "")
                 self._debug("LLM", f"Antwoord via respond_to_user ({response.tokens_used} tokens)")
-                return final_msg, total_tokens, iteration + 1, total_cost, consultation_tokens, progress.get_recent_calls(10)
+                return final_msg, total_tokens, iteration + 1, total_cost, consultation_tokens, progress.get_recent_calls(10), False
 
-        return "Maximaal aantal iteraties bereikt.", total_tokens, max_iter, total_cost, consultation_tokens, progress.get_recent_calls(10)
+        return "Maximaal aantal iteraties bereikt.", total_tokens, max_iter, total_cost, consultation_tokens, progress.get_recent_calls(10), False
 
     async def _execute_tool_call(
         self,
@@ -3005,28 +3430,6 @@ class Cortex:
 
         return tools
 
-    # --- Short reply enrichment ---
-
-    # Patronen die wijzen op een referentieel kort antwoord
-    _SHORT_REPLY_PATTERNS = re.compile(
-        r"^(?:ja|nee|ok(?:e|ay)?|doe (?:maar|het)|voeg (?:toe|maar toe)|"
-        r"plan (?:het|maar)|stuur (?:maar|het)|prima|goed|klopt|exact|precies|"
-        r"dat (?:is|klopt|bedoel ik)|dit|het|"
-        r"yes|no|sure|do it|go ahead|sounds good|perfect|correct)$",
-        re.IGNORECASE,
-    )
-    _SHORT_REPLY_MAX_LEN = 40
-
-    @classmethod
-    def _is_short_reply(cls, text: str) -> bool:
-        """Detecteer of een bericht een kort referentieel antwoord is."""
-        stripped = text.strip()
-        if not stripped or len(stripped) > cls._SHORT_REPLY_MAX_LEN:
-            return False
-        # Verwijder leestekens voor matching
-        cleaned = re.sub(r"[.!?,;:\s]+$", "", stripped)
-        return bool(cls._SHORT_REPLY_PATTERNS.match(cleaned))
-
     async def _get_last_assistant_text(self, session_id: str) -> str | None:
         """Haal het laatste assistant-bericht met tekst op uit de sessie.
 
@@ -3047,8 +3450,35 @@ class Cortex:
             logger.warning("Kon laatste assistant-bericht niet ophalen: {}", e)
             return None
 
+    async def _get_recent_notification_context(self, session_id: str) -> str | None:
+        """Haal recente notificaties en relay-berichten op die context kunnen geven.
+
+        Zoekt in recente berichten naar notificaties, relays en doorgestuurde
+        berichten (bijv. van WhatsApp/Discord, interrupts, relay_to_owner).
+        """
+        try:
+            cursor = await self._db.db.execute(
+                "SELECT content FROM conversation_history "
+                "WHERE session_id = ? AND is_compacted = 0 "
+                "AND content IS NOT NULL AND content != '' "
+                "AND (content LIKE '%NOTIFICATIE%' OR content LIKE '%RELAY%' "
+                "     OR content LIKE '%via whatsapp%' OR content LIKE '%via discord%' "
+                "     OR content LIKE '%stuurde%' OR content LIKE '%gestuurd%' "
+                "     OR content LIKE '%heeft een%') "
+                "ORDER BY created_at DESC LIMIT 3",
+                (session_id,),
+            )
+            rows = await cursor.fetchall()
+            if not rows:
+                return None
+            parts = [self._truncate_on_word_boundary(r["content"], 200) for r in rows]
+            return "\n".join(parts)
+        except Exception as e:
+            logger.warning("Kon notificatie-context niet ophalen: {}", e)
+            return None
+
     @staticmethod
-    def _truncate_on_word_boundary(text: str, max_len: int = 150) -> str:
+    def _truncate_on_word_boundary(text: str, max_len: int = 300) -> str:
         """Kap tekst af op woordgrens met ellipsis."""
         if len(text) <= max_len:
             return text
@@ -3438,8 +3868,30 @@ class Cortex:
         env_path.write_text("\n".join(lines) + "\n")
         logger.info("CORTEX_DAILY_BUDGET_USD bijgewerkt naar {} in .env", new_limit)
 
+    # Stop commando's voor chat-interfaces (Discord, WhatsApp)
+    _STOP_GRACEFUL_RE = re.compile(r"^(stop|annuleer|cancel)$", re.IGNORECASE)
+    _STOP_HARD_RE = re.compile(r"^STOP!+$")
+
     async def handle_message(self, message: InboundMessage) -> None:
         """Verwerk een inbound message en publiceer het resultaat."""
+        # Stop-detectie: als er een actieve sessie is voor deze user, check "stop" commando's
+        text = message.task.description.strip()
+        if self._active_sessions:
+            user_key = f"{message.source}:{message.session_id}"
+            has_active = any(
+                v["source"] == (message.source or "") and v["user_key"] == user_key
+                for v in self._active_sessions.values()
+            )
+            if has_active:
+                if self._STOP_HARD_RE.match(text):
+                    self._debug("Cortex", f"HARD stop via {message.source}")
+                    self.request_cancel(3)
+                    return
+                if self._STOP_GRACEFUL_RE.match(text):
+                    self._debug("Cortex", f"Graceful stop via {message.source}")
+                    self.request_cancel(2)
+                    return
+
         # Log context voor serve mode
         ctx = message.task.context
         if ctx.get("discord_username"):
@@ -3456,47 +3908,59 @@ class Cortex:
             user_id=message.session_id,  # Discord: user ID, CLI: cli-user
         )
 
-        # Update restart_server tool met actieve sessie info
-        restart_tool = self._tools.get("restart_server")
-        if restart_tool:
-            restart_tool.active_session_id = session_id
-            restart_tool.active_source = message.source or ""
-
-        # Update manage_session tool met actieve sessie
-        session_tool = self._tools.get("manage_session")
-        if session_tool:
-            session_tool.active_session_id = session_id
-
-        # Update ask_user en notify_user tools met actieve source context
-        for tool_name in ("ask_user", "notify_user"):
-            interaction_tool = self._tools.get(tool_name)
-            if interaction_tool:
-                interaction_tool.active_source = message.source or ""
-                interaction_tool.active_reply_to = message.reply_to
-
-        # Update send_message tool met actieve source context
-        send_msg_tool = self._tools.get("send_message")
-        if send_msg_tool:
-            send_msg_tool.active_source = message.source or ""
-            send_msg_tool.active_reply_to = message.reply_to
-
-        # Update save_memo en relay_to_owner met actieve source + contact context
-        contact_ctx = message.task.context.get("contact")
-        unknown_ctx = message.task.context.get("unknown_user")
-        for tool_name in ("save_memo", "relay_to_owner"):
-            memo_tool = self._tools.get(tool_name)
-            if memo_tool:
-                memo_tool.active_source = message.source or ""
-                memo_tool.active_reply_to = message.reply_to
-                memo_tool._active_contact = contact_ctx
-                memo_tool._active_unknown_user = unknown_ctx
-                memo_tool._active_session_id = session_id
-                memo_tool._active_attachments = message.task.attachments or []
+        # Zet ExecutionContext via contextvars -- async-safe per-task state
+        exec_ctx = ExecutionContext(
+            session_id=session_id,
+            source=message.source or "",
+            reply_to=message.reply_to,
+            agent_profile=message.agent_profile,
+            contact=message.task.context.get("contact"),
+            unknown_user=message.task.context.get("unknown_user"),
+            attachments=message.task.attachments or [],
+        )
+        set_current_context(exec_ctx)
 
         # Check of dit een reply is op een ask_user vraag
         if message.correlation_id and self._bus.has_reply_waiter(message.correlation_id):
             self._bus.resolve_reply(message.correlation_id, message.task.description)
             return  # Geen verdere verwerking nodig
+
+        # Follow-up reply detectie: check of dit bericht een openstaande follow-up sluit
+        if hasattr(self, "_followup_watcher") and self._followup_watcher:
+            sender_pid = (
+                ctx.get("discord_user_id")
+                or ctx.get("whatsapp_user_id")
+                or ""
+            )
+            platform = ""
+            if ctx.get("discord_user_id"):
+                platform = "discord"
+            elif ctx.get("whatsapp_user_id"):
+                platform = "whatsapp"
+            if sender_pid and platform:
+                try:
+                    await self._followup_watcher.check_reply(
+                        sender_platform_id=sender_pid,
+                        platform=platform,
+                        reply_to=message.reply_to,
+                    )
+                except Exception as e:
+                    logger.warning("Follow-up reply check mislukt: {}", e)
+
+        # Cross-session interrupt routing: als er al een sessie actief is van een
+        # andere source, injecteer dit bericht als interrupt (tenzij het een response
+        # is op een interrupt -- voorkom feedback loops)
+        if self._active_sessions and self._interrupt_depth == 0:
+            other_active = any(
+                v["source"] != (message.source or "") or v["user_key"] != f"{message.source}:{message.session_id}"
+                for v in self._active_sessions.values()
+            )
+            if other_active:
+                policy = self._get_interrupt_policy(message.source or "")
+                if self._should_interrupt(message, policy):
+                    urgency = self._detect_urgency(text)
+                    await self.inject_interrupt(text, message.source or "unknown", urgency)
+                    return  # Bericht afgehandeld als interrupt, niet apart verwerken
 
         # Token streaming alleen voor interactieve CLI sources
         on_token = self.on_token if message.source in ("cli", "serve-stdin", "") else None
@@ -3521,19 +3985,30 @@ class Cortex:
                 message.task.context,
             )
 
-        # Budget recovery: check of dit een antwoord is op budget-opties
-        budget_result = await self._handle_budget_response(
-            session_id, message.task.description, message, on_token
-        )
-        if budget_result is not None:
-            result = budget_result
-        else:
-            result = await self.process_task(
-                message.task,
-                on_token=on_token,
-                agent_profile=message.agent_profile,
-                session_id=session_id,
+        # Track actieve sessie (voor cross-session interrupts en stop-detectie)
+        user_key = f"{message.source}:{message.session_id}"
+        self._active_sessions[session_id] = {
+            "source": message.source or "",
+            "user_key": user_key,
+        }
+        self._interrupt_depth += 1
+        try:
+            # Budget recovery: check of dit een antwoord is op budget-opties
+            budget_result = await self._handle_budget_response(
+                session_id, message.task.description, message, on_token
             )
+            if budget_result is not None:
+                result = budget_result
+            else:
+                result = await self.process_task(
+                    message.task,
+                    on_token=on_token,
+                    agent_profile=message.agent_profile,
+                    session_id=session_id,
+                )
+        finally:
+            self._active_sessions.pop(session_id, None)
+            self._interrupt_depth = max(0, self._interrupt_depth - 1)
 
         # Redact outbound (review feedback: outbound filter)
         safe_response = redact_text(result.response)
@@ -3563,6 +4038,7 @@ class Cortex:
             task_id=result.task_id,
             source=message.source,
             reply_to=message.reply_to,
+            source_message_id=message.source_message_id,
             correlation_id=message.correlation_id,
             success=result.success,
             attachments=response_attachments,

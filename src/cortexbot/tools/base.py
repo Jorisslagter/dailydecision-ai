@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from cortexbot.models.context import get_current_context
 from cortexbot.models.types import PermissionLevel
+
+if TYPE_CHECKING:
+    from cortexbot.models.context import ExecutionContext
 
 
 class Tool(ABC):
@@ -14,6 +18,12 @@ class Tool(ABC):
     name: str = ""
     description: str = ""
     required_permission: PermissionLevel = PermissionLevel.READ
+    is_interactive: bool = False  # True voor tools die user input vereisen of sub-loops starten
+
+    @property
+    def ctx(self) -> ExecutionContext | None:
+        """Haal de ExecutionContext op voor de huidige async task."""
+        return get_current_context()
 
     @abstractmethod
     async def execute(self, **kwargs: Any) -> str:

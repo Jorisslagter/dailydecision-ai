@@ -37,10 +37,12 @@ class SendMessage(Tool):
 
     name = "send_message"
     description = (
-        "Stuur een bericht naar een andere connectie (bijv. Discord, WhatsApp). "
-        "Geef de connection_id op (uit data/connections.json) en de inhoud. "
+        "Stuur een bericht en/of bestand naar een andere connectie (bijv. Discord, WhatsApp). "
+        "Geef de connection_id op en content en/of file_path. "
+        "Met file_path kun je audio, afbeeldingen of documenten als bijlage meesturen. "
         "Optioneel: reply_to voor een specifiek kanaal of DM, of recipient "
-        "voor een contact naam (wordt opgezocht in de database)."
+        "voor een contact naam (wordt opgezocht in de database). "
+        "Zonder reply_to/recipient wordt automatisch de owner's DM gebruikt."
     )
     required_permission = PermissionLevel.WRITE
 
@@ -54,11 +56,9 @@ class SendMessage(Tool):
         self._db = db
         self._known_connections = known_connections or []
         self._connection_agent_map: dict[str, str] = {}
+        self._connection_settings: dict[str, dict[str, Any]] = {}
         # Wordt gezet per request door Cortex._execute_tool_call
         self.active_agent_profile: AgentProfile | None = None
-        # Wordt gezet per request door Cortex.handle_message (source context)
-        self.active_source: str = ""
-        self.active_reply_to: str = ""
 
     def update_known_connections(self, connections: list[str]) -> None:
         """Update de lijst van bekende connecties (wordt gezet na startup)."""
@@ -68,18 +68,23 @@ class SendMessage(Tool):
         """Update de mapping van connection_id -> agent profile naam."""
         self._connection_agent_map = mapping
 
+    def update_connection_settings(self, settings: dict[str, dict[str, Any]]) -> None:
+        """Update de mapping van connection_id -> connection settings."""
+        self._connection_settings = settings
+
     async def execute(
         self,
         connection_id: str = "",
         content: str = "",
         reply_to: str = "",
         recipient: str = "",
+        file_path: str = "",
         **kwargs: Any,
     ) -> str:
         if not connection_id:
             return f"Geef een connection_id op. Beschikbaar: {', '.join(self._known_connections) or 'geen'}"
-        if not content:
-            return "Geef een bericht op om te sturen."
+        if not content and not file_path:
+            return "Geef een bericht (content) of bestand (file_path) op om te sturen."
 
         if self._known_connections and connection_id not in self._known_connections:
             return (
@@ -99,24 +104,98 @@ class SendMessage(Tool):
 
         metadata: dict[str, Any] = {}
 
+        active_source = self.ctx.source if self.ctx else ""
+        active_reply_to = self.ctx.reply_to if self.ctx else ""
+
+        # Outbound filter (Fix 2): blokkeer berichten naar ignore/blocked JIDs
+        conn_settings = self._connection_settings.get(connection_id, {})
+        blocked_set = (
+            set(conn_settings.get("ignore_jids", []))
+            | set(conn_settings.get("blocked_jids", []))
+            | set(conn_settings.get("blocked_group_jids", []))
+        )
+        if reply_to and blocked_set and reply_to in blocked_set:
+            logger.warning("Outbound geblokkeerd: {} staat op blocklist van {}", reply_to, connection_id)
+            return f"Kan niet versturen: de ontvanger ({reply_to}) staat op de blocklist."
+
         # Resolve reply_to via recipient lookup of active context
         if not reply_to and recipient:
             reply_to, metadata, err = await self._resolve_recipient(recipient, connection_id)
             if err:
                 return err
-        elif not reply_to and connection_id == self.active_source:
+        elif not reply_to and connection_id == active_source:
             # Zelfde connectie: gebruik reply_to van het inbound bericht
-            reply_to = self.active_reply_to
+            reply_to = active_reply_to
+
+        # Post-resolve outbound filter: reply_to kan nu via resolve/fallback gezet zijn
+        if reply_to and blocked_set and reply_to in blocked_set:
+            logger.warning("Outbound geblokkeerd (post-resolve): {} op blocklist van {}", reply_to, connection_id)
+            return f"Kan niet versturen: de ontvanger ({reply_to}) staat op de blocklist."
+
+        # Fallback: gebruik owner_id uit connection settings als DM bestemming
+        if not reply_to and not metadata.get("recipient_id"):
+            owner_id = conn_settings.get("owner_id")
+            if owner_id:
+                metadata["recipient_id"] = owner_id
+
+        # Bouw attachment van file_path
+        attachments: list[Attachment] = []
+        if file_path:
+            attachment, err = self._build_attachment(file_path)
+            if err:
+                return err
+            attachments.append(attachment)
 
         msg = OutboundMessage(
-            content=content,
+            content=content or "",
             source=connection_id,
             reply_to=reply_to,
             metadata=metadata,
+            attachments=attachments,
         )
         await self._bus.publish_outbound(msg)
+
+        parts = [f"Bericht gestuurd naar {connection_id}"]
+        if attachments:
+            parts.append(f" (met bijlage: {attachments[0].filename})")
         logger.info("Bericht gestuurd naar {}: {}", connection_id, content[:80])
-        return f"Bericht gestuurd naar {connection_id}."
+        return "".join(parts) + "."
+
+    @staticmethod
+    def _build_attachment(file_path: str) -> tuple[Attachment, str]:
+        """Bouw een Attachment van een bestandspad.
+
+        Returns: (attachment, error_message). Bij succes is error_message leeg.
+        """
+        import base64
+
+        path = Path(file_path)
+        if not path.is_file():
+            return Attachment(), f"Error: bestand niet gevonden: {file_path}"
+
+        suffix = path.suffix.lower()
+        content_type = _ATTACH_MIME_MAP.get(suffix)
+        if not content_type:
+            return Attachment(), (
+                f"Error: niet-ondersteund bestandstype '{suffix}'. "
+                f"Ondersteund: {', '.join(sorted(_ATTACH_MIME_MAP))}"
+            )
+
+        size = path.stat().st_size
+        if size > _ATTACH_MAX_BYTES:
+            return Attachment(), (
+                f"Error: bestand te groot ({size // 1024}KB, max "
+                f"{_ATTACH_MAX_BYTES // 1024 // 1024}MB)."
+            )
+
+        data = base64.b64encode(path.read_bytes()).decode("ascii")
+        return Attachment(
+            filename=path.name,
+            content_type=content_type,
+            data=data,
+            size_bytes=size,
+            file_path=str(path),
+        ), ""
 
     async def _resolve_recipient(
         self, recipient: str, connection_id: str
@@ -190,7 +269,7 @@ class SendMessage(Tool):
                 },
                 "content": {
                     "type": "string",
-                    "description": "Het bericht om te sturen.",
+                    "description": "Het bericht om te sturen. Mag leeg zijn als file_path is opgegeven.",
                 },
                 "reply_to": {
                     "type": "string",
@@ -200,8 +279,44 @@ class SendMessage(Tool):
                     "type": "string",
                     "description": "Naam van het contact (wordt opgezocht in de database). Gebruik dit als je geen reply_to hebt.",
                 },
+                "file_path": {
+                    "type": "string",
+                    "description": (
+                        "Absoluut pad naar een bestand om als bijlage mee te sturen. "
+                        "Ondersteunde types: audio (mp3, wav, ogg, m4a, flac), "
+                        "afbeeldingen (png, jpg, gif, webp), documenten (pdf, txt, json)."
+                    ),
+                },
+                "track_follow_up": {
+                    "type": "boolean",
+                    "description": (
+                        "Volg dit bericht voor follow-up als er geen reactie komt. "
+                        "Wordt automatisch geactiveerd voor externe contacten."
+                    ),
+                },
+                "follow_up_hours": {
+                    "type": "number",
+                    "description": "Wachttijd in uren voordat een follow-up wordt gestuurd (default: 24).",
+                },
+                "max_follow_ups": {
+                    "type": "integer",
+                    "description": "Maximum aantal follow-up herinneringen (default: 2).",
+                },
+                "escalate_to_owner": {
+                    "type": "boolean",
+                    "description": "Na max follow-ups de eigenaar notificeren (default: false).",
+                },
+                "follow_up_style": {
+                    "type": "string",
+                    "enum": ["friendly", "formal", "urgent"],
+                    "description": "Toon van de follow-up berichten (default: friendly).",
+                },
+                "follow_up_instruction": {
+                    "type": "string",
+                    "description": "Optionele custom instructie voor het follow-up bericht.",
+                },
             },
-            "required": ["connection_id", "content"],
+            "required": ["connection_id"],
         }
 
 
@@ -227,10 +342,6 @@ class SaveMemo(Tool):
         self._db = db
         self._connections_config_path = connections_config_path
         self.active_agent_profile: AgentProfile | None = None
-        # Source context (gezet door Cortex)
-        self.active_source: str = ""
-        # Task attachments (gezet door Cortex per bericht)
-        self._active_attachments: list[Attachment] = []
 
     def _find_owner_connection(self) -> dict[str, Any] | None:
         """Zoek de primaire owner connectie uit config.
@@ -285,26 +396,29 @@ class SaveMemo(Tool):
         if urgency not in _VALID_URGENCIES:
             urgency = "normal"
 
-        # Sender info (immutable, uit agent profile)
+        # Sender info uit ExecutionContext
+        ctx = self.ctx
         source_agent = "onbekend"
         sender_platform_id = ""
-        sender_platform = self.active_source or "unknown"
+        sender_platform = (ctx.source if ctx else "") or "unknown"
         sender_name = "Onbekend"
 
         if self.active_agent_profile:
             source_agent = self.active_agent_profile.name
 
-        # Zoek contact info uit task context (wordt gezet door Cortex)
+        # Contact info uit ExecutionContext
         contact_id = None
-        if hasattr(self, "_active_contact") and self._active_contact:
-            contact_id = self._active_contact.get("id")
-            sender_platform_id = self._active_contact.get("platform_id", "")
-            sender_platform = self._active_contact.get("platform", sender_platform)
-            sender_name = self._active_contact.get("name", "Onbekend")
-        elif hasattr(self, "_active_unknown_user") and self._active_unknown_user:
-            sender_platform_id = self._active_unknown_user.get("platform_id", "")
-            sender_platform = self._active_unknown_user.get("platform", sender_platform)
-            sender_name = self._active_unknown_user.get("display_name", "Onbekend")
+        contact = ctx.contact if ctx else None
+        unknown_user = ctx.unknown_user if ctx else None
+        if contact:
+            contact_id = contact.get("id")
+            sender_platform_id = contact.get("platform_id", "")
+            sender_platform = contact.get("platform", sender_platform)
+            sender_name = contact.get("name", "Onbekend")
+        elif unknown_user:
+            sender_platform_id = unknown_user.get("platform_id", "")
+            sender_platform = unknown_user.get("platform", sender_platform)
+            sender_name = unknown_user.get("display_name", "Onbekend")
 
         memo_id = uuid.uuid4().hex[:12]
         await self._db.insert("memos", {
@@ -342,8 +456,9 @@ class SaveMemo(Tool):
                 metadata["recipient_id"] = settings["owner_id"]
 
             # Stuur image attachments mee naar owner (bijv. foto's via WhatsApp)
+            active_attachments = ctx.attachments if ctx else []
             image_attachments = [
-                a for a in self._active_attachments
+                a for a in active_attachments
                 if a.content_type.startswith("image/") and a.data
             ]
 
@@ -411,9 +526,6 @@ class RelayToOwner(Tool):
         self._save_memo = save_memo  # Bewaard voor backward compat, niet meer gebruikt
         self._session_manager: SessionManager | None = None
         self.active_agent_profile: AgentProfile | None = None
-        # Context attributen (gezet door Cortex.handle_message per request)
-        self.active_reply_to: str = ""
-        self._active_session_id: str = ""
 
     def set_session_manager(self, sm: SessionManager) -> None:
         """Injecteer session manager (beschikbaar na Cortex creatie)."""
@@ -427,17 +539,20 @@ class RelayToOwner(Tool):
         if len(message) > _RELAY_MAX_LENGTH:
             message = message[:_RELAY_MAX_LENGTH] + "..."
 
+        ctx = self.ctx
         source_agent = "onbekend"
         if self.active_agent_profile:
             source_agent = self.active_agent_profile.name
 
-        # Sender context voor de owner
+        # Sender context uit ExecutionContext
         sender_name = "Onbekend"
-        sender_platform = getattr(self, "active_source", "unknown")
-        if hasattr(self, "_active_contact") and self._active_contact:
-            sender_name = self._active_contact.get("name", "Onbekend")
-        elif hasattr(self, "_active_unknown_user") and self._active_unknown_user:
-            sender_name = self._active_unknown_user.get("display_name", "Onbekend")
+        sender_platform = (ctx.source if ctx else "") or "unknown"
+        contact = ctx.contact if ctx else None
+        unknown_user = ctx.unknown_user if ctx else None
+        if contact:
+            sender_name = contact.get("name", "Onbekend")
+        elif unknown_user:
+            sender_name = unknown_user.get("display_name", "Onbekend")
 
         owner_conn = self._find_owner_connection()
         if not owner_conn:
@@ -470,24 +585,28 @@ class RelayToOwner(Tool):
         # Injecteer verrijkte relay in owner sessie zodat Cortex context heeft bij antwoord
         if self._session_manager:
             try:
+                # Zoek bestaande owner sessie voor correcte reply_to
+                existing = await self._session_manager.get_active_session_by_source(connection_id)
+                reply_to = existing[1] if existing else ""
                 owner_session_id = await self._session_manager.get_or_create(
                     source=connection_id,
+                    reply_to=reply_to,
                     user_id=settings.get("owner_id", ""),
                 )
 
                 # Bouw verrijkt bericht met reply-instructies en gesprekscontext
                 parts = [f"[RELAY van {sender_name} via {sender_platform}]"]
 
-                # Sessie-ID en reply-instructies
-                session_id = getattr(self, "_active_session_id", "")
-                reply_to = getattr(self, "active_reply_to", "")
+                # Sessie-ID en reply-instructies uit ExecutionContext
+                session_id = ctx.session_id if ctx else ""
+                ctx_reply_to = ctx.reply_to if ctx else ""
                 if session_id:
                     parts.append(f"Bron sessie: {session_id[:12]}")
-                if reply_to and sender_platform:
+                if ctx_reply_to and sender_platform:
                     parts.append(
                         f"Antwoord via: send_message("
                         f"connection_id=\"{sender_platform}\", "
-                        f"reply_to=\"{reply_to}\")"
+                        f"reply_to=\"{ctx_reply_to}\")"
                     )
 
                 # Gesprekscontext uit bron-sessie
@@ -504,6 +623,18 @@ class RelayToOwner(Tool):
                     content=enriched_content,
                 )
                 logger.debug("Verrijkte relay geïnjecteerd in owner sessie {}", owner_session_id)
+
+                # Sla relay metadata op in owner sessie (Fix 3: overleeft compaction)
+                from datetime import datetime, timezone
+                await self._session_manager.update_metadata(owner_session_id, {
+                    "last_relay": {
+                        "sender_name": sender_name,
+                        "sender_platform": sender_platform,
+                        "reply_to": ctx_reply_to,
+                        "connection_id": sender_platform,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    },
+                })
             except Exception as e:
                 logger.warning("Kon relay niet injecteren in owner sessie: {}", e)
 

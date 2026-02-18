@@ -1,0 +1,72 @@
+id: payment-reminder
+name: Payment Reminder
+description: Dagelijkse check voor betalingen die vandaag gedaan moeten worden
+
+trigger:
+  conditions:
+    - type: context
+      field: daily_payment_check
+      operator: exists
+  singleton: true
+
+settings:
+  priority: 8
+  min_trust_level: owner
+  timeout_minutes: 10
+  max_steps: 10
+  persist: false
+
+variables:
+  payments_today:
+    type: integer
+    default: 0
+  total_amount:
+    type: string
+    default: "€0"
+
+steps:
+  - id: check_tasks
+    prompt_injection: |
+      Zoek in Nestr naar betalingstaken die vandaag vervallen:
+      
+      Query: "label:betaling has:due completed:false"
+      Filter op due date = vandaag
+      
+      Tel hoeveel betalingen er zijn en tel het totaalbedrag op.
+      Sla op in payments_today en total_amount.
+    transitions:
+      - when:
+          type: variable_set
+          field: payments_today
+          operator: gt
+          value: 0
+        goto: notify
+      - when:
+          type: turns_in_step
+          value: 2
+        goto: done
+
+  - id: notify
+    prompt_injection: |
+      Stuur een notificatie naar de eigenaar met de betalingen van vandaag:
+      
+      📅 Betalingen vandaag: {payments_today}
+      💰 Totaal: {total_amount}
+      
+      Voor elke betaling:
+      - Factuurnummer
+      - Bedrag
+      - Crediteur
+      - Link naar QR code
+      
+      Gebruik send_message om de notificatie te versturen via de voorkeursconnectie.
+    transitions:
+      - when:
+          type: tool_called
+          tool: send_message
+        goto: done
+
+  - id: done
+    prompt_injection: |
+      Betalingscheck voltooid. {payments_today} betaling(en) gevonden voor vandaag.
+    terminal: true

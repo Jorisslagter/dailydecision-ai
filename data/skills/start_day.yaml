@@ -1,0 +1,41 @@
+id: start_day
+name: Start van de dag
+description: Begin de dag met een overzicht van inbox, memo's en planning
+trigger:
+  command: "/start_day"
+  pattern: "start.*dag|goedemorgen.*briefing|ochtend.*briefing|morning.*brief|dag.*starten"
+prompt_template: |
+  De gebruiker begint de werkdag. Geef een ochtend-briefing.
+
+  BELANGRIJK: Gebruik ALTIJD de ext_gog_oauth_gog_exec tool (NIET shell) voor alle Google acties.
+  De calendar service heet "cal" (NIET "calendar").
+
+  Stappen:
+
+  0. Ontdek eerst ALLE beschikbare accounts:
+     ext_gog_oauth_gog_exec(service="auth", command="list")
+     Voer ELKE stap hieronder uit voor ELK account dat je vindt.
+
+  1. Check de AGENDA per account:
+     ext_gog_oauth_gog_exec(service="cal", command="events list --from today --to tomorrow --account <email>")
+
+  2. Check de INBOX per account:
+     ext_gog_oauth_gog_exec(service="gmail", command="search 'is:unread newer_than:12h' --account <email>")
+
+  3. Check openstaande memo's:
+     manage_memos(action="list")
+
+  4. Recall herinneringen van gisteren:
+     manage_memory(action="recall", query="gisteren vandaag planning taken")
+
+  5. Geef een kort overzicht: agenda, inbox highlights, openstaande zaken, prioriteiten.
+
+  Begin ALTIJD met de agenda -- dat bepaalt de structuur van de dag.
+  Houd het beknopt en actionable. Geen lange verhalen, wel duidelijke prioriteiten.
+  Als er niks urgents is, zeg dat gewoon.
+
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: read

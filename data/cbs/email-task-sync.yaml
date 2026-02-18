@@ -1,0 +1,76 @@
+id: email-task-sync
+name: Email Task Sync
+description: Synchroniseert email status met Nestr taken (markeer als gelezen, archiveer, etc.)
+
+trigger:
+  conditions:
+    - type: context
+      field: email_task_updated
+      operator: exists
+  singleton: false
+
+settings:
+  priority: 6
+  min_trust_level: owner
+  timeout_minutes: 5
+  max_steps: 8
+  persist: true
+
+variables:
+  email_id:
+    type: string
+    default: ""
+  task_id:
+    type: string
+    default: ""
+  task_status:
+    type: string
+    default: ""
+  archive_email:
+    type: boolean
+    default: false
+
+steps:
+  - id: check_status
+    prompt_injection: |
+      Check de status van de Nestr taak die aan deze email gekoppeld is.
+      
+      Als de taak:
+      - Completed = true: archiveer de email
+      - Status = "Waiting": markeer email als ongelezen (reminder)
+      - Status = "Done": archiveer en markeer als gelezen
+      
+      Zet archive_email op true als de email gearchiveerd moet worden.
+    transitions:
+      - when:
+          type: variable_set
+          field: archive_email
+          operator: equals
+          value: true
+        goto: archive
+      - when:
+          type: turns_in_step
+          value: 2
+        goto: done
+
+  - id: archive
+    prompt_injection: |
+      Archiveer de email via gog_exec:
+      
+      service=gmail, command="modify {email_id} --remove-label INBOX --add-label ARCHIVED --account <account>"
+      
+      Optioneel: voeg een label toe op basis van de taak categorie.
+    transitions:
+      - when:
+          type: tool_called
+          tool: ext_gog_oauth_gog_exec
+        goto: done
+      - when:
+          type: turns_in_step
+          value: 2
+        goto: done
+
+  - id: done
+    prompt_injection: |
+      Email-taak sync voltooid. Email status geüpdatet op basis van taak status.
+    terminal: true

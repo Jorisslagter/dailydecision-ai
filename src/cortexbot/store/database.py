@@ -333,6 +333,79 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
         # Endorfine als 6e hormoon
         "ALTER TABLE hormonal_history ADD COLUMN endorfine REAL DEFAULT 0.15",
     ]),
+    (18, [
+        # CBS Flows: stateful multi-turn behavioral flows
+        """CREATE TABLE IF NOT EXISTS cbs_flow_instances (
+            instance_id TEXT PRIMARY KEY,
+            flow_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            current_step_id TEXT NOT NULL,
+            variables TEXT DEFAULT '{}',
+            step_turns INTEGER DEFAULT 0,
+            total_turns INTEGER DEFAULT 0,
+            started_at TEXT DEFAULT (datetime('now')),
+            last_active TEXT DEFAULT (datetime('now')),
+            status TEXT DEFAULT 'active',
+            step_history TEXT DEFAULT '[]',
+            fallback_counts TEXT DEFAULT '{}'
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_cbs_session ON cbs_flow_instances(session_id, status)",
+    ]),
+    (19, [
+        # Follow-up tracking systeem ("Vinger aan de Pols")
+        """CREATE TABLE IF NOT EXISTS followups (
+            id TEXT PRIMARY KEY,
+            connection_id TEXT NOT NULL,
+            reply_to TEXT NOT NULL,
+            recipient TEXT DEFAULT '',
+            recipient_platform_id TEXT DEFAULT '',
+            platform TEXT NOT NULL,
+            original_content TEXT NOT NULL,
+            original_task_id TEXT DEFAULT '',
+            follow_up_after_hours REAL NOT NULL DEFAULT 24.0,
+            max_follow_ups INTEGER NOT NULL DEFAULT 2,
+            escalate_to_owner INTEGER DEFAULT 0,
+            follow_up_style TEXT DEFAULT 'friendly',
+            custom_instruction TEXT DEFAULT '',
+            status TEXT DEFAULT 'awaiting_reply',
+            follow_up_count INTEGER DEFAULT 0,
+            sent_at TEXT DEFAULT (datetime('now')),
+            next_check_at TEXT NOT NULL,
+            last_follow_up_at TEXT,
+            replied_at TEXT,
+            session_id TEXT DEFAULT '',
+            metadata TEXT DEFAULT '{}'
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_followups_status ON followups(status, next_check_at)",
+        "CREATE INDEX IF NOT EXISTS idx_followups_recipient ON followups(recipient_platform_id, platform)",
+    ]),
+    (20, [
+        # Insight promotie naar CBS permanent rules
+        "ALTER TABLE insights ADD COLUMN promoted_to_cbs TEXT DEFAULT NULL",
+        """CREATE TABLE IF NOT EXISTS insight_promotions (
+            id TEXT PRIMARY KEY,
+            insight_id TEXT NOT NULL,
+            insight_content TEXT NOT NULL,
+            cbs_rule_id TEXT NOT NULL,
+            cbs_file_path TEXT NOT NULL,
+            promoted_at TEXT DEFAULT (datetime('now')),
+            applied_count_at_promotion INTEGER DEFAULT 0,
+            importance_at_promotion REAL DEFAULT 0.0
+        )""",
+        """CREATE TABLE IF NOT EXISTS system_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT DEFAULT (datetime('now'))
+        )""",
+    ]),
+    (21, [
+        """CREATE TABLE IF NOT EXISTS known_failures (
+            pattern TEXT PRIMARY KEY,
+            error_summary TEXT NOT NULL,
+            failure_count INTEGER DEFAULT 1,
+            last_failed TEXT DEFAULT (datetime('now'))
+        )""",
+    ]),
 ]
 
 
@@ -340,6 +413,7 @@ class Database:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self._db: aiosqlite.Connection | None = None
+        self._closing: bool = False
 
     async def connect(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -398,9 +472,15 @@ class Database:
                 raise
 
     async def close(self) -> None:
+        self._closing = True
         if self._db:
             await self._db.close()
             self._db = None
+
+    @property
+    def is_available(self) -> bool:
+        """Check of de database beschikbaar is voor schrijfoperaties."""
+        return self._db is not None and not getattr(self, "_closing", False)
 
     @property
     def db(self) -> aiosqlite.Connection:
@@ -409,6 +489,9 @@ class Database:
         return self._db
 
     async def insert(self, table: str, data: dict[str, Any]) -> None:
+        if not self.is_available:
+            logger.debug("DB insert overgeslagen (shutdown): {}", table)
+            return
         cols = ", ".join(data.keys())
         placeholders = ", ".join("?" for _ in data)
         values = [
@@ -447,6 +530,12 @@ class Database:
         cursor = await self.db.execute(sql, params)
         row = await cursor.fetchone()
         return dict(row) if row else None
+
+    async def execute_raw(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+        """Voer een willekeurige SQL query uit en retourneer alle rijen als dictionaries."""
+        cursor = await self.db.execute(sql, params)
+        rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
 
     async def count(self, table: str, where: str = "", params: tuple = ()) -> int:
         sql = f"SELECT COUNT(*) as cnt FROM {table}"
@@ -530,6 +619,24 @@ class Database:
         except Exception as e:
             logger.error("Database restore mislukt: {}", e)
             return False
+
+    # --- System Settings ---
+
+    async def get_setting(self, key: str) -> str | None:
+        """Haal een system setting op, of None als niet gevonden."""
+        row = await self.fetch_one(
+            "SELECT value FROM system_settings WHERE key = ?", (key,)
+        )
+        return row["value"] if row else None
+
+    async def set_setting(self, key: str, value: str) -> None:
+        """Zet een system setting (insert or replace)."""
+        await self.db.execute(
+            "INSERT OR REPLACE INTO system_settings (key, value, updated_at) "
+            "VALUES (?, ?, datetime('now'))",
+            (key, value),
+        )
+        await self.db.commit()
 
     # --- Session/Memory Cleanup ---
 

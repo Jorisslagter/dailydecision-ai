@@ -1,0 +1,46 @@
+id: qr-code
+name: QR Code Generator
+description: Genereer QR codes voor tekst, URLs, of betaalinformatie
+min_trust_level: owner
+
+trigger:
+  pattern: "(?i)(qr[- ]?code|qr maken|qr genere)"
+
+prompt_template: |
+  De gebruiker wil een QR code. Analyseer het verzoek en genereer de QR code.
+
+  STAPPEN:
+  1. Bepaal de inhoud voor de QR code uit het bericht (URL, tekst, betaalgegevens, etc.)
+  2. Gebruik shell_exec om een Python script te draaien dat de QR code genereert:
+
+  ```python
+  import qrcode
+  qr = qrcode.make("INHOUD_HIER")
+  qr.save("/tmp/qrcode.png")
+  print("QR code opgeslagen als /tmp/qrcode.png")
+  ```
+
+  3. Stuur het bestand naar de gebruiker via send_message met file_path="/tmp/qrcode.png"
+     Gebruik dezelfde connection_id als waar het verzoek vandaan kwam.
+
+  VOOR BETALINGEN (iDEAL/bankoverschrijving):
+  Als het om een betaling gaat, maak een EPC QR code (European Payments Council standaard):
+  ```python
+  import qrcode
+  # EPC QR format voor bankoverschrijvingen
+  epc_data = """BCD
+  002
+  1
+  SCT
+  IBAN_HIER
+  NAAM_BEGUNSTIGDE
+  EUR{bedrag}
+
+
+  KENMERK_HIER
+  """
+  qr = qrcode.make(epc_data.strip())
+  qr.save("/tmp/qrcode.png")
+  ```
+
+  Verzoek: {user_input}

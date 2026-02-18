@@ -1,0 +1,37 @@
+id: end-day
+name: Dag Afsluiting
+prefetch:
+  memory:
+    tool: manage_memory
+    args:
+      action: "recall"
+      query: "vandaag samenvatting gedaan besproken taken"
+  memos:
+    tool: manage_memos
+    args:
+      action: "list"
+prompt_template: >
+  De werkdag loopt ten einde. Geef een warme afsluiting.
+
+  Samenvatting van vandaag: {memory}
+  Openstaande memo's: {memos}
+
+  1. Geef een korte samenvatting van wat er vandaag besproken en gedaan is
+  2. Noem eventuele openstaande taken of herinneringen voor morgen
+  3. Sluit af met een persoonlijke groet
+
+  Houd het kort en warm. Focus op de highlights, geen uitputtende opsomming.
+description: Automatische dag-afsluiting met samenvatting en planning voor morgen
+conditions:
+- type: circadian_phase
+  value: "afrondend"
+- type: time_window
+  value: "17:00-17:30"
+priority: 5
+max_daily_runs: 1
+max_tokens_per_run: 30000
+cooldown_minutes: 720
+prefetch_timeout: 60
+notify:
+- target: discord-main
+status: active

@@ -227,7 +227,7 @@ async def test_invalid_max_iterations_too_high(tool: ManageAgents):
 
 async def test_invalid_max_tokens_too_low(tool: ManageAgents):
     result = await tool.execute(
-        action="create", name="test-agent", max_tokens_per_task=500,
+        action="create", name="test-agent", max_tokens_per_task=-1,
     )
     assert "max_tokens_per_task" in result
 

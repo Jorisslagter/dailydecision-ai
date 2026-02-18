@@ -10,6 +10,7 @@
         "public",
         "assistant",
         "developer",
+        "engineer",
         "guest",
         "worker"
       ],
@@ -85,6 +86,7 @@
       "agent": "main",
       "enabled": true,
       "scope": "all",
+      "interrupt_policy": "always",
       "permissions": {
         "read": true,
         "write": true,
@@ -99,6 +101,7 @@
       "agent": "main",
       "enabled": true,
       "scope": "dm",
+      "interrupt_policy": "always",
       "permissions": {
         "read": true,
         "write": true,
@@ -116,6 +119,7 @@
       "agent": "guest",
       "enabled": true,
       "scope": "dm",
+      "interrupt_policy": "always",
       "permissions": {
         "read": true,
         "write": true,
@@ -125,11 +129,87 @@
       "settings": {
         "bridge_port": 7100,
         "bridge_dir": "bridges/whatsapp-baileys",
+        "auth_dir": "data/whatsapp-auth/main",
         "allowed_jids": [],
         "blocked_jids": [],
         "allowed_group_jids": [],
         "blocked_group_jids": [],
-        "ignore_jids": []
+        "ignore_jids": ["status@broadcast"]
+      }
+    },
+    {
+      "id": "whatsapp-bedrijf",
+      "adapter_type": "whatsapp",
+      "agent": "guest",
+      "enabled": true,
+      "scope": "dm",
+      "interrupt_policy": "always",
+      "permissions": {
+        "read": true,
+        "write": false,
+        "trigger": true,
+        "signal": false
+      },
+      "settings": {
+        "bridge_port": 7101,
+        "bridge_dir": "bridges/whatsapp-baileys",
+        "auth_dir": "data/whatsapp-auth/bedrijf",
+        "allowed_jids": [],
+        "blocked_jids": [],
+        "allowed_group_jids": [],
+        "blocked_group_jids": [],
+        "ignore_jids": ["status@broadcast"]
+      }
+    },
+    {
+      "id": "whatsapp-prive",
+      "adapter_type": "whatsapp",
+      "agent": "guest",
+      "enabled": true,
+      "scope": "dm",
+      "interrupt_policy": "always",
+      "permissions": {
+        "read": true,
+        "write": false,
+        "trigger": true,
+        "signal": false
+      },
+      "settings": {
+        "bridge_port": 7102,
+        "bridge_dir": "bridges/whatsapp-baileys",
+        "auth_dir": "data/whatsapp-auth/prive",
+        "allowed_jids": [],
+        "blocked_jids": [],
+        "allowed_group_jids": [],
+        "blocked_group_jids": [],
+        "ignore_jids": ["status@broadcast"]
+      }
+    },
+    {
+      "id": "gmail-events",
+      "adapter_type": "gmail",
+      "agent": "main",
+      "enabled": true,
+      "scope": "all",
+      "interrupt_policy": "always",
+      "permissions": {
+        "read": true,
+        "write": false,
+        "trigger": true,
+        "signal": false
+      },
+      "settings": {
+        "poll_interval": 30,
+        "min_trigger_interval": 60,
+        "accounts": [
+          "family.slagter@gmail.com",
+          "info@triveholding.nl",
+          "joris@woodst.nl",
+          "mail@jorisslagter.nl",
+          "micra.online@gmail.com"
+        ],
+        "notify_connection": "discord-main",
+        "session_id": "768393988079353866"
       }
     }
   ]

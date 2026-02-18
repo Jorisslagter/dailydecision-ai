@@ -1,0 +1,55 @@
+id: onboarding-external
+name: External User Onboarding
+description: Begeleid onbekende externe gebruiker door kennismaking
+
+trigger:
+  conditions:
+    - type: context
+      field: unknown_user
+      operator: exists
+    - type: trust_level
+      value: external
+  singleton: true
+
+settings:
+  priority: 10
+  min_trust_level: external
+  timeout_minutes: 30
+  max_steps: 20
+  persist: true
+
+variables:
+  user_name:
+    type: string
+    default: ""
+
+steps:
+  - id: greet
+    prompt_injection: |
+      Dit is een onbekende bezoeker. Vraag vriendelijk naar hun naam en hoe je ze kunt helpen.
+      Wees gastvrij maar professioneel. Sla het contact op zodra je de naam weet.
+    transitions:
+      - when:
+          type: tool_called
+          tool: manage_contacts
+        goto: intake
+      - when:
+          type: turns_in_step
+          value: 3
+        goto: intake
+
+  - id: intake
+    prompt_injection: |
+      Vraag waarvoor de bezoeker komt. Vat het verzoek samen en sla het op als memo
+      zodat de eigenaar het later kan bekijken.
+    transitions:
+      - when:
+          type: tool_called
+          tool: save_memo
+        goto: close
+
+  - id: close
+    prompt_injection: |
+      Het memo is opgeslagen. Vraag of je verder nog iets kunt betekenen.
+      Als de bezoeker klaar is, sluit het gesprek beleefd af.
+    terminal: true

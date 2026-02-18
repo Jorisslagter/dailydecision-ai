@@ -13,9 +13,10 @@ from cortexbot.models.skills import Skill
 class SkillRegistry:
     """Beheert herbruikbare prompt templates (skills)."""
 
-    def __init__(self, skills_dir: Path) -> None:
+    def __init__(self, skills_dir: Path, known_tool_names: set[str] | None = None) -> None:
         self._skills_dir = Path(skills_dir)
         self._skills: dict[str, Skill] = {}
+        self._known_tools = known_tool_names or set()
 
     def load(self) -> int:
         """Laad alle skills uit de skills directory. Retourneert aantal geladen skills."""
@@ -29,6 +30,12 @@ class SkillRegistry:
                     continue
                 skill = Skill.from_dict(data)
                 if skill.id:
+                    if skill.direct_tool and self._known_tools and skill.direct_tool not in self._known_tools:
+                        logger.warning(
+                            "Skill '{}' verwijst naar onbekende tool '{}' -- direct_tool wordt genegeerd",
+                            skill.id, skill.direct_tool,
+                        )
+                        skill.direct_tool = ""
                     self._skills[skill.id] = skill
             except Exception as e:
                 logger.warning("Skill {} overgeslagen: {}", yaml_path.name, e)

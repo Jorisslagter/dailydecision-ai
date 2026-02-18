@@ -13,6 +13,8 @@ from typing import Any
 
 
 class ModelTier(str, Enum):
+    APEX = "apex"
+    EXPERT = "expert"
     HEAVY = "heavy"
     MEDIUM = "medium"
     LIGHT = "light"
@@ -79,6 +81,8 @@ class Task:
     context: dict[str, Any] = field(default_factory=dict)
     attachments: list[Attachment] = field(default_factory=list)
     created_at: datetime = field(default_factory=datetime.now)
+    # Oorspronkelijke gebruikersinvoer (voor router classificatie, niet overschreven door skills)
+    original_description: str = ""
 
 
 @dataclass
@@ -144,7 +148,12 @@ class CycleResult:
     duration_ms: int = 0
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    tool_history: list[tuple[str, dict]] = field(default_factory=list)
     is_healing_cycle: bool = False
+    # True als de huidige executie-poging gestopt is door een uitgeput budget.
+    # Slaat alleen op de huidige cycle (niet cumulatief over meerdere cycles).
+    budget_exhausted: bool = False
+    perf_metrics: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -195,6 +204,7 @@ class BudgetState:
     @property
     def cost_exhausted(self) -> bool:
         """True als een actief cost limiet is overschreden."""
+        # 0 betekent onbeperkt, dus check of limiet actief is (> 0)
         if self.daily_cost_limit > 0 and self.daily_cost_used >= self.daily_cost_limit:
             return True
         if self.task_cost_limit > 0 and self.task_cost_used >= self.task_cost_limit:
@@ -214,9 +224,13 @@ class BudgetState:
     def can_afford(self, tokens: int) -> bool:
         if self.suspended:
             return True
+        # 0 betekent onbeperkt - check of er een actief limiet is
         if self.cost_exhausted:
             return False
-        if self.daily_limit > 0 or self.task_limit > 0:
+        # Check of er een actief cost limiet is ( > 0 )
+        has_cost_limit = self.daily_cost_limit > 0 or self.task_cost_limit > 0
+        has_token_limit = self.daily_limit > 0 or self.task_limit > 0
+        if has_cost_limit or has_token_limit:
             return tokens <= self.effective_remaining
         return True
 

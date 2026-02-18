@@ -1,0 +1,10 @@
+id: clear
+name: Clear Context
+description: Reset de huidige conversatiecontext
+trigger:
+  command: "/clear"
+  pattern: "wis.*context|clear.*context|reset.*context"
+direct_tool: manage_session
+direct_tool_args:
+  action: reset_context
+permission: write

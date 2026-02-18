@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 ContactResolverFn = Callable[[str, str], dict[str, Any] | None]
 # Type alias voor contact creator: (platform_id, platform, display_name) -> None
 ContactCreatorFn = Callable[[str, str, str], None]
+# Type alias voor outbound error callback: (error, task_id, adapter_id) -> None
+OutboundErrorFn = Callable[[Exception, str, str], Any]
 
 
 class ConnectionAdapter(ABC):
@@ -43,6 +45,8 @@ class ConnectionAdapter(ABC):
         self.contact_resolver: ContactResolverFn | None = None
         # Contact creator callback: (platform_id, platform, display_name) -> None
         self.contact_creator: ContactCreatorFn | None = None
+        # Outbound error callback: (error, task_id, adapter_id) -> None
+        self.on_outbound_error: OutboundErrorFn | None = None
 
         # Registreer deze adapter bij de bus
         self._bus.register_adapter(self.adapter_id)
@@ -74,6 +78,14 @@ class ConnectionAdapter(ABC):
                 break
             except Exception as e:
                 logger.error("Fout bij outbound verwerking voor {}: {}", self.adapter_id, e)
+                if self.on_outbound_error:
+                    try:
+                        task_id = getattr(message, "task_id", "")
+                        result = self.on_outbound_error(e, task_id, self.adapter_id)
+                        if asyncio.iscoroutine(result):
+                            await result
+                    except Exception:
+                        logger.debug("on_outbound_error callback mislukt")
 
     def start_outbound_listener(self) -> None:
         """Start de outbound listener als background task."""

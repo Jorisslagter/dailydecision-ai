@@ -36,7 +36,7 @@ async def test_read_file_outside_workspace(workspace: Path):
 
 async def test_read_file_env_protected(workspace: Path):
     (workspace / ".env").write_text("SECRET=x")
-    tool = ReadFile(workspace)
+    tool = ReadFile(workspace, protected_patterns=[".env"])
     result = await tool.execute(path=str(workspace / ".env"))
     assert "beschermd" in result.lower()
 
@@ -213,11 +213,11 @@ def test_extract_json_too_large_returns_none():
 async def test_write_file_json_list_converted(workspace: Path):
     """write_file converteert JSON list-of-strings naar platte tekst."""
     tool = WriteFile(workspace)
-    content = '["import os", "print(1)"]'
+    content = '["x = 1", "print(x)"]'
     result = await tool.execute(path="test.py", content=content)
     assert "Bestand geschreven" in result
     written = (workspace / "test.py").read_text()
-    assert written == "import os\nprint(1)"
+    assert written == "x = 1\nprint(x)"
 
 
 async def test_write_file_json_dict_code_converted(workspace: Path):
@@ -302,4 +302,6 @@ async def test_restart_server_truncates_long_reason():
     result = await tool.execute(reason=long_reason)
     # De reden moet afgekapt zijn tot 200 karakters
     assert event.is_set()
-    assert len(result) < 300
+    # De reden in het resultaat mag max 200 karakters zijn (afgekapt)
+    assert "a" * 200 in result
+    assert "a" * 300 not in result

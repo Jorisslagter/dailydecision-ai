@@ -1,0 +1,23 @@
+id: lint
+name: Code Linter
+prompt_template: 'Voer ruff linter uit op het opgegeven pad of specifieke bestanden.
+
+
+  {user_input}
+
+
+  Gebruik shell_exec met:
+
+  ```bash
+
+  cd /Users/jorisslagter/Developer/Tools/CortexBot && .venv/bin/ruff check [pad] --output-format=full
+
+  ```
+
+
+  Als geen pad wordt opgegeven, gebruik "src/" als default.
+
+  Toon alle fouten en warnings. Gebruik --fix voor automatische fixes waar mogelijk.'
+trigger:
+  command: /lint
+permission: read

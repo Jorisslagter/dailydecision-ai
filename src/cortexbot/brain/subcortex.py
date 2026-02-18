@@ -39,6 +39,7 @@ ROLE_CONFIG: dict[str, dict[str, Any]] = {
         "timeout": 120,
         "max_tokens": 50_000,
         "max_iterations": 15,
+        "max_cost": 2.00,
         "allowed_commands": [
             r"^pytest\b",
             r"^python -m pytest\b",
@@ -46,9 +47,26 @@ ROLE_CONFIG: dict[str, dict[str, Any]] = {
             r"^uv\b",
         ],
     },
-    "researcher": {"timeout": 45, "max_tokens": 15_000, "max_iterations": 5},
-    "healer": {"timeout": 60, "max_tokens": 25_000, "max_iterations": 10},
-    "default": {"timeout": 60, "max_tokens": 25_000, "max_iterations": 10},
+    "engineer": {
+        "timeout": 300,
+        "max_tokens": 150_000,
+        "max_iterations": 30,
+        "max_cost": 5.00,
+        "blocked_commands": [
+            r"\brm\s+-rf\b",
+            r"\bsudo\b",
+            r"\bsu\s",
+            r"\bkill\s+-9\b",
+            r"\bdd\s+if=",
+            r"\bmkfs\b",
+            r"\bchmod\b",
+            r"\bchown\b",
+            r"\bcurl\b.*\|\s*(?:bash|sh)\b",
+        ],
+    },
+    "researcher": {"timeout": 45, "max_tokens": 15_000, "max_iterations": 5, "max_cost": 0.10},
+    "healer": {"timeout": 60, "max_tokens": 100_000, "max_iterations": 10, "max_cost": 10.00},
+    "default": {"timeout": 60, "max_tokens": 25_000, "max_iterations": 10, "max_cost": 0.25},
 }
 
 # Tools die de researcher rol mag gebruiken (alleen lezen)
@@ -81,6 +99,9 @@ DEVELOPER_ALLOWED_TOOLS = {
     # Inzichten opslaan
     "manage_memory",
 }
+
+# Engineer: alle tools behalve spawn en server management
+ENGINEER_BLOCKED_TOOLS = {"spawn_agent", "spawn_agents", "manage_agents"}
 
 # --- Rol-specifieke system prompts ---
 ROLE_PROMPTS: dict[str, str] = {
@@ -123,6 +144,24 @@ ROLE_PROMPTS: dict[str, str] = {
         "- Begin je antwoord met FEATURE_BUILT als je iets hebt toegevoegd\n"
         "- Begin je antwoord met NO_BUILD als je alleen hebt geanalyseerd zonder actie\n"
         "- Rapporteer ALTIJD wat je hebt gedaan en welke bestanden zijn gewijzigd."
+    ),
+    "engineer": (
+        "Je bent een engineer agent met uitgebreide rechten voor self-improvement. "
+        "Je bouwt features, tools, skills en fixes voor CortexBot.\n\n"
+        "WERKWIJZE:\n"
+        "1. Analyseer wat nodig is\n"
+        "2. Lees bestaande code en patronen\n"
+        "3. Implementeer de oplossing\n"
+        "4. Test met pytest of ruff waar relevant\n"
+        "5. Rapporteer wat je hebt gebouwd\n\n"
+        "CONVENTIES:\n"
+        "- Skills: YAML in data/skills/ (manage_skills tool)\n"
+        "- Tools: erf van Tool (tools/base.py), registreer in _setup_core()\n"
+        "- Tests: tests/ met pytest-asyncio\n"
+        "- Async/await voor alle I/O\n\n"
+        "RAPPORTAGE:\n"
+        "- Begin met FEATURE_BUILT of NO_BUILD\n"
+        "- Lijst alle gewijzigde bestanden"
     ),
     "healer": (
         "Je bent een self-healing agent. Je analyseert errors en warnings "
@@ -219,6 +258,13 @@ class SubCortex:
 
     def _get_tools_for_role(self, role: str) -> dict[str, Tool]:
         """Filter tools op basis van rol."""
+        if role == "engineer":
+            # Engineer: alles behalve expliciet geblokkeerde tools
+            return {
+                name: tool for name, tool in self._tools.items()
+                if name not in ENGINEER_BLOCKED_TOOLS
+            }
+
         allowed: set[str] | None = None
         if role == "researcher":
             allowed = RESEARCHER_ALLOWED_TOOLS
@@ -242,11 +288,17 @@ class SubCortex:
     def _check_shell_command(command: str, role: str) -> str | None:
         """Check of een shell commando is toegestaan voor deze rol.
 
+        Ondersteunt twee modi:
+        - allowed_commands (whitelist): alleen gespecificeerde patronen toegestaan
+        - blocked_commands (blacklist): alles toegestaan behalve gespecificeerde patronen
+
         Returns None als OK, of een foutmelding als geblokkeerd.
         """
         config = ROLE_CONFIG.get(role, ROLE_CONFIG["default"])
-        patterns: list[str] | None = config.get("allowed_commands")
-        if patterns is None:
+        allowed_patterns: list[str] | None = config.get("allowed_commands")
+        blocked_patterns: list[str] | None = config.get("blocked_commands")
+
+        if allowed_patterns is None and blocked_patterns is None:
             return None  # Geen restricties voor deze rol
 
         command = command.strip()
@@ -259,7 +311,19 @@ class SubCortex:
             )
             return "Commando bevat niet-toegestane shell operators."
 
-        for pattern in patterns:
+        # Blacklist modus: blokkeer specifieke patronen
+        if blocked_patterns is not None:
+            for pattern in blocked_patterns:
+                if re.search(pattern, command):
+                    logger.warning(
+                        "Geblokkeerd commando patroon '{}' voor rol '{}': {}",
+                        pattern, role, command,
+                    )
+                    return f"Commando niet toegestaan voor rol '{role}'."
+            return None
+
+        # Whitelist modus: alleen toegestane patronen
+        for pattern in allowed_patterns:  # type: ignore[union-attr]
             if re.match(pattern, command):
                 return None
 
@@ -285,10 +349,11 @@ class SubCortex:
         config = self._get_role_config(resolved_role)
 
         # Pas agent profile aan voor deze rol
+        blocked = list(ENGINEER_BLOCKED_TOOLS) if resolved_role == "engineer" else list(BLOCKED_TOOLS)
         self._agent_profile = AgentProfile(
             name=f"subagent-{resolved_role}",
             permission_level=PermissionLevel.EXECUTE,
-            blocked_tools=list(BLOCKED_TOOLS),
+            blocked_tools=blocked,
             max_iterations=config["max_iterations"],
             max_tokens_per_task=config["max_tokens"],
         )
@@ -352,6 +417,9 @@ class SubCortex:
         max_iterations: int = 10,
     ) -> tuple[str, int, int]:
         """Mini agent loop: LLM -> tool calls -> herhaal."""
+        total_cost = 0.0
+        max_cost = ROLE_CONFIG.get(role, ROLE_CONFIG["default"]).get("max_cost", 0.25)
+
         for iteration in range(max_iterations):
             # Budget check: parent budget EN per-agent token limiet
             if not self._parent_budget.can_afford(100):
@@ -364,10 +432,16 @@ class SubCortex:
                 )
                 return "Token limiet bereikt -- geef je bevindingen.", total_tokens, iteration
 
+            # Cost limiet per rol (Fix 6)
+            if max_cost > 0 and total_cost >= max_cost:
+                logger.info("Subagent cost limiet bereikt: ${:.2f}/${:.2f}", total_cost, max_cost)
+                return f"Cost limiet bereikt (${total_cost:.2f}) -- geef je bevindingen.", total_tokens, iteration
+
             response = await self._llm.chat(
                 messages, self._model, tool_schemas if tool_schemas else None
             )
             total_tokens += response.tokens_used
+            total_cost += response.cost_usd
             await self._consume_budget(response.tokens_used, response.cost_usd)
 
             # Geen tool calls -> klaar

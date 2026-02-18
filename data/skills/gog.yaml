@@ -43,7 +43,24 @@ prompt_template: |
   - "messages search" zoekt op BERICHT-niveau (vindt reacties binnen threads)
   - Om reacties in een thread te lezen: gebruik "messages search" of haal individuele berichten op met "get <messageId>"
 
-  Calendar:
+  BELANGRIJK: ALTIJD THREADS LEZEN!
+  Als je een email gevonden hebt via search, lees dan ALTIJD de volledige thread om context te krijgen.
+  Een individueel bericht zonder thread-context mist vaak cruciale informatie (eerdere berichten, bijlagen, etc.).
+  Workflow: search -> thread get <threadId> --full -> (optioneel) thread attachments <threadId>
+
+  Threads lezen:
+  - service=gmail, command="thread get <threadId> --full --account x"           # Volledige thread met alle berichten
+  - service=gmail, command="thread get <threadId> --download --account x"       # Thread + download alle bijlagen
+  - service=gmail, command="thread attachments <threadId> --account x"          # Lijst alle bijlagen in een thread
+  - service=gmail, command="thread attachments <threadId> --download --account x"  # Download alle bijlagen uit een thread
+
+  Bijlagen downloaden:
+  - service=gmail, command="attachment <messageId> <attachmentId> --account x"  # Download enkele bijlage
+  - service=gmail, command="thread attachments <threadId> --download --account x"  # Download alle bijlagen uit thread
+  Bijlagen worden automatisch opgeslagen in data/attachments/ en zijn daarna leesbaar met read_file.
+  Na het downloaden van een PDF: gebruik read_file om de inhoud te lezen en samen te vatten.
+
+  Calendar (LET OP: service heet "cal", NIET "calendar"!):
   - service=cal, command="events list --account x"            # Komende events
   - service=cal, command="events list --from today --to tomorrow --account x"
   - service=cal, command="events create --title y --start z --account x"

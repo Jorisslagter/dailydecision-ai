@@ -1,0 +1,33 @@
+id: moneybird
+name: Moneybird Boekhouding
+version: 2.0.0
+description: Moneybird boekhoudintegratie voor contacten, uren, facturen en bankzaken (multi-administratie)
+enabled: true
+
+requires:
+  permissions:
+    - execute
+  settings: []
+
+provides:
+  hooks: []
+  tools:
+    - function: tools.MoneybirdTool
+      name: moneybird
+
+config:
+  api_url: "https://moneybird.com/api/v2"
+  default_hourly_rate: 85.0
+  administrations:
+    - id: woodst
+      api_token_env: MONEYBIRD_API_TOKEN_WOODST
+      administration_id_env: MONEYBIRD_ADMIN_ID_WOODST
+    - id: trive
+      api_token_env: MONEYBIRD_API_TOKEN_TRIVE
+      administration_id_env: MONEYBIRD_ADMIN_ID_TRIVE
+    - id: jsh
+      api_token_env: MONEYBIRD_API_TOKEN_JSH
+      administration_id_env: MONEYBIRD_ADMIN_ID_JSH
+    - id: juuzy
+      api_token_env: MONEYBIRD_API_TOKEN_JUUZY
+      administration_id_env: MONEYBIRD_ADMIN_ID_JUUZY

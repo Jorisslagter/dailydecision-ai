@@ -22,8 +22,15 @@ _COMPLEXITY_KEYWORDS = {
     "analyse", "design", "implement", "migrate", "restructure", "build",
 }
 
+# Keywords die ambiguïteit aangeven -- open vragen zonder duidelijk doel
+_AMBIGUITY_KEYWORDS = {
+    "verbeteren", "verbetering", "kijken naar", "bekijken", "optimaliseren",
+    "beter maken", "aanpakken", "opschonen", "opruimen", "improve",
+    "look at", "check", "review", "clean up",
+}
+
 # Max grootte van plan dat in system prompt geïnjecteerd wordt
-_MAX_PLAN_INJECT_CHARS = 1000
+_MAX_PLAN_INJECT_CHARS = 2000
 
 
 @dataclass
@@ -39,10 +46,14 @@ class Plan:
     steps: list[PlanStep] = field(default_factory=list)
     risks: list[str] = field(default_factory=list)
     estimated_iterations: int = 0
+    exploration_summary: str = ""  # Samenvatting van verkenningsresultaten
 
     def to_text(self, max_chars: int = _MAX_PLAN_INJECT_CHARS) -> str:
         """Render plan als compacte tekst voor LLM-injectie, getrimd tot max_chars."""
         lines = [f"Plan voor: {self.task[:100]}"]
+        # Exploration context meegeven zodat de agent niet opnieuw gaat verkennen
+        if self.exploration_summary:
+            lines.append(f"Verkenning: {self.exploration_summary}")
         for i, step in enumerate(self.steps, 1):
             tools_str = f" (tools: {', '.join(step.tools)})" if step.tools else ""
             lines.append(f"{i}. {step.description}{tools_str}")
@@ -194,13 +205,16 @@ class Planner:
         strategy: str,
         available_tools: list[str],
         context: str = "",
+        budget_pct: float = 1.0,
     ) -> Plan:
         """Genereer een plan voor de gegeven taak.
 
         Args:
             context: Optionele conversatiecontext (summary, herinneringen, recente berichten).
+            budget_pct: Resterend budget als fractie (0.0-1.0). Bij krap budget
+                        wordt het plan compacter gehouden.
         """
-        return await self._generate(task, available_tools, context=context)
+        return await self._generate(task, available_tools, context=context, budget_pct=budget_pct)
 
     async def improve_plan(
         self,
@@ -235,6 +249,7 @@ class Planner:
         context: str = "",
         previous_plan: Plan | None = None,
         feedback: str = "",
+        budget_pct: float = 1.0,
     ) -> Plan:
         """Interne plan-generatie die zowel nieuw als verbeterd plan ondersteunt."""
         tools_str = ", ".join(available_tools[:20])  # Beperk voor prompt-lengte
@@ -254,14 +269,47 @@ class Planner:
                 f"Taak: {task[:500]}\n\n"
             )
         else:
-            user_msg = f"Maak een plan voor deze taak: {task[:500]}\n\n"
+            user_msg = (
+                f"GEBRUIKERSVERZOEK (voer dit LETTERLIJK uit):\n\"{task[:500]}\"\n\n"
+                "Maak een plan dat PRECIES dit verzoek adresseert.\n\n"
+            )
 
         if context:
             user_msg += f"<context>\n{context[:600]}\n</context>\n\n"
+
+        # Budget-aware planning: bij krap budget, beperk het plan
+        max_steps = 6
+        budget_hint = ""
+        if budget_pct < 0.3:
+            max_steps = 3
+            budget_hint = (
+                "BUDGET BEPERKT: Er is weinig budget over. Maak een KORT plan (max 3 stappen). "
+                "Geen verkennende stappen -- ga direct naar de kern. "
+                "Gebruik waar mogelijk parallelle tool calls (meerdere tools per stap).\n"
+            )
+        elif budget_pct < 0.6:
+            max_steps = 4
+            budget_hint = (
+                "BUDGET KRAP: Houd het plan compact (max 4 stappen). "
+                "Combineer verkennende stappen en gebruik parallelle tool calls.\n"
+            )
+
+        # Ambiguiteitsdetectie: bij open/vage vragen, voeg ask_user als vroege stap toe
+        ambiguity_hint = ""
+        task_lower = task.lower()
+        is_ambiguous = any(kw in task_lower for kw in _AMBIGUITY_KEYWORDS) and "?" not in task[-20:]
+        if is_ambiguous and not (previous_plan and feedback):
+            ambiguity_hint = (
+                "OPEN VRAAG: De taak is vaag/breed. Voeg ask_user als stap 1 of 2 toe om "
+                "de gebruiker te vragen welk aspect prioriteit heeft VOORDAT je gaat verkennen.\n"
+            )
+
         user_msg += (
             f"Beschikbare tools: {tools_str}\n\n"
+            f"{budget_hint}"
+            f"{ambiguity_hint}"
             "Eisen:\n"
-            "- Minimaal 2, maximaal 6 concrete stappen\n"
+            f"- Minimaal 2, maximaal {max_steps} concrete stappen\n"
             "- Begin met verkennende stappen (read_file, grep_search, list_dir) als het probleem niet helder is\n"
             "- Elke stap beschrijft WAT er gedaan wordt (niet 'voer uit')\n"
             "- tools: alleen tools uit de lijst hierboven, of leeg\n"
@@ -269,8 +317,26 @@ class Planner:
             "- Bij complexe taken: gebruik spawn_agent voor parallelle verkenning\n"
         )
 
-        # Probeer eerst model_heavy, dan model_medium als fallback
-        for model in [self._settings.model_heavy, self._settings.model_medium]:
+        # Plan tier selectie: standaard plan_light, escaleer op complexiteit
+        # Bij generatie weten we nog niet het aantal stappen, maar we kunnen
+        # op task keywords al inschatten of het complex is
+        from cortexbot.brain.router import HIGH_RISK_ACTIONS
+        task_lower = task.lower()
+        has_risk_hint = any(kw in task_lower for kw in HIGH_RISK_ACTIONS)
+        is_complex = any(kw in task_lower for kw in _COMPLEXITY_KEYWORDS) and len(task) > 150
+
+        if has_risk_hint:
+            plan_model = self._settings.model_plan_heavy
+        elif is_complex:
+            plan_model = self._settings.model_plan_medium or self._settings.model_plan or self._settings.model_expert
+        else:
+            plan_model = self._settings.model_plan_light
+
+        fallbacks = [plan_model, self._settings.model_heavy]
+        # Deduplicate met behoud van volgorde
+        seen: set[str] = set()
+        models = [m for m in fallbacks if m not in seen and not seen.add(m)]  # type: ignore[func-returns-value]
+        for model in models:
             try:
                 response = await self._llm.chat(
                     messages=[
@@ -280,6 +346,7 @@ class Planner:
                     model=model,
                     temperature=0.3,
                     max_tokens=1024,
+                    caller="planner",
                 )
             except Exception as e:
                 logger.warning("Plan model {} fout: {}", model, e)

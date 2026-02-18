@@ -14,7 +14,7 @@ from cortexbot.security.validation import sanitize_input
 from cortexbot.tools.base import Tool
 
 # Toegestane rollen
-VALID_ROLES = {"researcher", "coder", "reviewer", "developer", "default"}
+VALID_ROLES = {"researcher", "coder", "reviewer", "developer", "engineer", "default"}
 
 # Max parallelle subagents
 MAX_PARALLEL_AGENTS = 3
@@ -55,6 +55,7 @@ class SpawnAgent(Tool):
     """Start een subagent voor een specifieke deeltaak."""
 
     name = "spawn_agent"
+    is_interactive = True
     description = (
         "Start een subagent die een specifieke deeltaak uitvoert. "
         "Gebruik dit voor taken die je kunt delegeren: onderzoek, code schrijven, "
@@ -111,6 +112,7 @@ class SpawnAgents(Tool):
     """Start meerdere subagents parallel."""
 
     name = "spawn_agents"
+    is_interactive = True
     description = (
         "Start meerdere subagents tegelijk die parallel werken. "
         "Gebruik dit als je meerdere onafhankelijke deeltaken hebt. "

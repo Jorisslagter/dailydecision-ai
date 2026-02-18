@@ -1,0 +1,25 @@
+id: ambient-context
+name: Ambient Context
+description: Pollt CortexAmbient voor huidige activiteit en slaat dit op in werkgeheugen
+prompt_template: >
+  Gebruik fetch_ambient_context om de huidige omgevingscontext op te halen.
+  Als de tool data teruggeeft, sla deze op in werkgeheugen via manage_memory
+  met action="update", layer="working", key="ambient_context".
+  Overschrijf altijd de vorige waarde — maak GEEN nieuw geheugen-item aan.
+
+  Vergelijk de huidige context met de vorige (als die in je context staat).
+  Rapporteer ALLEEN als er een significante wijziging is (andere app, ander
+  project, muziek gestart/gestopt). Bij geen wijziging: doe niets verder.
+
+  Als de ambient service offline is, doe dan niets en geef geen foutmelding.
+conditions:
+  - type: interval
+    value: 5 minutes
+  - type: time_window
+    value: "07:00-23:00"
+priority: 1
+max_daily_runs: 200
+max_tokens_per_run: 5000
+cooldown_minutes: 5
+silent: true
+status: active

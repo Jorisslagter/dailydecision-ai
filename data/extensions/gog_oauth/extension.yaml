@@ -19,7 +19,7 @@ config:
   services:
     - auth
     - gmail
-    - cal
+    - calendar
     - drive
     - contacts
     - tasks

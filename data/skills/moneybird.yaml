@@ -1,0 +1,73 @@
+id: moneybird
+name: Moneybird Boekhouding
+description: Beheer contacten, uren, facturen, inkoopfacturen en bankzaken via Moneybird
+trigger:
+  command: "/moneybird"
+  pattern: "moneybird|factuur|factur|invoice|uren.*registr|urenregistratie|time.?entry|boekhou|inkoopfactuur|purchase.?invoice|bankzaken|bank.?mutatie|financial.?mutation|debiteur|crediteur|offerte|btw.?aangifte"
+prompt_template: |
+  Voer Moneybird boekhoudacties uit via de moneybird tool (ext_moneybird_moneybird).
+
+  De tool heeft 1 verplichte parameter (action) en diverse optionele parameters per actie.
+  Er zijn 4 administraties geconfigureerd: woodst, trive, jsh (Joris Slagter Holding), juuzy.
+  De parameter 'administration' is VERPLICHT bij elke actie (behalve list_administrations).
+
+  Administratie mapping:
+  - woodst = Woodst
+  - trive = Trive Holding B.V.
+  - jsh = Joris Slagter Holding B.V.
+  - juuzy = Juuzy B.V.
+
+  Beschikbare acties:
+
+  Administraties:
+  - action=list_administrations                          # Overzicht van alle administraties
+
+  Contacten:
+  - action=list_contacts, administration=woodst           # Alle contacten
+  - action=list_contacts, administration=woodst, query="Acme"  # Zoeken
+  - action=get_contact, administration=woodst, contact_id="123456"
+
+  Urenregistratie:
+  - action=list_time_entries, administration=woodst
+  - action=list_time_entries, administration=woodst, contact_id="123", state="open"
+  - action=create_time_entry, administration=woodst, contact_id="123", description="Development", hours=2.5, started_at="2026-02-16"
+  - action=create_time_entry, administration=woodst, contact_id="123", description="Meeting", hours=1, started_at="2026-02-16", project_id="456"
+
+  Facturen (verkoopfacturen):
+  - action=list_invoices, administration=woodst                    # Alle facturen
+  - action=list_invoices, administration=woodst, state="draft"     # Alleen concepten
+  - action=list_invoices, administration=woodst, state="open", period="this_month"
+  - action=create_invoice, administration=woodst, contact_id="123", line_items=[{"description": "Development", "price": 850.0, "amount": "10 x"}]
+  - action=create_invoice, administration=woodst, contact_id="123", line_items=[{"description": "Werk", "price": 100}], reference="PO-2026-001"
+  - action=send_invoice, administration=woodst, invoice_id="789", method="email"
+
+  Inkoopfacturen:
+  - action=list_purchase_invoices, administration=woodst
+  - action=list_purchase_invoices, administration=woodst, state="open"
+  - action=create_purchase_invoice, administration=woodst, contact_id="123", reference="INK-001", date="2026-02-16", line_items=[{"description": "Hosting", "price": 50.0}]
+
+  Bankzaken:
+  - action=list_financial_accounts, administration=woodst
+  - action=list_financial_mutations, administration=woodst, financial_account_id="123", period="this_month"
+  - action=link_booking, administration=woodst, financial_mutation_id="123", booking_type="SalesInvoice", booking_id="456"
+
+  States:
+  - Facturen: draft, open, paid, late, all
+  - Uren: open, billed, all
+  - Inkoopfacturen: new, open, paid, late, all
+  - Verzendmethode: email, hand, post
+  - Booking types: SalesInvoice, PurchaseInvoice, LedgerAccount, PaymentTransaction
+
+  Periodes: this_month, prev_month, this_quarter, prev_quarter, this_year, prev_year
+
+  Richtlijnen:
+  - Vraag ALTIJD welke administratie als het niet duidelijk is uit de context
+  - Alle IDs (contact_id, invoice_id, etc.) zijn numerieke strings
+  - Bij het aanmaken van facturen: toon eerst een preview en vraag bevestiging via ask_user
+  - Bij uren registreren: bevestig contact, omschrijving en aantal uren voor het aanmaken
+  - Combineer meerdere moneybird calls als de vraag dat vereist (bijv. eerst contacten zoeken, dan factuur aanmaken)
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: execute

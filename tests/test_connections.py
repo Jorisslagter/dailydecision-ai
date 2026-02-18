@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 from cortexbot.connections.discord import DiscordAdapter
 from cortexbot.models.agents import AgentProfile, ConnectionConfig, ConnectionPermissions, ConnectionScope
+from cortexbot.models.context import ExecutionContext, set_current_context
 
 
 def test_discord_chunk_short_message():
@@ -313,8 +314,9 @@ async def test_send_message_active_reply_to_fallback():
     bus.publish_outbound = capture_outbound
 
     tool = SendMessage(bus, known_connections=["discord-main"])
-    tool.active_source = "discord-main"
-    tool.active_reply_to = "channel-42"
+    set_current_context(ExecutionContext(
+        session_id="test", source="discord-main", reply_to="channel-42",
+    ))
 
     result = await tool.execute(connection_id="discord-main", content="hoi")
 
@@ -336,8 +338,9 @@ async def test_send_message_active_reply_to_not_used_cross_connection():
     bus.publish_outbound = capture_outbound
 
     tool = SendMessage(bus, known_connections=["discord-main", "discord-public"])
-    tool.active_source = "discord-main"
-    tool.active_reply_to = "channel-42"
+    set_current_context(ExecutionContext(
+        session_id="test", source="discord-main", reply_to="channel-42",
+    ))
 
     result = await tool.execute(connection_id="discord-public", content="hoi")
 
@@ -428,6 +431,97 @@ async def test_discord_dm_cache_reuse():
     assert "Tweede bericht" in sent_messages
 
 
+# --- WhatsApp write permission guard tests ---
+
+
+def _make_whatsapp_adapter(write: bool = True, auth_dir: str | None = None) -> "WhatsAppAdapter":
+    """Maak een WhatsAppAdapter met gemockte afhankelijkheden."""
+    from cortexbot.connections.whatsapp import WhatsAppAdapter
+
+    settings: dict = {
+        "bridge_port": 7199,
+        "bridge_dir": "bridges/whatsapp-baileys",
+    }
+    if auth_dir:
+        settings["auth_dir"] = auth_dir
+
+    config = ConnectionConfig(
+        id="test-whatsapp",
+        adapter_type="whatsapp",
+        agent="guest",
+        scope=ConnectionScope.DM,
+        permissions=ConnectionPermissions(read=True, write=write),
+        settings=settings,
+    )
+    bus = MagicMock()
+    bus.register_adapter = MagicMock()
+    agent = AgentProfile(name="guest")
+
+    original_init = WhatsAppAdapter.__init__
+
+    def patched_init(self, config, bus, agent_profile):
+        self.adapter_id = config.id
+        self.adapter_type = config.adapter_type
+        self.config = config
+        self.agent_profile = agent_profile
+        self._bus = bus
+        self._outbound_task = None
+        self._scope = config.scope
+        self._settings = config.settings or {}
+        self._bridge_port = self._settings.get("bridge_port", 7100)
+        self._bridge_dir = self._settings.get("bridge_dir", "bridges/whatsapp-baileys")
+        self._auth_dir = self._settings.get("auth_dir")
+        self._ws = None
+        self._send_queue = MagicMock()
+        self._typing_jids = set()
+        self._pending_acks = {}
+
+    WhatsAppAdapter.__init__ = patched_init
+    try:
+        adapter = WhatsAppAdapter(config, bus, agent)
+    finally:
+        WhatsAppAdapter.__init__ = original_init
+    return adapter
+
+
+async def test_whatsapp_write_disabled_skips_send():
+    """WhatsApp adapter met write=false stuurt geen berichten."""
+    from cortexbot.bus.events import OutboundMessage
+    from cortexbot.connections.whatsapp import WhatsAppAdapter
+
+    adapter = _make_whatsapp_adapter(write=False)
+    msg = OutboundMessage(
+        content="Dit mag niet verstuurd worden",
+        source="test-whatsapp",
+        reply_to="31612345678@s.whatsapp.net",
+    )
+
+    await adapter.send_response(msg)
+
+    # send_queue.put mag NIET aangeroepen zijn
+    adapter._send_queue.put.assert_not_called()
+
+
+async def test_whatsapp_write_enabled_sends():
+    """WhatsApp adapter met write=true stuurt wel berichten."""
+    import asyncio
+    from cortexbot.bus.events import OutboundMessage
+    from cortexbot.connections.whatsapp import WhatsAppAdapter
+
+    adapter = _make_whatsapp_adapter(write=True)
+    adapter._send_queue = asyncio.Queue()
+
+    msg = OutboundMessage(
+        content="Dit wordt verstuurd",
+        source="test-whatsapp",
+        reply_to="31612345678@s.whatsapp.net",
+    )
+
+    await adapter.send_response(msg)
+
+    assert not adapter._send_queue.empty()
+
+
 def test_connections_json_valid(tmp_path: Path):
     """Test dat de default connections.json geldig is."""
     config_path = Path("data/connections.json")
@@ -445,3 +539,119 @@ def test_connections_json_valid(tmp_path: Path):
         assert "adapter_type" in conn
         assert "agent" in conn
         assert conn["agent"] in data["agents"]
+
+    # Check unieke bridge_port per WhatsApp connection
+    wa_ports = [
+        conn["settings"]["bridge_port"]
+        for conn in data["connections"]
+        if conn["adapter_type"] == "whatsapp" and conn.get("enabled", True)
+    ]
+    assert len(wa_ports) == len(set(wa_ports)), f"Dubbele WhatsApp bridge poorten: {wa_ports}"
+
+
+# --- Outbound error callback tests ---
+
+
+async def test_listen_outbound_calls_error_callback():
+    """Exception in send_response triggert on_outbound_error callback."""
+    import asyncio
+    from unittest.mock import AsyncMock
+    from cortexbot.bus.events import OutboundMessage
+    from cortexbot.connections.base import ConnectionAdapter
+
+    # Concrete subclass voor test
+    class FakeAdapter(ConnectionAdapter):
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+        async def send_response(self, message: OutboundMessage) -> None:
+            raise ValueError("int() mislukt")
+
+    config = ConnectionConfig(
+        id="test-adapter",
+        adapter_type="cli",
+        agent="main",
+        scope=ConnectionScope.ALL,
+    )
+    bus = MagicMock()
+    bus.register_adapter = MagicMock()
+    agent = AgentProfile(name="main")
+
+    adapter = FakeAdapter(config, bus, agent)
+
+    # Track callback aanroepen
+    callback_calls: list[tuple] = []
+
+    async def mock_callback(error, task_id, adapter_id):
+        callback_calls.append((error, task_id, adapter_id))
+
+    adapter.on_outbound_error = mock_callback
+
+    # Mock get_outbound: eerst een bericht, dan CancelledError om te stoppen
+    msg = OutboundMessage(content="test", task_id="task-123", source="test-adapter")
+    call_count = 0
+
+    async def mock_get_outbound(adapter_id):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return msg
+        raise asyncio.CancelledError()
+
+    bus.get_outbound = mock_get_outbound
+
+    await adapter.listen_outbound()
+
+    assert len(callback_calls) == 1
+    error, task_id, adapter_id = callback_calls[0]
+    assert isinstance(error, ValueError)
+    assert task_id == "task-123"
+    assert adapter_id == "test-adapter"
+
+
+async def test_listen_outbound_no_callback_still_works():
+    """Zonder on_outbound_error callback moet listen_outbound gewoon doordraaien."""
+    import asyncio
+    from cortexbot.bus.events import OutboundMessage
+    from cortexbot.connections.base import ConnectionAdapter
+
+    class FakeAdapter(ConnectionAdapter):
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+        async def send_response(self, message: OutboundMessage) -> None:
+            raise RuntimeError("boom")
+
+    config = ConnectionConfig(
+        id="test-adapter",
+        adapter_type="cli",
+        agent="main",
+        scope=ConnectionScope.ALL,
+    )
+    bus = MagicMock()
+    bus.register_adapter = MagicMock()
+    agent = AgentProfile(name="main")
+
+    adapter = FakeAdapter(config, bus, agent)
+    # Geen callback gezet -- moet gewoon doordraaien
+
+    msg = OutboundMessage(content="test", source="test-adapter")
+    call_count = 0
+
+    async def mock_get_outbound(adapter_id):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return msg
+        raise asyncio.CancelledError()
+
+    bus.get_outbound = mock_get_outbound
+
+    # Mag niet crashen
+    await adapter.listen_outbound()

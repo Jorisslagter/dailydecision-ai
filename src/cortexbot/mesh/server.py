@@ -146,7 +146,7 @@ class MeshServer:
 
     def _build_ssl_context(self) -> ssl.SSLContext | None:
         """Bouw SSLContext als TLS geconfigureerd is. Ondersteunt mTLS via CA cert."""
-        if not self._tls_cert_path or not self._tls_key_path:
+        if not self._tls_cert_path or not self._tls_key_path or self._tls_cert_path == "." or self._tls_key_path == ".":
             return None
         try:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

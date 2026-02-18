@@ -63,6 +63,15 @@ class LLMClient:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._client: httpx.AsyncClient | None = None
+        self._claude_code: "ClaudeCodeClient | None" = None
+
+        # Initialiseer Claude Agent SDK client als enabled
+        if settings.claude_code_enabled:
+            from cortexbot.brain.claude_code import ClaudeCodeClient
+
+            self._claude_code = ClaudeCodeClient(
+                allowed_models=settings.claude_code_models,
+            )
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -84,13 +93,35 @@ class LLMClient:
         temperature: float = 0.7,
         max_tokens: int = 4096,
         on_token: Callable[[str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        caller: str | None = None,
     ) -> LLMResponse:
         """Chat completion met optionele streaming.
 
         Als on_token is meegegeven, wordt streaming gebruikt en wordt on_token
         aangeroepen voor elke tekst-chunk. Tool calls worden gebufferd en pas
         na afloop als geheel geretourneerd.
+
+        cancel_check: optionele callback die True retourneert als de stream
+        gestopt moet worden. Partial response wordt dan geretourneerd.
         """
+        # Claude Agent SDK facade: pure reasoning calls naar Anthropic modellen
+        if (
+            self._claude_code
+            and not tools
+            and on_token is None
+            and caller
+            and caller in self._settings.claude_code_callers
+            and self._claude_code.can_handle(model)
+        ):
+            try:
+                return await self._claude_code.chat(
+                    messages, model, temperature, max_tokens
+                )
+            except Exception as e:
+                logger.warning("Claude SDK fallback naar OpenRouter: {}", e)
+                # Fall through naar OpenRouter
+
         client = await self._get_client()
 
         payload: dict[str, Any] = {
@@ -107,7 +138,7 @@ class LLMClient:
         logger.debug("LLM request: model={}, messages={}, stream={}", model, len(messages), payload["stream"])
 
         if on_token is not None:
-            return await self._stream_chat(client, payload, on_token)
+            return await self._stream_chat(client, payload, on_token, cancel_check=cancel_check)
         else:
             return await self._batch_chat(client, payload)
 
@@ -161,13 +192,14 @@ class LLMClient:
         client: httpx.AsyncClient,
         payload: dict[str, Any],
         on_token: Callable[[str], None],
+        cancel_check: Callable[[], bool] | None = None,
     ) -> LLMResponse:
         """Streaming chat completion met read timeout en retry bij transient errors."""
         last_error: Exception | None = None
 
         for attempt in range(_MAX_RETRIES + 1):
             try:
-                return await self._do_stream_chat(client, payload, on_token)
+                return await self._do_stream_chat(client, payload, on_token, cancel_check=cancel_check)
             except (httpx.TransportError, asyncio.TimeoutError) as e:
                 last_error = e
                 if attempt < _MAX_RETRIES:
@@ -187,6 +219,7 @@ class LLMClient:
         client: httpx.AsyncClient,
         payload: dict[str, Any],
         on_token: Callable[[str], None],
+        cancel_check: Callable[[], bool] | None = None,
     ) -> LLMResponse:
         """Interne streaming implementatie met read timeout per chunk."""
         content_parts: list[str] = []
@@ -240,6 +273,11 @@ class LLMClient:
                 if text := delta.get("content"):
                     content_parts.append(text)
                     on_token(text)
+
+                # Cancel check: stop stream, return partial response
+                if cancel_check and cancel_check():
+                    logger.debug("Stream cancelled via cancel_check")
+                    break
 
                 # Tool calls bufferen (komen als deltas)
                 if tc_deltas := delta.get("tool_calls"):

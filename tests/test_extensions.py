@@ -11,7 +11,7 @@ import yaml
 
 from cortexbot.brain.hooks import HookPoint, HookRegistry, HookResult
 from cortexbot.extensions.context import ExtensionContext
-from cortexbot.extensions.registry import ExtensionRegistry
+from cortexbot.extensions.registry import ExtensionRegistry, StartupError
 from cortexbot.models.extensions import ExtensionManifest, ExtensionProvides, HookProvide
 from cortexbot.tools.registry import ToolRegistry
 
@@ -315,3 +315,64 @@ class TestExtensionRegistry:
         assert len(extensions) == 1
         assert extensions[0].id == "listed"
         assert extensions[0].version == "1.2.3"
+
+    async def test_startup_errors_captured(self, tmp_path: Path):
+        """Extensions die crashen bij setup() worden opgeslagen als startup_errors."""
+        ext_dir = self._create_extension_dir(tmp_path, "crasher", {
+            "id": "crasher",
+            "name": "Crasher",
+        })
+        # Extension die RuntimeError gooit in setup()
+        (ext_dir / "__init__.py").write_text(
+            "from cortexbot.extensions.base import Extension\n"
+            "class CrasherExtension(Extension):\n"
+            "    async def setup(self):\n"
+            "        raise RuntimeError('Env vars ontbreken')\n"
+        )
+
+        registry = ExtensionRegistry(
+            extensions_dir=tmp_path / "extensions",
+            hook_registry=HookRegistry(),
+            tool_registry=ToolRegistry(),
+        )
+
+        count = await registry.load_all()
+        assert count == 0
+        assert len(registry.startup_errors) == 1
+        assert registry.startup_errors[0].extension_id == "crasher"
+        assert "Env vars ontbreken" in registry.startup_errors[0].error
+
+    async def test_retry_failed_after_fix(self, tmp_path: Path):
+        """retry_failed() herlaadt een extensie nadat de fout is opgelost."""
+        ext_dir = self._create_extension_dir(tmp_path, "fixable", {
+            "id": "fixable",
+            "name": "Fixable",
+        })
+        # Eerste poging: gooit error
+        (ext_dir / "__init__.py").write_text(
+            "from cortexbot.extensions.base import Extension\n"
+            "class FixableExtension(Extension):\n"
+            "    async def setup(self):\n"
+            "        raise RuntimeError('Missing config')\n"
+        )
+
+        registry = ExtensionRegistry(
+            extensions_dir=tmp_path / "extensions",
+            hook_registry=HookRegistry(),
+            tool_registry=ToolRegistry(),
+        )
+        await registry.load_all()
+        assert len(registry.startup_errors) == 1
+
+        # "Fix" de extensie: vervang met werkende code
+        (ext_dir / "__init__.py").write_text(
+            "from cortexbot.extensions.base import Extension\n"
+            "class FixableExtension(Extension):\n"
+            "    async def setup(self):\n"
+            "        pass\n"
+        )
+
+        reloaded = await registry.retry_failed("fixable")
+        assert reloaded is True
+        assert len(registry.startup_errors) == 0
+        assert "fixable" in registry._manifests

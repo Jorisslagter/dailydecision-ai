@@ -15,6 +15,9 @@ from cortexbot.tools.base import Tool
 # Patronen die toegang tot .env / secrets proberen te krijgen.
 # Defense-in-depth: injection detectie (validation.py) blokkeert deze ook
 # in tool argumenten, maar een LLM kan zelf besluiten .env te lezen.
+# Patroon dat directe gog CLI aanroepen detecteert -- moet via gog_exec tool
+_GOG_DIRECT_PATTERN = re.compile(r"^\s*gog\s+", re.IGNORECASE)
+
 _ENV_ACCESS_PATTERNS = [
     re.compile(r"\bcat\s+.*\.env\b", re.IGNORECASE),
     re.compile(r"\bless\s+.*\.env\b", re.IGNORECASE),
@@ -94,6 +97,15 @@ class ShellExec(Tool):
         if _is_env_access(command):
             logger.warning("Shell .env access geblokkeerd: {}", command[:120])
             return "GEBLOKKEERD: Toegang tot .env bestanden en environment secrets is niet toegestaan."
+
+        # Redirect gog CLI naar gog_exec tool (voor aliassen, auth checks, security)
+        if _GOG_DIRECT_PATTERN.search(command):
+            logger.info("Shell gog commando omgeleid naar gog_exec: {}", command[:80])
+            return (
+                "GEBLOKKEERD: Gebruik de gog_exec tool in plaats van shell_exec voor gog commando's. "
+                "Voorbeeld: gog_exec(service=cal, command=\"events list --account x\"). "
+                "LET OP: calendar heet 'cal', niet 'calendar'."
+            )
 
         executor = self._select_executor()
 

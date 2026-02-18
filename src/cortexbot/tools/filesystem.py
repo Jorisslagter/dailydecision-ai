@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import json
 import shutil
@@ -17,6 +18,52 @@ from cortexbot.tools.base import Tool
 
 # Maximale grootte voor JSON-parsing poging (1MB)
 _MAX_JSON_PARSE_SIZE = 1_000_000
+
+
+async def _run_ruff_lint(path: str, workspace: Path) -> str:
+    """Draai ruff linter op een bestand en fixeer automatisch waar mogelijk."""
+    try:
+        # Vind de ruff executable
+        venv_ruff = workspace / ".venv" / "bin" / "ruff"
+        if venv_ruff.exists():
+            ruff_bin = str(venv_ruff)
+        else:
+            ruff_bin = "ruff"  # Fallback naar system ruff
+        
+        # Eerst: check voor fouten
+        result = await asyncio.create_subprocess_exec(
+            ruff_bin, "check", path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await result.communicate()
+        
+        output = stdout.decode() if stdout else ""
+        if stderr:
+            output += "\n" + stderr.decode()
+        
+        if result.returncode == 0:
+            return ""  # Geen fouten
+        
+        # Probeer te fixen met --fix
+        fix_result = await asyncio.create_subprocess_exec(
+            ruff_bin, "check", path, "--fix",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        fix_stdout, fix_stderr = await fix_result.communicate()
+        
+        fix_output = fix_stdout.decode() if fix_stdout else ""
+        if fix_stderr:
+            fix_output += "\n" + fix_stderr.decode()
+        
+        if fix_output.strip():
+            logger.info(f"Ruff auto-fix applied for {path}: {fix_output.strip()[:200]}")
+        
+        # Retourneer resterende fouten na fix
+        return output.strip()
+    except Exception as e:
+        return f"Lint fout: {e}"
 
 
 def _extract_code_from_json(content: str) -> str | None:
@@ -102,8 +149,9 @@ class ReadFile(Tool):
     )
     required_permission = PermissionLevel.READ
 
-    def __init__(self, workspace: Path) -> None:
+    def __init__(self, workspace: Path, protected_patterns: list[str] | None = None) -> None:
         self.workspace = workspace
+        self.protected_patterns = protected_patterns or []
 
     async def execute(self, path: str = "", offset: int = 0, limit: int = 0, **kwargs: Any) -> str:
         if not path:
@@ -120,9 +168,9 @@ class ReadFile(Tool):
         if not target.is_file():
             return f"Error: '{path}' is geen bestand"
 
-        # .env mag niet gelezen worden (bevat secrets)
-        if target.name == ".env":
-            return "Error: .env is beschermd (bevat secrets)"
+        # Beschermd bestand check (secrets, databases, identity)
+        if _is_protected(target, self.workspace, self.protected_patterns):
+            return f"Error: '{path}' is beschermd en kan niet gelezen worden"
 
         # Validatie: offset en limit moeten niet-negatief zijn
         offset = max(0, int(offset))
@@ -253,7 +301,22 @@ class WriteFile(Tool):
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
-            return f"Bestand geschreven: {path} ({len(content)} tekens)"
+            
+            # Auto-lint voor Python bestanden
+            lint_output = ""
+            if target.suffix == ".py":
+                lint_output = await _run_ruff_lint(str(target), self.workspace)
+                if lint_output:
+                    logger.warning(f"Lint warnings for {path}: {lint_output[:200]}")
+            
+            result_msg = f"Bestand geschreven: {path} ({len(content)} tekens)"
+            if lint_output:
+                result_msg += f"\n\n⚠️ **Lint warnings:**\n```\n{lint_output[:500]}"
+                if len(lint_output) > 500:
+                    result_msg += "\n... (meer)"
+                result_msg += "```"
+            
+            return result_msg
         except OSError as e:
             return f"Error bij schrijven: {e}"
 
@@ -348,6 +411,13 @@ class EditFile(Tool):
         except OSError as e:
             return f"Error bij schrijven: {e}"
 
+        # Auto-lint voor Python bestanden
+        lint_output = ""
+        if target.suffix == ".py":
+            lint_output = await _run_ruff_lint(str(target), self.workspace)
+            if lint_output:
+                logger.warning(f"Lint warnings for {path}: {lint_output[:200]}")
+
         # Verwijder backup na succesvolle schrijfactie
         try:
             bak_path.unlink(missing_ok=True)
@@ -355,7 +425,14 @@ class EditFile(Tool):
             pass
 
         replacements = count if replace_all else 1
-        return f"Bestand bewerkt: {path} ({replacements} vervanging{'en' if replacements > 1 else ''})"
+        result_msg = f"Bestand bewerkt: {path} ({replacements} vervanging{'en' if replacements > 1 else ''})"
+        if lint_output:
+            result_msg += f"\n\n⚠️ **Lint warnings:**\n```\n{lint_output[:500]}"
+            if len(lint_output) > 500:
+                result_msg += "\n... (meer)"
+            result_msg += "```"
+        
+        return result_msg
 
     def parameters_schema(self) -> dict[str, Any]:
         return {

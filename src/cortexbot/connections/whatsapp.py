@@ -8,7 +8,9 @@ import base64
 import json
 import os
 import secrets
+import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -40,6 +42,17 @@ _RECONNECT_MAX_DELAY = 60  # Max reconnect delay in seconden
 _HEARTBEAT_TIMEOUT = 90  # Seconden zonder heartbeat = dode verbinding
 
 
+@dataclass
+class _SendItem:
+    """Item in de send queue."""
+
+    req_id: str
+    jid: str
+    text: str
+    attachment: Attachment | None
+    quoted_msg_id: str = ""
+
+
 class WhatsAppAdapter(ConnectionAdapter):
     """WhatsApp adapter die via een Baileys Node.js bridge verbindt.
 
@@ -62,6 +75,7 @@ class WhatsAppAdapter(ConnectionAdapter):
         self._settings = config.settings or {}
         self._bridge_port: int = self._settings.get("bridge_port", 7100)
         self._bridge_dir: str = self._settings.get("bridge_dir", "bridges/whatsapp-baileys")
+        self._auth_dir: str | None = self._settings.get("auth_dir")
         self._auth_token: str = secrets.token_urlsafe(32)
 
         # Filter lists
@@ -80,11 +94,13 @@ class WhatsAppAdapter(ConnectionAdapter):
         self._reconnect_delay = 1.0
         self._running = False
         self._stop_event = asyncio.Event()
-        self._send_queue: asyncio.Queue[tuple[str, str, str, Attachment | None]] = asyncio.Queue()
+        self._send_queue: asyncio.Queue[_SendItem] = asyncio.Queue()
         self._send_worker_task: asyncio.Task[None] | None = None
         self._typing_jids: set[str] = set()
         self._last_heartbeat: float = 0.0
         self._heartbeat_monitor_task: asyncio.Task[None] | None = None
+        self._last_qr_render: float = 0.0
+        self._qr_count: int = 0
 
         # Agent profile resolver
         self.agent_resolver: Callable[[str], AgentProfile | None] | None = None
@@ -190,8 +206,19 @@ class WhatsAppAdapter(ConnectionAdapter):
             logger.error("Bridge directory niet gevonden: {}", bridge_path)
             return
 
-        auth_dir = bridge_path / "auth"
-        auth_dir.mkdir(exist_ok=True)
+        if self._auth_dir:
+            auth_dir = Path(self._auth_dir).resolve()
+            # Beveilig tegen directory traversal: auth_dir moet onder project root blijven
+            project_root = Path.cwd().resolve()
+            if not str(auth_dir).startswith(str(project_root)):
+                logger.error(
+                    "[{}] auth_dir '{}' valt buiten project root '{}', fallback naar default",
+                    self.adapter_id, auth_dir, project_root,
+                )
+                auth_dir = bridge_path / "auth"
+        else:
+            auth_dir = bridge_path / "auth"
+        auth_dir.mkdir(parents=True, exist_ok=True)
 
         cmd = [
             "npx", "tsx", "src/index.ts",
@@ -231,7 +258,7 @@ class WhatsAppAdapter(ConnectionAdapter):
                     break
                 text = line_bytes.decode("utf-8", errors="replace").rstrip()
                 if text:
-                    logger.info("[WhatsApp-Bridge] {}", text)
+                    logger.info("[{}/bridge] {}", self.adapter_id, text)
         except asyncio.CancelledError:
             pass
         except Exception:
@@ -343,25 +370,36 @@ class WhatsAppAdapter(ConnectionAdapter):
         if event_type == "ready":
             phone = event.get("data", {}).get("phone", "?")
             self._ready_phone = phone
-            logger.info("WhatsApp bridge ready, phone: {}", phone)
-            print(f"\n  WhatsApp verbonden als +{phone}\n")
+            logger.info("[{}] Bridge ready, phone: {}", self.adapter_id, phone)
+            print(f"\n  [{self.adapter_id}] WhatsApp verbonden als +{phone}\n")
             self._ready.set()
 
         elif event_type == "connection":
             data = event.get("data", {})
             status = data.get("status")
             if status == "open":
-                logger.info("WhatsApp verbonden")
+                logger.info("[{}] WhatsApp verbonden", self.adapter_id)
             elif status == "close":
-                logger.warning("WhatsApp verbinding gesloten")
+                logger.warning("[{}] WhatsApp verbinding gesloten", self.adapter_id)
             elif status == "logged_out":
-                logger.error("WhatsApp uitgelogd - verwijder auth/ en scan QR opnieuw")
-                print("\n  WhatsApp uitgelogd. Verwijder bridges/whatsapp-baileys/auth/ en herstart.\n")
+                logger.error("[{}] WhatsApp uitgelogd - verwijder auth dir en scan QR opnieuw", self.adapter_id)
+                print(f"\n  [{self.adapter_id}] WhatsApp uitgelogd. Verwijder auth dir en herstart.\n")
             elif status == "connecting":
                 qr = data.get("qr")
                 if qr:
-                    logger.info("WhatsApp QR code beschikbaar")
-                    self._render_qr(qr)
+                    self._qr_count += 1
+                    now = time.monotonic()
+                    # Eerste QR altijd tonen, daarna max elke 60s
+                    if self._qr_count == 1 or (now - self._last_qr_render) >= 60:
+                        self._last_qr_render = now
+                        logger.info("[{}] WhatsApp QR code #{} beschikbaar", self.adapter_id, self._qr_count)
+                        self._render_qr(qr, self.adapter_id)
+                    else:
+                        logger.debug(
+                            "[{}] QR #{} overgeslagen (cooldown, volgende over {:.0f}s)",
+                            self.adapter_id, self._qr_count,
+                            60 - (now - self._last_qr_render),
+                        )
 
         elif event_type == "message":
             data = event.get("data", {})
@@ -611,10 +649,12 @@ class WhatsAppAdapter(ConnectionAdapter):
             session_id=phone,
             source=self.adapter_id,
             reply_to=jid,
+            source_message_id=msg_id,
             agent_profile=resolved_profile,
         )
 
         # Context metadata
+        quoted_text = data.get("quotedText", "")
         inbound.task.context = {
             "whatsapp_jid": jid,
             "whatsapp_phone": phone,
@@ -622,6 +662,10 @@ class WhatsAppAdapter(ConnectionAdapter):
             "whatsapp_message_id": msg_id,
             "whatsapp_is_group": is_group,
         }
+        if not self.config.permissions.write:
+            inbound.task.context["connection_read_only"] = True
+        if quoted_text:
+            inbound.task.context["quoted_text"] = quoted_text
         if group_jid:
             inbound.task.context["whatsapp_group_jid"] = group_jid
 
@@ -652,12 +696,15 @@ class WhatsAppAdapter(ConnectionAdapter):
                 except Exception as e:
                     logger.warning("Auto-create contact mislukt voor {}: {}", phone, e)
 
-            inbound.task.context["unknown_user"] = {
-                "platform_id": phone,
-                "platform": "whatsapp",
-                "display_name": display_name,
-                "username": phone,
-            }
+            # Alleen unknown_user zetten als de connectie write-rechten heeft,
+            # zodat de onboarding flow niet triggert op read-only connecties
+            if self.config.permissions.write:
+                inbound.task.context["unknown_user"] = {
+                    "platform_id": phone,
+                    "platform": "whatsapp",
+                    "display_name": display_name,
+                    "username": phone,
+                }
 
         # Rate limit check VOOR processing
         if self.rate_limiter:
@@ -670,10 +717,11 @@ class WhatsAppAdapter(ConnectionAdapter):
                 )
                 return
 
-        # Typing indicator + mark as read
-        await self._send_presence(jid, "composing")
-        self._typing_jids.add(jid)
+        # Mark as read (altijd), typing indicator alleen als we kunnen antwoorden
         await self._mark_read(jid, msg_id)
+        if self.config.permissions.write:
+            await self._send_presence(jid, "composing")
+            self._typing_jids.add(jid)
 
         # Publish naar bus
         await self._bus.publish_inbound(inbound)
@@ -737,6 +785,10 @@ class WhatsAppAdapter(ConnectionAdapter):
         - Image/video: tekst als caption (max 1024 chars), rest als apart bericht
         - Audio/document/sticker: media apart, tekst als apart bericht
         """
+        if not self.config.permissions.write:
+            logger.debug("[{}] Write disabled, bericht overgeslagen", self.adapter_id)
+            return
+
         if not message.reply_to:
             logger.warning("Geen reply_to in outbound message voor {}", self.adapter_id)
             return
@@ -773,60 +825,70 @@ class WhatsAppAdapter(ConnectionAdapter):
             else:
                 attachment.data = att_data  # Zorg dat data beschikbaar is
 
+        # Quoted message ID: alleen eerste item in queue krijgt deze
+        quoted = message.source_message_id
+        first_sent = False
+
+        def _make_item(text: str, att: Attachment | None) -> _SendItem:
+            nonlocal quoted, first_sent
+            q = quoted if not first_sent else ""
+            first_sent = True
+            return _SendItem(
+                req_id=secrets.token_hex(8),
+                jid=jid,
+                text=text,
+                attachment=att,
+                quoted_msg_id=q,
+            )
+
         if attachment:
             media_type = self._map_media_type(attachment.content_type)
 
             if media_type in ("image", "video"):
                 # Caption-capable types: tekst als caption (max 1024)
                 if content and len(content) <= _WHATSAPP_CAPTION_MAX:
-                    # Stel caption in via metadata, stuur media met caption
                     attachment.metadata["caption"] = content
-                    req_id = secrets.token_hex(8)
-                    await self._send_queue.put((req_id, jid, "", attachment))
+                    await self._send_queue.put(_make_item("", attachment))
                 elif content:
-                    # Tekst te lang voor caption: media apart, tekst als berichten
-                    req_id = secrets.token_hex(8)
-                    await self._send_queue.put((req_id, jid, "", attachment))
+                    await self._send_queue.put(_make_item("", attachment))
                     for chunk in self._chunk_message(content):
-                        req_id = secrets.token_hex(8)
-                        await self._send_queue.put((req_id, jid, chunk, None))
+                        await self._send_queue.put(_make_item(chunk, None))
                 else:
-                    # Geen tekst, alleen media
-                    req_id = secrets.token_hex(8)
-                    await self._send_queue.put((req_id, jid, "", attachment))
+                    await self._send_queue.put(_make_item("", attachment))
             else:
-                # Audio/document/sticker: geen caption support, alles apart
-                req_id = secrets.token_hex(8)
-                await self._send_queue.put((req_id, jid, "", attachment))
+                await self._send_queue.put(_make_item("", attachment))
                 if content:
                     for chunk in self._chunk_message(content):
-                        req_id = secrets.token_hex(8)
-                        await self._send_queue.put((req_id, jid, chunk, None))
+                        await self._send_queue.put(_make_item(chunk, None))
         else:
-            # Geen attachment, alleen tekst
             chunks = self._chunk_message(content)
             for chunk in chunks:
-                req_id = secrets.token_hex(8)
-                await self._send_queue.put((req_id, jid, chunk, None))
+                await self._send_queue.put(_make_item(chunk, None))
 
     async def _send_worker(self) -> None:
         """Sequentiele worker voor uitgaande berichten (garandeert volgorde)."""
         while self._running:
             try:
-                req_id, jid, text, attachment = await self._send_queue.get()
+                item = await self._send_queue.get()
 
                 # Register ACK future
                 loop = asyncio.get_event_loop()
                 fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-                self._pending_acks[req_id] = fut
+                self._pending_acks[item.req_id] = fut
 
                 # Bouw command
                 cmd: dict[str, Any] = {
                     "type": "send",
-                    "id": req_id,
-                    "jid": jid,
+                    "id": item.req_id,
+                    "jid": item.jid,
                 }
 
+                # Quoted message voor reply-to
+                if item.quoted_msg_id:
+                    cmd["quoted"] = item.quoted_msg_id
+
+                attachment = item.attachment
+                text = item.text
                 if attachment and attachment.data:
                     media_type = self._map_media_type(attachment.content_type)
                     media_payload: dict[str, Any] = {
@@ -857,12 +919,12 @@ class WhatsAppAdapter(ConnectionAdapter):
                     if not ack.get("success"):
                         logger.error(
                             "Send failed voor {}: {}",
-                            jid,
+                            item.jid,
                             ack.get("error", "unknown"),
                         )
                 except asyncio.TimeoutError:
-                    logger.warning("Send ACK timeout voor {} (req {})", jid, req_id)
-                    self._pending_acks.pop(req_id, None)
+                    logger.warning("Send ACK timeout voor {} (req {})", item.jid, item.req_id)
+                    self._pending_acks.pop(item.req_id, None)
 
             except asyncio.CancelledError:
                 return
@@ -890,17 +952,16 @@ class WhatsAppAdapter(ConnectionAdapter):
             pass
 
     @staticmethod
-    def _render_qr(qr_data: str) -> None:
+    def _render_qr(qr_data: str, adapter_id: str = "whatsapp") -> None:
         """Render QR code naar de terminal via segno (pure Python, geen extra dep)."""
         try:
             import segno
             qr = segno.make(qr_data)
-            print("\n  Scan deze QR code met WhatsApp op je telefoon:\n")
+            print(f"\n  [{adapter_id}] Scan deze QR code met WhatsApp op je telefoon:\n")
             qr.terminal(compact=True)
             print()
         except ImportError:
-            # Fallback: toon de QR string zodat de gebruiker weet dat er iets moet gebeuren
-            print("\n  WhatsApp QR code ontvangen.")
+            print(f"\n  [{adapter_id}] WhatsApp QR code ontvangen.")
             print("  Installeer 'segno' voor terminal QR rendering: uv add segno")
             print(f"  QR data: {qr_data[:80]}...\n")
 

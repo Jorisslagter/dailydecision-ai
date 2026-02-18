@@ -267,8 +267,18 @@ class GlobFind(Tool):
     )
     required_permission = PermissionLevel.READ
 
-    def __init__(self, workspace: Path) -> None:
+    def __init__(self, workspace: Path, protected_patterns: list[str] | None = None) -> None:
         self.workspace = workspace
+        self.protected_patterns = protected_patterns or []
+
+    def _is_protected_result(self, filepath: Path) -> bool:
+        """Check of een zoekresultaat beschermd is en gefilterd moet worden."""
+        try:
+            rel = filepath.resolve().relative_to(self.workspace.resolve())
+        except ValueError:
+            return True
+        rel_str = str(rel)
+        return any(rel_str == p or rel_str.startswith(p + "/") for p in self.protected_patterns)
 
     async def execute(
         self,
@@ -300,6 +310,9 @@ class GlobFind(Tool):
                 continue
 
             if filepath.is_file():
+                # Filter beschermde bestanden uit resultaten
+                if self._is_protected_result(filepath):
+                    continue
                 try:
                     mtime = filepath.stat().st_mtime
                 except OSError:

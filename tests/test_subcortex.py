@@ -397,6 +397,187 @@ async def test_check_shell_command_unit():
     assert "^pytest" not in msg
 
 
+# --- Engineer rol tests ---
+
+
+async def test_engineer_role_config():
+    """Engineer rol heeft correcte config waarden."""
+    config = ROLE_CONFIG["engineer"]
+    assert config["timeout"] == 300
+    assert config["max_tokens"] == 150_000
+    assert config["max_iterations"] == 30
+    assert "blocked_commands" in config
+    assert "allowed_commands" not in config
+
+
+async def test_engineer_allowed_general_commands():
+    """Engineer mag algemene commando's draaien (blacklist modus)."""
+    allowed_cmds = [
+        "pytest tests/",
+        "ruff check src/",
+        "uv pip install pytest",
+        "cat src/cortexbot/brain/amygdala.py",
+        "ls -la",
+        "grep -r TODO src/",
+    ]
+    for cmd in allowed_cmds:
+        assert SubCortex._check_shell_command(cmd, "engineer") is None, f"Should allow: {cmd}"
+
+
+async def test_engineer_blocked_destructive_commands():
+    """Engineer wordt geblokkeerd voor destructieve commando's."""
+    blocked_cmds = [
+        "rm -rf /tmp/test",
+        "sudo apt install foo",
+        "su root",
+        "kill -9 1234",
+        "dd if=/dev/zero of=/dev/sda",
+        "mkfs.ext4 /dev/sda1",
+        "chmod 777 /etc/passwd",
+        "chown root:root /tmp/test",
+    ]
+    for cmd in blocked_cmds:
+        assert SubCortex._check_shell_command(cmd, "engineer") is not None, f"Should block: {cmd}"
+
+
+async def test_engineer_blocked_shell_operators():
+    """Engineer kan blacklist niet omzeilen met shell operators."""
+    chained_cmds = [
+        "ls && rm -rf /",
+        "echo test; sudo rm /etc/passwd",
+        "cat file | sudo bash",
+    ]
+    for cmd in chained_cmds:
+        result = SubCortex._check_shell_command(cmd, "engineer")
+        assert result is not None, f"Should block chained: {cmd}"
+
+
+async def test_engineer_tools_exclude_spawn():
+    """Engineer heeft geen toegang tot spawn en manage_agents tools."""
+    tools = {
+        "read_file": DummyTool(),
+        "write_file": DummyTool(),
+        "shell_exec": ShellTool(),
+        "spawn_agent": DummyTool(),
+        "manage_agents": DummyTool(),
+    }
+    subcortex, _, _ = _make_subcortex(tools=tools)
+    engineer_tools = subcortex._get_tools_for_role("engineer")
+
+    assert "read_file" in engineer_tools
+    assert "write_file" in engineer_tools
+    assert "shell_exec" in engineer_tools
+    assert "spawn_agent" not in engineer_tools
+    assert "manage_agents" not in engineer_tools
+
+
+async def test_engineer_system_prompt():
+    """Engineer heeft een eigen system prompt."""
+    subcortex, mock_llm, _ = _make_subcortex()
+    await subcortex.run("bouw een feature", role="engineer")
+
+    call_args = mock_llm.chat.call_args
+    messages = call_args[0][0]
+    system_msg = messages[0]["content"]
+    assert "engineer" in system_msg.lower()
+    assert "self-improvement" in system_msg.lower() or "FEATURE_BUILT" in system_msg
+
+
+async def test_engineer_shell_exec_integration():
+    """Engineer kan shell commando's uitvoeren via de agent loop."""
+    responses = [
+        _make_llm_response_with_tool("shell_exec", {"command": "pytest tests/ -v"}),
+        _make_llm_response("tests geslaagd"),
+    ]
+    subcortex, _ = _make_subcortex_with_shell(llm_responses=responses)
+    result = await subcortex.run("draai tests", role="engineer")
+
+    assert result.success
+    assert result.response == "tests geslaagd"
+
+
+async def test_engineer_blocks_rm_rf_in_integration():
+    """Engineer blokkeert rm -rf via de agent loop."""
+    responses = [
+        _make_llm_response_with_tool("shell_exec", {"command": "rm -rf /tmp/test"}),
+        _make_llm_response("ok"),
+    ]
+    subcortex, _ = _make_subcortex_with_shell(llm_responses=responses)
+    result = await subcortex.run("ruim op", role="engineer")
+
+    # Commando geblokkeerd, maar loop gaat door
+    assert result.success
+
+
+async def test_engineer_valid_role_in_spawn():
+    """Engineer is een geldige rol voor SpawnAgent."""
+    from cortexbot.tools.spawn import VALID_ROLES
+    assert "engineer" in VALID_ROLES
+
+
+# --- Amygdala path matching tests ---
+
+
+async def test_amygdala_venv_bin_not_blocked():
+    """Amygdala blokkeert .venv/bin/ruff NIET (false positive fix)."""
+    from cortexbot.brain.amygdala import Amygdala
+    amygdala = Amygdala()
+
+    tc = ToolCall(name="shell_exec", arguments={"command": ".venv/bin/ruff check src/"}, id="t1")
+    risk = amygdala.evaluate_tool_call(tc)
+    assert not risk.blocked, f"Should not block .venv/bin/ruff: {risk.reasons}"
+
+
+async def test_amygdala_real_bin_path_blocked():
+    """Amygdala blokkeert echte /bin/bash."""
+    from cortexbot.brain.amygdala import Amygdala
+    amygdala = Amygdala()
+
+    tc = ToolCall(name="shell_exec", arguments={"command": "/bin/bash -c 'echo test'"}, id="t1")
+    risk = amygdala.evaluate_tool_call(tc)
+    assert risk.blocked, "Should block /bin/bash"
+
+
+async def test_amygdala_system_path_as_argument_blocked():
+    """Amygdala blokkeert systeem-paden als argument (bijv. ruff check /usr/lib)."""
+    from cortexbot.brain.amygdala import Amygdala
+    amygdala = Amygdala()
+
+    tc = ToolCall(name="shell_exec", arguments={"command": "ruff check /usr/lib"}, id="t1")
+    risk = amygdala.evaluate_tool_call(tc)
+    assert risk.blocked, "Should block /usr/lib as argument"
+
+
+async def test_amygdala_safe_path_exceptions_still_work():
+    """Amygdala laat /dev/null nog steeds door."""
+    from cortexbot.brain.amygdala import Amygdala
+    amygdala = Amygdala()
+
+    tc = ToolCall(name="shell_exec", arguments={"command": "echo test > /dev/null"}, id="t1")
+    risk = amygdala.evaluate_tool_call(tc)
+    assert not risk.blocked, f"Should not block /dev/null: {risk.reasons}"
+
+
+async def test_amygdala_write_file_venv_not_blocked():
+    """Amygdala blokkeert schrijven naar .venv pad NIET."""
+    from cortexbot.brain.amygdala import Amygdala
+    amygdala = Amygdala()
+
+    tc = ToolCall(name="write_file", arguments={"path": ".venv/bin/activate"}, id="t1")
+    risk = amygdala.evaluate_tool_call(tc)
+    assert not risk.blocked, f"Should not block .venv/bin/activate: {risk.reasons}"
+
+
+async def test_amygdala_write_file_etc_blocked():
+    """Amygdala blokkeert schrijven naar /etc."""
+    from cortexbot.brain.amygdala import Amygdala
+    amygdala = Amygdala()
+
+    tc = ToolCall(name="write_file", arguments={"path": "/etc/passwd"}, id="t1")
+    risk = amygdala.evaluate_tool_call(tc)
+    assert risk.blocked, "Should block /etc/passwd"
+
+
 # --- SpawnAgent tool tests ---
 
 
@@ -576,20 +757,6 @@ async def test_cortex_spawn_tools_not_injected_without_permission(
 
 async def test_cortex_spawn_agent_tool_call(httpx_mock, settings: Settings, db: Database):
     """Cortex kan spawn_agent tool call uitvoeren via de agent loop."""
-    # Reusable fallback voor alle API calls (embedding, insight, etc.)
-    httpx_mock.add_response(
-        json={
-            "choices": [{
-                "message": {"content": "", "role": "assistant"},
-                "finish_reason": "stop",
-            }],
-            "usage": {"total_tokens": 5},
-            "model": "test-model",
-            "data": [{"embedding": [0.1] * 256}],
-        },
-        is_reusable=True,
-    )
-
     # Response 1: LLM vraagt om spawn_agent
     httpx_mock.add_response(url="https://openrouter.ai/api/v1/chat/completions", json={
         "choices": [{
@@ -630,6 +797,22 @@ async def test_cortex_spawn_agent_tool_call(httpx_mock, settings: Settings, db: 
         "usage": {"total_tokens": 20},
         "model": "test-model",
     })
+
+    # Reusable fallback voor overige API calls (knowledge extractor, cerebellum, etc.)
+    # MOET na de geordende responses staan, anders vangt deze alles als eerste op.
+    httpx_mock.add_response(
+        json={
+            "choices": [{
+                "message": {"content": "", "role": "assistant"},
+                "finish_reason": "stop",
+            }],
+            "usage": {"total_tokens": 5},
+            "model": "test-model",
+            "data": [{"embedding": [0.1] * 256}],
+        },
+        is_reusable=True,
+        is_optional=True,
+    )
 
     llm = LLMClient(settings)
     bus = MessageBus()

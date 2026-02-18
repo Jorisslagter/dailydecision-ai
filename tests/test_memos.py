@@ -11,11 +11,31 @@ import pytest
 
 from cortexbot.bus.queue import MessageBus
 from cortexbot.models.agents import AgentProfile, TrustLevel
+from cortexbot.models.context import ExecutionContext, set_current_context
 from cortexbot.models.types import PermissionLevel
 from cortexbot.store.database import Database
 from cortexbot.tools.contacts import VerifyContact, _hash_dob
 from cortexbot.tools.memos import ManageMemos, _parse_snooze_duration
 from cortexbot.tools.messaging import RelayToOwner, SaveMemo
+
+
+def _set_ctx(
+    source: str = "",
+    reply_to: str = "",
+    session_id: str = "test-sess",
+    contact: dict | None = None,
+    unknown_user: dict | None = None,
+    attachments: list | None = None,
+) -> None:
+    """Helper: zet een ExecutionContext voor tests."""
+    set_current_context(ExecutionContext(
+        session_id=session_id,
+        source=source,
+        reply_to=reply_to,
+        contact=contact,
+        unknown_user=unknown_user,
+        attachments=attachments or [],
+    ))
 
 
 # --- Fixtures ---
@@ -65,12 +85,13 @@ def guest_profile() -> AgentProfile:
 @pytest.fixture
 def save_memo(bus: MessageBus, db: Database, config_path: Path) -> SaveMemo:
     tool = SaveMemo(bus, db, str(config_path))
-    tool.active_source = "whatsapp"
-    tool._active_contact = {
-        "id": "c1", "platform_id": "31612345678", "platform": "whatsapp",
-        "name": "Jan de Vries",
-    }
-    tool._active_unknown_user = None
+    _set_ctx(
+        source="whatsapp",
+        contact={
+            "id": "c1", "platform_id": "31612345678", "platform": "whatsapp",
+            "name": "Jan de Vries",
+        },
+    )
     return tool
 
 
@@ -125,12 +146,13 @@ async def test_save_memo_missing_body(save_memo: SaveMemo):
 
 async def test_save_memo_unknown_user(bus: MessageBus, db: Database, config_path: Path):
     tool = SaveMemo(bus, db, str(config_path))
-    tool.active_source = "whatsapp"
-    tool._active_contact = None
-    tool._active_unknown_user = {
-        "platform_id": "31699999999", "platform": "whatsapp",
-        "display_name": "Onbekend +316",
-    }
+    _set_ctx(
+        source="whatsapp",
+        unknown_user={
+            "platform_id": "31699999999", "platform": "whatsapp",
+            "display_name": "Onbekend +316",
+        },
+    )
     result = await tool.execute(subject="Test", body="Test body")
     assert "doorgegeven" in result
     memos = await db.query("memos")
@@ -169,10 +191,12 @@ async def test_relay_sends_direct_message(bus: MessageBus, db: Database, config_
         name="guest", trust_level=TrustLevel.EXTERNAL,
         permission_level=PermissionLevel.READ,
     )
-    relay.active_source = "whatsapp"
-    relay.active_reply_to = "316xxx@s.whatsapp.net"
-    relay._active_session_id = "test-session-123"
-    relay._active_unknown_user = {"display_name": "Joris", "platform": "whatsapp"}
+    _set_ctx(
+        source="whatsapp",
+        reply_to="316xxx@s.whatsapp.net",
+        session_id="test-session-123",
+        unknown_user={"display_name": "Joris", "platform": "whatsapp"},
+    )
     result = await relay.execute(message="Hoi, ik wil een afspraak maken")
     assert "doorgegeven" in result
 
@@ -206,6 +230,7 @@ async def test_relay_without_save_memo(bus: MessageBus, config_path: Path):
         name="guest", trust_level=TrustLevel.EXTERNAL,
         permission_level=PermissionLevel.READ,
     )
+    _set_ctx(source="unknown")
     bus.register_adapter("discord-main")
     result = await relay.execute(message="Fallback test")
     assert "doorgegeven" in result
@@ -227,10 +252,12 @@ async def test_relay_includes_session_preview(bus: MessageBus, db: Database, con
 
     relay = RelayToOwner(bus, str(config_path))
     relay.set_session_manager(sm)
-    relay.active_source = "whatsapp"
-    relay.active_reply_to = "316xxx@s.whatsapp.net"
-    relay._active_session_id = source_session
-    relay._active_contact = {"name": "Joris", "platform": "whatsapp"}
+    _set_ctx(
+        source="whatsapp",
+        reply_to="316xxx@s.whatsapp.net",
+        session_id=source_session,
+        contact={"name": "Joris", "platform": "whatsapp"},
+    )
 
     result = await relay.execute(message="Hoe laat is hij thuis?")
     assert "doorgegeven" in result
@@ -265,10 +292,12 @@ async def test_relay_without_session_context(bus: MessageBus, db: Database, conf
 
     relay = RelayToOwner(bus, str(config_path))
     relay.set_session_manager(sm)
-    relay.active_source = "whatsapp"
-    relay.active_reply_to = "316xxx@s.whatsapp.net"
-    relay._active_session_id = ""  # Geen sessie
-    relay._active_unknown_user = {"display_name": "Onbekend", "platform": "whatsapp"}
+    _set_ctx(
+        source="whatsapp",
+        reply_to="316xxx@s.whatsapp.net",
+        session_id="",
+        unknown_user={"display_name": "Onbekend", "platform": "whatsapp"},
+    )
 
     result = await relay.execute(message="Test zonder context")
     assert "doorgegeven" in result
@@ -293,10 +322,12 @@ async def test_relay_missing_reply_to(bus: MessageBus, db: Database, config_path
 
     relay = RelayToOwner(bus, str(config_path))
     relay.set_session_manager(sm)
-    relay.active_source = "whatsapp"
-    relay.active_reply_to = ""  # Geen reply_to
-    relay._active_session_id = ""
-    relay._active_unknown_user = {"display_name": "Systeem", "platform": "whatsapp"}
+    _set_ctx(
+        source="whatsapp",
+        reply_to="",
+        session_id="",
+        unknown_user={"display_name": "Systeem", "platform": "whatsapp"},
+    )
 
     result = await relay.execute(message="Systeem notificatie")
     assert "doorgegeven" in result

@@ -1,0 +1,152 @@
+id: invoice-processor
+name: Invoice Processor
+description: Verwerkt facturen - extractie, Moneybird upload, betalingsherinneringen
+
+trigger:
+  conditions:
+    - type: context
+      field: invoice_detected
+      operator: exists
+  singleton: false
+
+settings:
+  priority: 3
+  min_trust_level: owner
+  timeout_minutes: 15
+  max_steps: 20
+  persist: true
+
+variables:
+  invoice_path:
+    type: string
+    default: ""
+  invoice_number:
+    type: string
+    default: ""
+  invoice_amount:
+    type: string
+    default: ""
+  invoice_due_date:
+    type: string
+    default: ""
+  invoice_iban:
+    type: string
+    default: ""
+  invoice_reference:
+    type: string
+    default: ""
+  qr_code_generated:
+    type: boolean
+    default: false
+  moneybird_uploaded:
+    type: boolean
+    default: false
+
+steps:
+  - id: extract
+    prompt_injection: |
+      Extraheer gegevens uit de factuur PDF. Gebruik de pdf tool om de inhoud te lezen.
+      
+      Zoek naar:
+      - Factuurnummer
+      - Totaalbedrag (inclusief BTW)
+      - Vervaldatum / betaaldatum
+      - IBAN rekeningnummer
+      - Betalingskenmerk / referentie
+      - Naam crediteur
+      
+      Vul de variabelen in met de gevonden waarden.
+    transitions:
+      - when:
+          type: variable_set
+          field: invoice_amount
+          operator: exists
+        goto: upload_moneybird
+      - when:
+          type: turns_in_step
+          value: 3
+        goto: upload_moneybird
+
+  - id: upload_moneybird
+    prompt_injection: |
+      Upload de factuur naar Moneybird via de moneybird skill:
+      
+      1. Check of de crediteur al bestaat (moneybird zoek contacten)
+      2. Zo nee: maak contact aan
+      3. Maak inkoopfactuur aan met:
+         - contact_id
+         - reference (factuurnummer)
+         - invoice_date (uit PDF of email datum)
+         - due_date ({invoice_due_date})
+         - currency: EUR
+         - prices_are_incl_tax: true
+         - details: [description, amount]
+      4. Upload de PDF als bijlage
+      
+      Zet moneybird_uploaded op true als gelukt.
+    transitions:
+      - when:
+          type: tool_called
+          tool: ext_moneybird_moneybird_exec
+        goto: generate_qr
+        actions:
+          - type: set_variable
+            variable: moneybird_uploaded
+            value: true
+      - when:
+          type: turns_in_step
+          value: 3
+        goto: generate_qr
+
+  - id: generate_qr
+    prompt_injection: |
+      Genereer een QR code voor de betaling via de qr-code skill:
+      
+      Gebruik de gegevens:
+      - IBAN: {invoice_iban}
+      - Bedrag: {invoice_amount}
+      - Naam: (uit factuur)
+      - Referentie: {invoice_reference}
+      
+      Sla de QR code op in data/attachments/invoices/{invoice_number}_qr.png
+      
+      Zet qr_code_generated op true als gelukt.
+    transitions:
+      - when:
+          type: turns_in_step
+          value: 2
+        goto: schedule_reminder
+
+  - id: schedule_reminder
+    prompt_injection: |
+      Stel een betalingsherinnering in voor de ochtend van de vervaldatum.
+      
+      Maak een Nestr taak aan:
+      - Titel: "Betaling {invoice_number} - {invoice_amount}"
+      - Due date: {invoice_due_date} 09:00
+      - Beschrijving: inclusief link naar QR code
+      - Label: "betaling"
+      
+      Gebruik nestr_create_nest om de taak aan te maken.
+    transitions:
+      - when:
+          type: tool_called
+          tool: mcp_nestr_nestr_create_nest
+        goto: finalize
+      - when:
+          type: turns_in_step
+          value: 2
+        goto: finalize
+
+  - id: finalize
+    prompt_injection: |
+      Factuurverwerking afgerond! Geef een samenvatting:
+      
+      ✅ Factuur: {invoice_number}
+      💰 Bedrag: {invoice_amount}
+      📅 Vervaldatum: {invoice_due_date}
+      📊 Moneybird: {moneybird_uploaded}
+      🔲 QR code: {qr_code_generated}
+      
+      De betalingsherinnering staat klaar voor {invoice_due_date} 09:00.
+    terminal: true
