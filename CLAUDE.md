@@ -31,6 +31,14 @@ Python 3.12 async AI-agent met brein-geïnspireerde architectuur. UV als package
 
 **Storage**: Async SQLite (WAL) in `store/database.py` met auto-migraties.
 
+**Extensions** (`data/extensions/{naam}/`): elke extensie heeft `extension.yaml`, `__init__.py` (met `setup()`/`teardown()`), optioneel `tools.py` en een `_{naam}_state.py` voor gedeelde state. Extensies worden geladen via `ExtensionRegistry`. Let op: pydantic-settings zet `.env` vars NIET in `os.environ` — gebruik `dotenv_values()` als fallback in extensie-code.
+
+**Mesh netwerk** (`src/cortexbot/mesh/`): peer-to-peer HTTP met Bearer auth. Config: `data/mesh.json`. Commando `mesh-server` start een lichtgewicht peer-node (geen volledige bot nodig), geschikt voor Docker/Termux/VPS.
+
+**NATS event bus** (`data/extensions/nats/`): realtime pub/sub tussen nodes via NATS JetStream (Docker: `cortex-nats`, poort 4222). Subjects: `cortex.mesh.heartbeat.{id}`, `cortex.mesh.online/offline.{id}`, `cortex.task.{id}` (request/reply), `cortex.broadcast` (typed events). State in `_nats_state.py` (gedeeld via `sys.modules` cache).
+
+**Auto-update flow**: `/gitea push` in de bot → push naar Gitea → `broadcast({"type": "code_update"})` via NATS → alle mesh-server nodes doen `git pull` + `uv sync` + `os.execv` restart. Directe `git push` vanuit terminal triggert geen broadcast.
+
 ## Configuratie
 
 - `.env` — API keys (CORTEX_ prefix), nooit committen
@@ -39,6 +47,7 @@ Python 3.12 async AI-agent met brein-geïnspireerde architectuur. UV als package
 - `data/purposes/` — Autonome doelen (YAML)
 - `data/skills/` — Prompt templates (YAML)
 - `data/mcp.json` — MCP servers
+- `data/mesh.json` — Mesh peer nodes (id, tailscale_hostname, api_port)
 
 ## Conventies
 
