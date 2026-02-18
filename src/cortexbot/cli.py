@@ -3054,7 +3054,24 @@ def mesh_server_cmd(
         await server.stop()
 
         if _restart_flag[0]:
+            # Stel restart-commando expliciet samen zodat het werkt ongeacht hoe
+            # sys.argv[0] is gezet (bijv. via 'uv run' of direct python -m)
             import os as _os_exec
-            _os_exec.execv(sys.executable, sys.argv)
+            import sys as _sys_exec
+            _restart_args = [
+                _sys_exec.executable, "-m", "cortexbot", "mesh-server",
+                "--id", node_id,
+                "--port", str(port),
+                "--bind", bind,
+                "--role", role,
+            ]
+            if node_name != node_id:
+                _restart_args += ["--name", node_name]
+            if resolved_nats_url:
+                _restart_args += ["--nats", resolved_nats_url]
+            if mesh_secret:
+                _restart_args += ["--secret", mesh_secret]
+            console.print("[dim]Herstart mesh-server...[/dim]")
+            _os_exec.execv(_sys_exec.executable, _restart_args)
 
     asyncio.run(_run())
