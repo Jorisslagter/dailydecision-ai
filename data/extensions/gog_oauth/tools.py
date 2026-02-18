@@ -115,6 +115,9 @@ class GogExec(Tool):
     description = (
         "Voer een Google Workspace commando uit via de gog CLI. "
         "Ondersteunt gmail, calendar, drive, contacts, tasks, sheets, docs, slides, people. "
+        "Calendar: events lezen via 'events list', aanmaken via 'create <calendarId> --summary ... --from ... --to ...', "
+        "bijwerken via 'update <calendarId> <eventId>', verwijderen via 'delete <calendarId> <eventId>'. "
+        "LET OP: 'create' is een top-level calendar commando, NIET 'events create'. "
         "Gmail threads: gebruik 'thread get <threadId> --full' om een volledige thread te lezen. "
         "LEES ALTIJD DE THREAD voor volledige context, niet alleen individuele berichten. "
         "Bijlagen: 'thread attachments <threadId> --download' downloadt alle bijlagen, "
@@ -360,7 +363,9 @@ class GogExec(Tool):
                     "description": (
                         "Het gog subcommando en argumenten, bijv. "
                         "'labels list --account user@example.com', "
-                        "'send --to user@example.com --subject Hallo --body Tekst'"
+                        "'send --to user@example.com --subject Hallo --body Tekst', "
+                        "'create primary --summary Titel --from 2026-02-20T14:00:00 --to 2026-02-20T15:00:00 --account x' (calendar event aanmaken). "
+                        "LET OP voor calendar: gebruik 'create', NIET 'events create'."
                     ),
                 },
                 "json_output": {

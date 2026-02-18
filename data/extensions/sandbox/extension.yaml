@@ -1,0 +1,25 @@
+id: sandbox
+name: Docker Sandbox Manager
+version: 1.0.0
+description: On-demand Docker sandboxes met volledige root toegang en netwerk
+enabled: true
+
+requires:
+  permissions:
+    - admin
+
+provides:
+  hooks: []
+  tools:
+    - function: tools.ManageSandbox
+      name: manage_sandbox
+  skills:
+    - sandbox.yaml
+
+config:
+  default_image: "ubuntu:24.04"
+  default_memory: "4g"
+  default_cpus: "2"
+  container_prefix: "cortex-sandbox-"
+  exec_timeout: 120
+  create_timeout: 300

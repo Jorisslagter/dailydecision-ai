@@ -7,7 +7,7 @@ _ext_dir = str(Path(__file__).resolve().parent)
 if _ext_dir not in sys.path:
     sys.path.append(_ext_dir)
 
-import _state as gitea_state
+import _gitea_state as gitea_state
 
 from cortexbot.extensions.base import Extension
 

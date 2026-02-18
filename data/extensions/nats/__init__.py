@@ -8,7 +8,7 @@ _ext_dir = str(Path(__file__).resolve().parent)
 if _ext_dir not in sys.path:
     sys.path.append(_ext_dir)
 
-import _state as nats_state
+import _nats_state as nats_state
 
 from cortexbot.extensions.base import Extension
 

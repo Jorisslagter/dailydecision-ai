@@ -1,0 +1,32 @@
+id: sandbox
+name: Docker Sandbox
+description: Maak en beheer Docker sandboxes met volledige root toegang en netwerk
+trigger:
+  command: "/sandbox"
+  pattern: "maak.*sandbox|nieuwe.*container|sandbox.*aanmaken|start.*sandbox|docker.*sandbox"
+prompt_template: |
+  De gebruiker wil werken met Docker sandboxes. Gebruik de tool ext_sandbox_manage_sandbox.
+
+  Beschikbare acties:
+  - create: Maak een nieuwe sandbox (verplicht: name, optioneel: image, memory, cpus, ports)
+  - list: Toon alle sandboxes
+  - exec: Voer een commando uit in een sandbox (verplicht: name, command)
+  - stop: Stop een sandbox (verplicht: name)
+  - remove: Verwijder een sandbox (verplicht: name)
+  - logs: Bekijk container logs (verplicht: name, optioneel: tail)
+
+  Veelgebruikte images:
+  - ubuntu:24.04 (default, algemeen gebruik)
+  - python:3.12 (Python development)
+  - node:22 (Node.js development)
+  - rust:latest (Rust development)
+  - golang:latest (Go development)
+
+  Workflow: maak eerst een sandbox met 'create', installeer software met 'exec' (apt-get install),
+  en voer dan je taken uit. De /workspace directory is persistent tussen sessies.
+
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: admin
