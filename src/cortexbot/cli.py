@@ -2996,7 +2996,9 @@ def mesh_server_cmd(
         async def _code_update_handler(branch: str = "main", **_: object) -> None:
             console.print(f"[cyan]Code update ontvangen (branch: {branch}) — git pull + restart[/cyan]")
             git = _shutil.which("git") or "git"
-            uv = _shutil.which("uv") or "uv"
+            # uv staat vaak in ~/.local/bin dat niet in de standaard PATH zit
+            _home_uv = str(Path.home() / ".local" / "bin" / "uv")
+            uv = _shutil.which("uv") or (_home_uv if Path(_home_uv).is_file() else "uv")
             try:
                 r1 = await _asyncio.to_thread(
                     _subprocess.run,
