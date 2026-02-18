@@ -43,6 +43,7 @@ class NatsBus:
         self._subs: list[Any] = []
         self._heartbeat_task: asyncio.Task | None = None
         self._task_handlers: dict[str, Callable] = {}
+        self._broadcast_handlers: dict[str, list[Callable]] = {}
 
     # ------------------------------------------------------------------ connect
 
@@ -164,6 +165,10 @@ class NatsBus:
         """Registreer een handler voor inkomende taakrequests."""
         self._task_handlers[tool_name] = handler
 
+    def register_broadcast_handler(self, event_type: str, handler: Callable) -> None:
+        """Registreer een handler voor broadcasts met een specifiek type."""
+        self._broadcast_handlers.setdefault(event_type, []).append(handler)
+
     # ------------------------------------------------------------------ internal
 
     async def _heartbeat_loop(self) -> None:
@@ -212,8 +217,19 @@ class NatsBus:
             envelope = json.loads(msg.data)
             sender = envelope.get("from", "?")
             payload = envelope.get("payload", {})
-            if sender != self._node_id:
-                logger.debug("NATS broadcast van '{}': {}", sender, str(payload)[:120])
+            if sender == self._node_id:
+                return  # Eigen broadcast overslaan
+            event_type = payload.get("type", "")
+            logger.debug("NATS broadcast van '{}': type={}", sender, event_type or "(geen type)")
+            handlers = self._broadcast_handlers.get(event_type, [])
+            for handler in handlers:
+                try:
+                    if asyncio.iscoroutinefunction(handler):
+                        await handler(**payload)
+                    else:
+                        handler(**payload)
+                except Exception as e:
+                    logger.warning("Broadcast handler fout (type={}): {}", event_type, e)
         except Exception:
             pass
 

@@ -2949,27 +2949,12 @@ def mesh_server_cmd(
 
     node_name = name or node_id
 
-    async def _shell_exec_handler(command: str = "", timeout: int = 30, **_: object) -> str:
-        """Voer een shell commando uit op deze node (NATS task handler)."""
-        if not command:
-            return "Error: 'command' is verplicht."
-        try:
-            result = await _asyncio.to_thread(
-                _subprocess.run,
-                command,
-                shell=True,  # noqa: S602
-                capture_output=True,
-                text=True,
-                timeout=min(int(timeout), 120),
-            )
-            output = result.stdout.strip() or result.stderr.strip() or "(geen output)"
-            return f"[rc={result.returncode}]\n{output[:4000]}"
-        except _subprocess.TimeoutExpired:
-            return f"Timeout na {timeout}s"
-        except Exception as e:
-            return f"Error: {e}"
+    # Werkt directory: pad met .git (3 niveaus omhoog vanuit cli.py → src/cortexbot/cli.py)
+    _repo_root = str(Path(__file__).resolve().parent.parent.parent)
+    _restart_flag: list[bool] = [False]  # Mutable zodat closures het kunnen aanpassen
 
     async def _run() -> None:
+        import shutil as _shutil
         from cortexbot.mesh.models import MeshConfig, NodeCapabilities, NodeConfig
         from cortexbot.mesh.registry import NodeRegistry
         from cortexbot.mesh.server import MeshServer
@@ -2992,6 +2977,45 @@ def mesh_server_cmd(
         await server.start()
         console.print(f"[green]Mesh node '{node_id}' luistert op {bind}:{port}[/green]")
 
+        stop_event = _asyncio.Event()
+
+        async def _shell_exec_handler(command: str = "", timeout: int = 30, **_: object) -> str:
+            # Intentionally runs arbitrary commands from trusted mesh peers
+            if not command:
+                return "Error: geen commando opgegeven."
+            result = await _asyncio.to_thread(
+                _subprocess.run,
+                command,
+                shell=True,  # noqa: S602 — trusted mesh peers only
+                capture_output=True,
+                text=True,
+                timeout=float(timeout),
+            )
+            return (result.stdout + result.stderr).strip()
+
+        async def _code_update_handler(branch: str = "main", **_: object) -> None:
+            console.print(f"[cyan]Code update ontvangen (branch: {branch}) — git pull + restart[/cyan]")
+            git = _shutil.which("git") or "git"
+            uv = _shutil.which("uv") or "uv"
+            try:
+                r1 = await _asyncio.to_thread(
+                    _subprocess.run,
+                    [git, "pull", "origin", branch],
+                    capture_output=True, text=True, cwd=_repo_root,
+                )
+                console.print(f"[dim]git pull: {(r1.stdout + r1.stderr).strip()}[/dim]")
+                r2 = await _asyncio.to_thread(
+                    _subprocess.run,
+                    [uv, "sync"],
+                    capture_output=True, text=True, cwd=_repo_root,
+                )
+                console.print(f"[dim]uv sync: {(r2.stdout + r2.stderr).strip()}[/dim]")
+            except Exception as exc:
+                console.print(f"[red]Code update mislukt: {exc}[/red]")
+                return
+            _restart_flag[0] = True
+            stop_event.set()
+
         # Optioneel: verbind met NATS event bus
         nats_bus = None
         if resolved_nats_url:
@@ -3008,12 +3032,11 @@ def mesh_server_cmd(
                     heartbeat_interval=30,
                 )
                 nats_bus.register_task_handler("shell_exec", _shell_exec_handler)
+                nats_bus.register_broadcast_handler("code_update", _code_update_handler)
                 await nats_bus.connect()
                 console.print(f"[green]NATS verbonden: {resolved_nats_url}[/green]")
             except Exception as e:
                 console.print(f"[yellow]NATS niet beschikbaar: {e}[/yellow]")
-
-        stop_event = _asyncio.Event()
 
         def _handle_signal(*_: object) -> None:
             stop_event.set()
@@ -3027,5 +3050,9 @@ def mesh_server_cmd(
         if nats_bus:
             await nats_bus.close()
         await server.stop()
+
+        if _restart_flag[0]:
+            import os as _os_exec
+            _os_exec.execv(sys.executable, sys.argv)
 
     asyncio.run(_run())

@@ -249,10 +249,25 @@ class ManageGitea(Tool):
             if rc != 0:
                 return f"Push mislukt:\n{err}"
 
-        return (
+        result = (
             f"Gepushed naar {gitea_state.gitea_url}/{owner}/{name} (branch: {branch}).\n"
             f"Clone URL: {scheme}://{base_url}/{owner}/{name}.git"
         )
+
+        # Stuur code_update broadcast via NATS zodat andere nodes automatisch updaten
+        try:
+            import sys as _sys
+            _nats_ext = str(Path(_ext_dir).parent / "nats")
+            if _nats_ext not in _sys.path:
+                _sys.path.insert(0, _nats_ext)
+            import _nats_state as _ns  # noqa: PLC0415
+            if _ns.bus:
+                await _ns.bus.broadcast({"type": "code_update", "branch": branch})
+                result += "\nCode update broadcast verstuurd via NATS."
+        except Exception:
+            pass
+
+        return result
 
     async def _user_info(self, **kwargs: Any) -> str:
         username = kwargs.get("username", "")
