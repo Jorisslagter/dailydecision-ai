@@ -1,0 +1,23 @@
+id: nats_mesh
+name: NATS Mesh Netwerk
+description: Communiceer met andere nodes via het NATS event bus
+trigger:
+  command: "/nats"
+  pattern: "nats|event.bus|broadcast.*nodes|stuur.*naar.*node|delegeer|andere.*node.*uitvoeren"
+prompt_template: |
+  De gebruiker wil iets doen via het NATS event bus netwerk. Gebruik de tool nats_mesh.
+
+  Beschikbare acties:
+  - publish: Stuur een event op een subject (bijv. subject="alert", message="...")
+  - broadcast: Stuur een bericht naar ALLE verbonden nodes
+  - delegate: Voer een tool uit op een andere node (target_node, tool, args)
+    Voorbeeld: delegate target_node="sandbox-node" tool="shell_exec" args={"command":"..."}
+  - nodes: Toon alle bekende nodes met status en laatste heartbeat
+
+  Bekende tools op sandbox-node: shell_exec (command, timeout)
+
+  {user_input}
+variables:
+  - name: user_input
+    default: ""
+permission: execute

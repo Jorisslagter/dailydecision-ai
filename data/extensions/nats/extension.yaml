@@ -1,0 +1,26 @@
+id: nats
+name: NATS Event Bus
+version: 1.0.0
+description: |
+  Realtime event bus via NATS voor inter-node communicatie.
+  Vervangt HTTP-polling voor heartbeats en maakt task-delegatie mogelijk.
+enabled: true
+
+requires:
+  permissions:
+    - execute
+
+provides:
+  hooks: []
+  tools:
+    - function: tools.NatsMeshTool
+      name: nats_mesh
+  skills:
+    - nats_mesh.yaml
+
+config:
+  nats_url: "nats://localhost:4222"
+  heartbeat_interval: 30
+  task_timeout: 30
+  # Token-auth voor NATS (optioneel)
+  # nats_token_env: "CORTEX_NATS_TOKEN"

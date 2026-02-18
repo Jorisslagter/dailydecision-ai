@@ -2900,30 +2900,29 @@ def mesh_server_cmd(
     role: str = typer.Option("worker", "--role", help="Node rol: general / worker / mobile"),
     secret: str = typer.Option("", "--secret", help="Mesh Bearer token (overschrijft CORTEX_MESH_SECRET env var)"),
     bind: str = typer.Option("0.0.0.0", "--bind", help="Bind adres (default: 0.0.0.0)"),
+    nats_url: str = typer.Option("", "--nats", help="NATS server URL (bijv. nats://localhost:4222). Leeg = geen NATS."),
 ) -> None:
     """Start een lichtgewicht mesh peer node (geen volledige bot nodig).
 
     Geschikt voor sandboxes, Termux en VPS peers die deel uitmaken van het mesh netwerk.
-    De node meldt zich aan met een lege tool set maar reageert op health checks en pings.
+    Met --nats wordt ook verbinding gemaakt met de NATS event bus voor realtime communicatie.
 
     Vereisten:
       - CORTEX_MESH_SECRET env var (of --secret optie)
 
     Voorbeeld:
-      uv run python -m cortexbot mesh-server --id sandbox-node --port 7202
+      uv run python -m cortexbot mesh-server --id sandbox-node --port 7202 --nats nats://host:4222
     """
     import asyncio as _asyncio
     import os as _os
     import signal as _signal
-
-    from aiohttp import web as _web
+    import subprocess as _subprocess
 
     _setup_logging()
 
     # Bepaal secret: CLI optie heeft voorrang op env var
     mesh_secret = secret or _os.environ.get("CORTEX_MESH_SECRET", "")
     if not mesh_secret:
-        # Probeer ook uit .env te lezen
         try:
             from dotenv import dotenv_values as _dv
             _env = _dv(Path(".env")) if Path(".env").exists() else {}
@@ -2938,7 +2937,37 @@ def mesh_server_cmd(
         )
         raise typer.Exit(1)
 
+    # NATS URL: CLI optie heeft voorrang op env var
+    resolved_nats_url = nats_url or _os.environ.get("CORTEX_NATS_URL", "")
+    if not resolved_nats_url:
+        try:
+            from dotenv import dotenv_values as _dv
+            _env = _dv(Path(".env")) if Path(".env").exists() else {}
+            resolved_nats_url = _env.get("CORTEX_NATS_URL", "")
+        except Exception:
+            pass
+
     node_name = name or node_id
+
+    async def _shell_exec_handler(command: str = "", timeout: int = 30, **_: object) -> str:
+        """Voer een shell commando uit op deze node (NATS task handler)."""
+        if not command:
+            return "Error: 'command' is verplicht."
+        try:
+            result = await _asyncio.to_thread(
+                _subprocess.run,
+                command,
+                shell=True,  # noqa: S602
+                capture_output=True,
+                text=True,
+                timeout=min(int(timeout), 120),
+            )
+            output = result.stdout.strip() or result.stderr.strip() or "(geen output)"
+            return f"[rc={result.returncode}]\n{output[:4000]}"
+        except _subprocess.TimeoutExpired:
+            return f"Timeout na {timeout}s"
+        except Exception as e:
+            return f"Error: {e}"
 
     async def _run() -> None:
         from cortexbot.mesh.models import MeshConfig, NodeCapabilities, NodeConfig
@@ -2949,7 +2978,7 @@ def mesh_server_cmd(
         mesh_config = MeshConfig(
             node=NodeConfig(id=node_id, name=node_name, role=role, api_port=port),
             peers=[],
-            capabilities=NodeCapabilities(tags=["peer"]),
+            capabilities=NodeCapabilities(tags=["peer", "nats"] if resolved_nats_url else ["peer"]),
         )
 
         server = MeshServer(
@@ -2963,6 +2992,27 @@ def mesh_server_cmd(
         await server.start()
         console.print(f"[green]Mesh node '{node_id}' luistert op {bind}:{port}[/green]")
 
+        # Optioneel: verbind met NATS event bus
+        nats_bus = None
+        if resolved_nats_url:
+            try:
+                import sys as _sys
+                # Voeg extensie pad toe voor NatsBus import
+                _ext_path = str(Path(__file__).resolve().parent.parent.parent / "data" / "extensions" / "nats")
+                if _ext_path not in _sys.path:
+                    _sys.path.insert(0, _ext_path)
+                from bus import NatsBus
+                nats_bus = NatsBus(
+                    node_id=node_id,
+                    nats_url=resolved_nats_url,
+                    heartbeat_interval=30,
+                )
+                nats_bus.register_task_handler("shell_exec", _shell_exec_handler)
+                await nats_bus.connect()
+                console.print(f"[green]NATS verbonden: {resolved_nats_url}[/green]")
+            except Exception as e:
+                console.print(f"[yellow]NATS niet beschikbaar: {e}[/yellow]")
+
         stop_event = _asyncio.Event()
 
         def _handle_signal(*_: object) -> None:
@@ -2974,6 +3024,8 @@ def mesh_server_cmd(
 
         await stop_event.wait()
         console.print("\n[dim]Mesh node gestopt.[/dim]")
+        if nats_bus:
+            await nats_bus.close()
         await server.stop()
 
     asyncio.run(_run())
