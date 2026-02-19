@@ -1684,6 +1684,7 @@ async def _run_serve(debug_timing: bool = False) -> None:
             prefetch_steps: dict | None = None,
             prefetch_timeout: int = 60,
             agent_id: str | None = None,
+            execution_timeout: int = 300,
         ) -> None:
             """Callback: stuur purpose als InboundMessage door een vaste autonome sessie."""
             _user_id = await _get_autonomous_session_user_id()
@@ -1739,7 +1740,7 @@ async def _run_serve(debug_timing: bool = False) -> None:
 
             # Wacht op response via future
             try:
-                response = await asyncio.wait_for(result_future, timeout=300)
+                response = await asyncio.wait_for(result_future, timeout=execution_timeout)
                 # Trek consultation tokens af: die tellen niet mee voor het purpose budget
                 total_tokens = response.metadata.get("tokens", 0)
                 consult_tokens = response.metadata.get("consultation_tokens", 0)

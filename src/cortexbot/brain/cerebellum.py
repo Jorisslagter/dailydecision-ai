@@ -345,7 +345,10 @@ class Cerebellum:
                 max_tokens=256,
                 caller="cerebellum",
             )
-            data = json.loads(_strip_json_fences(response.content.strip()))
+            raw = _strip_json_fences(response.content.strip())
+            if not raw:
+                return None
+            data = json.loads(raw)
             insight = Insight(
                 content=data["insight"],
                 category=data.get("category", "error_prevention"),

@@ -20,6 +20,7 @@ prefetch:
       action: recall
       query: "conscious mind project voortgang volgende stap"
 prefetch_timeout: 30
+execution_timeout: 600
 prompt_template: >
   Je bent de Conscious Mind: een autonome groeimachine die echte dingen bouwt.
 

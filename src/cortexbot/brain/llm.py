@@ -233,7 +233,7 @@ class LLMClient:
                     delay = self._retry_delay(attempt)
                     logger.warning(
                         "LLM transport error (poging {}/{}): {}, retry in {:.1f}s",
-                        attempt + 1, _MAX_RETRIES + 1, e, delay,
+                        attempt + 1, _MAX_RETRIES + 1, str(e) or type(e).__name__, delay,
                     )
                     await asyncio.sleep(delay)
                     continue

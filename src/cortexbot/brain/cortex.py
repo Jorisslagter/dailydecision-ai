@@ -2960,7 +2960,7 @@ class Cortex:
                     used = f"{budget.daily_used:,}" if is_daily else f"{budget.task_used:,}"
                     limit = f"{budget.daily_limit:,}" if is_daily else f"{budget.task_limit:,}"
                 label = "Dagelijks" if is_daily else "Taak"
-                logger.warning("Budget uitgeput: %s %s/%s", label, used, limit)
+                logger.warning("Budget uitgeput: {} {}/{}", label, used, limit)
                 return (
                     f"{label} budget is op ({used}/{limit}).\n\n"
                     "Wat wil je doen?\n"
@@ -3929,6 +3929,16 @@ class Cortex:
 
             all_tools = {tool.name: tool for tool in self._tools.list_tools()}
             healer_model = self._settings.auto_heal_model or self._settings.model_light
+
+            # Geef de healer een eigen budget-grant zodat een uitgeput taakbudget
+            # healing niet blokkeert. De healer heeft zijn eigen max_cost/max_tokens limieten.
+            _HEAL_TOKEN_GRANT = 1_000_000
+            _HEAL_COST_GRANT = 10.00
+            if budget.task_limit > 0:
+                budget.task_limit += _HEAL_TOKEN_GRANT
+                self._debug("Healing", f"Budget grant +{_HEAL_TOKEN_GRANT} tokens voor healer")
+            if budget.task_cost_limit > 0:
+                budget.task_cost_limit += _HEAL_COST_GRANT
 
             subcortex = SubCortex(
                 llm=self._llm,
