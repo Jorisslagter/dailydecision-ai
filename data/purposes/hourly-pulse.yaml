@@ -1,12 +1,6 @@
 id: hourly-pulse
 name: Uurlijkse Pulse
 prefetch:
-  accounts:
-    command: gog auth list --json
-  calendar:
-    command: gog cal events list --from now --to +1h --json
-    after: accounts
-    for_each: accounts
   memos:
     tool: manage_memos
     args:
@@ -14,7 +8,6 @@ prefetch:
 prompt_template: >
   Uurlijkse pulse data:
 
-  Agenda komend uur: {calendar}
   Memo's: {memos}
 
   Als er niks urgents is, antwoord dan ALLEEN: "Pulse: niks bijzonders."

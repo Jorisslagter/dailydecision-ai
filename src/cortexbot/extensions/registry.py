@@ -17,8 +17,14 @@ from cortexbot.brain.hooks import HookPoint, HookRegistry
 from cortexbot.extensions.base import Extension
 from cortexbot.extensions.context import ExtensionContext
 from cortexbot.models.extensions import ExtensionManifest
+from cortexbot.models.skills import Skill
 from cortexbot.tools.base import Tool
 from cortexbot.tools.registry import ToolRegistry
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from cortexbot.brain.skills import SkillRegistry
 
 
 @dataclass
@@ -71,6 +77,7 @@ class ExtensionRegistry:
         bus: Any = None,
         settings: Any = None,
         require_integrity: bool = False,
+        skill_registry: SkillRegistry | None = None,
     ) -> None:
         self._extensions_dir = Path(extensions_dir)
         self._hook_registry = hook_registry
@@ -79,6 +86,7 @@ class ExtensionRegistry:
         self._bus = bus
         self._settings = settings
         self._require_integrity = require_integrity
+        self._skill_registry = skill_registry
 
         self._manifests: dict[str, ExtensionManifest] = {}
         self._instances: dict[str, Extension] = {}
@@ -139,6 +147,10 @@ class ExtensionRegistry:
 
         # Verwijder alle hooks van deze extension
         self._hook_registry.unregister_by_extension(extension_id)
+
+        # Verwijder skills van deze extension
+        if self._skill_registry:
+            self._skill_registry.unregister_by_source(extension_id)
 
         # Verwijder tools met ext_ prefix
         # (ToolRegistry heeft geen unregister, dus we skippen dit voor nu)
@@ -313,16 +325,50 @@ class ExtensionRegistry:
             tool_instance.name = f"ext_{manifest.id}_{original_name}"
             self._tool_registry.register(tool_instance)
 
+        # 7. Registreer skills
+        skills_loaded = 0
+        if self._skill_registry and manifest.provides.skills:
+            for skill_file in manifest.provides.skills:
+                skill_path = ext_dir / skill_file
+                if not skill_path.exists():
+                    logger.error(
+                        "Extension '{}': skill bestand '{}' niet gevonden",
+                        manifest.id,
+                        skill_file,
+                    )
+                    continue
+                try:
+                    data = yaml.safe_load(skill_path.read_text(encoding="utf-8"))
+                    if data and isinstance(data, dict):
+                        skill = Skill.from_dict(data)
+                        self._skill_registry.register(skill, source=manifest.id)
+                        skills_loaded += 1
+                except Exception as e:
+                    logger.warning(
+                        "Extension '{}': skill '{}' laden mislukt: {}",
+                        manifest.id,
+                        skill_file,
+                        e,
+                    )
+
         self._manifests[manifest.id] = manifest
         if instance:
             self._instances[manifest.id] = instance
 
+        parts = []
+        if manifest.provides.hooks:
+            parts.append(f"{len(manifest.provides.hooks)} hooks")
+        if manifest.provides.tools:
+            parts.append(f"{len(manifest.provides.tools)} tools")
+        if skills_loaded:
+            parts.append(f"{skills_loaded} skills")
+        summary = ", ".join(parts) if parts else "geen providers"
+
         logger.info(
-            "Extension '{}' v{} geladen ({} hooks, {} tools)",
+            "Extension '{}' v{} geladen ({})",
             manifest.id,
             manifest.version,
-            len(manifest.provides.hooks),
-            len(manifest.provides.tools),
+            summary,
         )
         return True
 

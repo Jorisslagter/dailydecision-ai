@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
@@ -36,6 +37,7 @@ class TaskTracker:
     def __init__(self) -> None:
         self._tasks: list[TrackedTask] = []
         self._counter: int = 0
+        self.on_status_change: Callable[[str, str], None] | None = None
 
     @staticmethod
     def _sanitize_subject(subject: str) -> str:
@@ -67,6 +69,8 @@ class TaskTracker:
             if task.id == task_id:
                 task.status = status
                 logger.debug("TaskTracker: {} -> {}", task_id, status.value)
+                if self.on_status_change:
+                    self.on_status_change(task.subject, status.value)
                 return task
         logger.warning("TaskTracker: taak '{}' niet gevonden", task_id)
         return None

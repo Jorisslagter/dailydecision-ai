@@ -5,8 +5,8 @@ trigger:
   command: "/gog"
   pattern: "stuur.*mail|lees.*mail|zoek.*mail|mail.*zoek|inbox|e-?mail|gmail|agenda|calendar|afspraak|evenement|\\bdrive\\b|upload.*drive|download.*drive|contacten|\\btaken\\b|takenlijst|spreadsheet|sheet|slides|presentatie|google docs"
 prompt_template: |
-  Voer Google Workspace acties uit via de gog_exec tool (ext_gog_oauth_gog_exec).
-  Gebruik ALTIJD gog_exec in plaats van shell_exec voor gog commando's.
+  Voer Google Workspace acties uit via de ext_gog_oauth_ext_gog_oauth_gog_exec tool.
+  Gebruik ALTIJD ext_gog_oauth_ext_gog_oauth_gog_exec in plaats van shell_exec voor gog commando's.
 
   De tool heeft 4 parameters:
   - service: de Google service (gmail, cal, drive, contacts, tasks, sheets, docs, slides, people, auth)
@@ -61,9 +61,27 @@ prompt_template: |
   Na het downloaden van een PDF: gebruik read_file om de inhoud te lezen en samen te vatten.
 
   Calendar (LET OP: service heet "cal", NIET "calendar"!):
-  - service=cal, command="events list --account x"            # Komende events
-  - service=cal, command="events list --from today --to tomorrow --account x"
-  - service=cal, command="events create --title y --start z --account x"
+  Events lezen:
+  - service=cal, command="events list --account x"                              # Komende events
+  - service=cal, command="events list --from today --to tomorrow --account x"  # Vandaag/morgen
+  - service=cal, command="events list --days 7 --account x"                    # Komende week
+  - service=cal, command="search 'query' --account x"                          # Zoeken
+  - service=cal, command="freebusy primary --from today --to tomorrow --account x"  # Vrij/bezet
+
+  Events aanmaken (LET OP: commando is "create", NIET "events create"):
+  - service=cal, command="create primary --summary 'Titel' --from '2026-02-20T14:00:00' --to '2026-02-20T15:00:00' --account x"
+  - service=cal, command="create primary --summary 'Titel' --from '2026-02-20' --to '2026-02-21' --all-day --account x"
+  - service=cal, command="create primary --summary 'Titel' --from '...' --to '...' --description 'Omschrijving' --attendees 'a@b.com,c@d.com' --account x"
+
+  BELANGRIJK bij events aanmaken:
+  - Toon ALTIJD een preview (titel, datum/tijd, locatie, aanwezigen) via ask_user vóór aanmaken
+  - Tijden in RFC3339 formaat: '2026-02-20T14:00:00+01:00' (met tijdzone) of '2026-02-20T14:00:00'
+  - calendarId is bijna altijd "primary"; check met "calendars list" als de gebruiker een specifieke agenda wil
+  - Voor hele dag events: gebruik --all-day met date-only formaat (YYYY-MM-DD)
+
+  Events bijwerken/verwijderen:
+  - service=cal, command="update primary <eventId> --summary 'Nieuwe titel' --account x"
+  - service=cal, command="delete primary <eventId> --account x"
 
   Drive:
   - service=drive, command="files list --account x"           # Bestanden tonen
@@ -87,7 +105,7 @@ prompt_template: |
   - service=slides, command="list --account x"                # Presentaties tonen
 
   Authenticatie / Re-authenticatie (twee-fase flow):
-  GEBRUIK NOOIT shell_exec VOOR AUTH! Gebruik altijd gog_exec.
+  GEBRUIK NOOIT shell_exec VOOR AUTH! Gebruik altijd ext_gog_oauth_gog_exec.
   Auth add werkt in twee stappen:
 
   Fase 1 - Start auth (geeft OAuth URL terug):
@@ -98,7 +116,7 @@ prompt_template: |
   - Navigeer naar de auth URL, laat de gebruiker inloggen
   - Na inloggen redirect de browser naar localhost:1/?code=...&state=... (laadt NIET, dat is normaal)
   - Kopieer de volledige URL uit de adresbalk (via browser snapshot of ask_user)
-  - Roep gog_exec opnieuw aan:
+  - Roep ext_gog_oauth_gog_exec opnieuw aan:
     service=auth, command="add user@example.com", redirect_url="http://localhost:1/?code=...&state=..."
   - De tool voltooit de authenticatie automatisch
 
@@ -109,7 +127,7 @@ prompt_template: |
   - Gebruik ALTIJD --account <email> bij elk commando
   - json_output=true is standaard, gebruik false voor menselijk leesbare output
   - Bij fouten, check eerst: service=auth, command="list" om te zien welke accounts beschikbaar zijn
-  - Combineer meerdere gog_exec calls als de vraag dat vereist
+  - Combineer meerdere ext_gog_oauth_gog_exec calls als de vraag dat vereist
   {user_input}
 variables:
   - name: user_input

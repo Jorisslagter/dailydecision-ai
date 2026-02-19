@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from typing import Any, Callable, Coroutine
+from typing import Any, Awaitable, Callable, Coroutine
 
 from loguru import logger
 
@@ -54,6 +54,8 @@ class SessionManager:
         self.on_background_complete: Callable[[str, str], Coroutine[Any, Any, None]] | None = None
         # Callback voor attachment cleanup bij session end
         self.on_session_end: Callable[[str], Any] | None = None
+        # Callback voor embedding na bericht opslag: (row_id, content) -> None
+        self._on_message_stored: Callable[[int, str], Awaitable[None]] | None = None
 
     # --- Session lifecycle ---
 
@@ -353,20 +355,30 @@ class SessionManager:
     ) -> None:
         """Voeg een bericht toe aan de conversatiegeschiedenis."""
         tokens = token_count or self._estimate_tokens(content)
-        await self._db.insert("conversation_history", {
-            "session_id": session_id,
-            "role": role,
-            "content": content,
-            "tool_calls": json.dumps(tool_calls) if tool_calls else None,
-            "tool_call_id": tool_call_id,
-            "token_count": tokens,
-            "is_compacted": 0,
-        })
+        cursor = await self._db.db.execute(
+            "INSERT INTO conversation_history "
+            "(session_id, role, content, tool_calls, tool_call_id, token_count, is_compacted) "
+            "VALUES (?, ?, ?, ?, ?, ?, 0)",
+            (
+                session_id,
+                role,
+                content,
+                json.dumps(tool_calls) if tool_calls else None,
+                tool_call_id,
+                tokens,
+            ),
+        )
+        await self._db.db.commit()
+        row_id = cursor.lastrowid
         await self._db.execute(
             "UPDATE sessions SET message_count = message_count + 1, "
             "token_count = token_count + ? WHERE id = ?",
             (tokens, session_id),
         )
+
+        # Achtergrond embedding (alleen voor user/assistant berichten met inhoud)
+        if self._on_message_stored and role in ("user", "assistant") and content.strip() and row_id:
+            asyncio.create_task(self._on_message_stored(row_id, content))
 
     async def get_context(
         self, session_id: str, max_tokens: int

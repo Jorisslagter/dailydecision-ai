@@ -209,9 +209,14 @@ async def fetch_monitor_data(db: Database) -> dict[str, Any]:
     daily_cost = sum(r.get("cost_usd", 0) or 0 for r in budget_rows)
 
     tier_tokens: dict[str, int] = {}
+    model_tokens: dict[str, int] = {}
+    model_cost: dict[str, float] = {}
     for r in budget_rows:
         tier = r.get("tier", "?")
         tier_tokens[tier] = tier_tokens.get(tier, 0) + r["tokens_used"]
+        mdl = r.get("model") or "unknown"
+        model_tokens[mdl] = model_tokens.get(mdl, 0) + r["tokens_used"]
+        model_cost[mdl] = model_cost.get(mdl, 0.0) + (r.get("cost_usd") or 0.0)
 
     budget_hourly: dict[int, float] = {}
     for r in budget_rows:
@@ -357,6 +362,8 @@ async def fetch_monitor_data(db: Database) -> dict[str, Any]:
         "daily_tokens": daily_tokens,
         "daily_cost": daily_cost,
         "tier_tokens": tier_tokens,
+        "model_tokens": model_tokens,
+        "model_cost": model_cost,
         "budget_rows": budget_rows,
         "budget_hourly": budget_hourly,
         "active_sessions": active_sessions,

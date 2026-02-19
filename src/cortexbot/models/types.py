@@ -154,6 +154,10 @@ class CycleResult:
     # Slaat alleen op de huidige cycle (niet cumulatief over meerdere cycles).
     budget_exhausted: bool = False
     perf_metrics: dict[str, float] = field(default_factory=dict)
+    step_failure_context: str = ""   # Leeg als er geen stap-fouten zijn
+    step_resume_prompt: str = ""     # Leeg als er niets te hervatten is
+    step_failure_index: int = -1     # -1 = geen plan-modus of geen fout
+    resume_plan: Any = None          # Plan object voor healing retry (task-gebonden)
 
 
 @dataclass

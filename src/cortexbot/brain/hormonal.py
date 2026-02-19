@@ -241,6 +241,28 @@ EVENT_MAP: dict[str, list[tuple[str, float]]] = {
         ("serotonine", -0.06), ("cortisol", +0.10),
         ("dopamine", -0.05), ("noradrenaline", +0.05),
     ],
+
+    # ═══════════════════════════════════════════
+    # ZELFVERBETERING EVENTS
+    # ═══════════════════════════════════════════
+    "feature_built": [
+        ("dopamine", +0.20), ("serotonine", +0.12),
+        ("endorfine", +0.15), ("noradrenaline", +0.05),
+    ],
+    "code_written": [
+        ("dopamine", +0.08), ("endorfine", +0.06),
+    ],
+    "self_improvement_done": [
+        ("dopamine", +0.25), ("serotonine", +0.15),
+        ("endorfine", +0.20), ("cortisol", -0.08),
+    ],
+    "plan_step_completed": [
+        ("dopamine", +0.05), ("endorfine", +0.03),
+    ],
+    "plan_failed": [
+        ("dopamine", -0.15), ("noradrenaline", +0.10),
+        ("cortisol", +0.08), ("serotonine", -0.05),
+    ],
 }
 
 # ---------------------------------------------------------------------------
@@ -385,6 +407,16 @@ _IMPULSE_RULES: list[tuple[Callable[[dict[str, Hormone]], bool], HormonalImpulse
     (
         lambda h: h.get("endorfine", Hormone("", 0, 0, 0)).level > 0.6,
         HormonalImpulse("euphoria", "Hoge endorfine -- enthousiast maar realistisch reflecteren"),
+    ),
+    (
+        lambda h: (
+            h.get("dopamine", Hormone("", 0, 0, 0)).level > 0.7
+            and h.get("noradrenaline", Hormone("", 0, 0, 0)).level > 0.5
+        ),
+        HormonalImpulse(
+            "builder_drive",
+            "Hoge dopamine + noradrenaline -- energie aanwezig voor proactief bouwen of verbeteren",
+        ),
     ),
 ]
 
@@ -1032,6 +1064,20 @@ class HormonalSystem:
             if raw.startswith("```"):
                 raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
 
+            # Extra check na markdown strip
+            if not raw:
+                logger.debug("Hormonal LLM: leeg na markdown strip, skip")
+                return None
+
+            # Reasoning modellen (DeepSeek R1 etc.) sturen preamble tekst voor de JSON.
+            # Extraheer het eerste JSON-object uit de response.
+            json_start = raw.find("{")
+            json_end = raw.rfind("}") + 1
+            if json_start == -1 or json_end <= json_start:
+                logger.debug("Hormonal LLM: geen JSON gevonden in response, skip")
+                return None
+            raw = raw[json_start:json_end]
+
             data = json.loads(raw)
 
             events: list[tuple[str, float]] = []
@@ -1051,7 +1097,7 @@ class HormonalSystem:
             )
 
         except (json.JSONDecodeError, KeyError, TypeError) as e:
-            logger.warning("Hormonal LLM analyse parse fout: {}", e)
+            logger.warning("Hormonal LLM analyse parse fout: {} | raw response: {!r}", e, raw[:200] if 'raw' in locals() else 'N/A')
             return None
         except Exception as e:
             logger.warning("Hormonal LLM analyse fout: {}", e)

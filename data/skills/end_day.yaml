@@ -3,7 +3,7 @@ name: Einde van de dag
 description: Sluit de dag af met een samenvatting en eventuele herinneringen voor morgen
 trigger:
   command: "/end_day"
-  pattern: "einde.*dag|dag.*afsluiten|end.*day|welterusten|slaap.*lekker|tot.*morgen"
+  pattern: "einde.*dag|dag.*afsluiten|end.*day|welterusten|slaap.*lekker|tot\\s+morgen"
 prompt_template: |
   De gebruiker wil de dag afsluiten. Geef een warme afsluiting met:
 

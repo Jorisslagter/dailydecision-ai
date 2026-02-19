@@ -5,11 +5,17 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable, Coroutine
 
 import aiohttp
 from aiohttp import web
 from loguru import logger
+
+if TYPE_CHECKING:
+    pass
+
+# Type voor de chat message callback
+ChatCallback = Callable[[str, str, str], Coroutine[Any, Any, None]]
 
 # Channels die throttled worden (max N events per seconde)
 _THROTTLE_CHANNELS: dict[str, int] = {
@@ -26,6 +32,8 @@ class WebSocketHub:
         self._subscriptions: dict[web.WebSocketResponse, set[str] | None] = {}
         # Throttle state per client per channel
         self._throttle: dict[tuple[int, str], float] = {}
+        # Chat message callback (gezet door DashboardServer)
+        self._on_chat: ChatCallback | None = None
 
     @property
     def client_count(self) -> int:
@@ -57,7 +65,7 @@ class WebSocketHub:
         return ws
 
     async def _handle_client_message(self, ws: web.WebSocketResponse, data: str) -> None:
-        """Verwerk client berichten (subscribe/unsubscribe)."""
+        """Verwerk client berichten (subscribe/unsubscribe/chat)."""
         try:
             msg = json.loads(data)
         except json.JSONDecodeError:
@@ -70,6 +78,8 @@ class WebSocketHub:
                 self._subscriptions[ws] = set(channels)
         elif action == "unsubscribe":
             self._subscriptions[ws] = None  # terug naar alle channels
+        elif action == "chat":
+            await self._handle_chat(ws, msg)
 
     def broadcast(self, channel: str, data: Any) -> None:
         """Broadcast een event naar alle gesubscribede clients.
@@ -115,6 +125,24 @@ class WebSocketHub:
         except (ConnectionResetError, RuntimeError):
             self._clients.discard(ws)
             self._subscriptions.pop(ws, None)
+
+    async def _handle_chat(self, ws: web.WebSocketResponse, msg: dict[str, Any]) -> None:
+        """Forward een chatbericht naar de WebAdapter via de callback."""
+        if not self._on_chat:
+            logger.debug("Chat bericht ontvangen maar geen handler geregistreerd")
+            return
+
+        content = msg.get("content", "")
+        session_id = msg.get("session_id", "")
+        client_id = str(id(ws))
+
+        if not content or not session_id:
+            return
+
+        try:
+            await self._on_chat(client_id, content, session_id)
+        except Exception as e:
+            logger.error("Chat handler fout: {}", e)
 
     async def close_all(self) -> None:
         """Sluit alle verbindingen."""

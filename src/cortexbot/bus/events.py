@@ -24,6 +24,7 @@ class InboundMessage:
     correlation_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     source_message_id: str = ""  # Platform-specifiek message ID (voor reply-to)
     agent_profile: AgentProfile | None = None
+    bypass_debounce: bool = False  # True = direct doorsturen, geen 1,5s buffer
     timestamp: datetime = field(default_factory=datetime.now)
 
 
@@ -34,6 +35,8 @@ class Interrupt:
     content: str
     source: str  # Connection ID
     urgency: str = "normal"  # "low", "normal", "urgent"
+    target_agent: str = ""  # Leeg = broadcast, gezet = alleen die agent ontvangt de interrupt
+    persist: bool = True  # False = ephemeer, niet opslaan in DB en geen outbound notificatie
     timestamp: datetime = field(default_factory=datetime.now)
 
 

@@ -9,7 +9,7 @@ from typing import Any, Callable, Coroutine
 
 from loguru import logger
 
-from cortexbot.bus.events import InboundMessage, OutboundMessage
+from cortexbot.bus.events import Interrupt, InboundMessage, OutboundMessage
 from cortexbot.models.types import Task
 
 # Type alias voor batch key
@@ -33,6 +33,8 @@ class MessageBus:
         self._default_debounce: float = 1.5
         self._max_wait: float = 5.0
         self._bypass_sources: set[str] = set()
+        # Interrupt handler: callback geregistreerd door Cortex
+        self._interrupt_handler: Callable | None = None
         self._pending_batches: dict[BatchKey, list[InboundMessage]] = {}
         self._batch_first_arrival: dict[BatchKey, float] = {}  # monotonic timestamp
         self._debounce_timers: dict[BatchKey, asyncio.Task[None]] = {}
@@ -166,12 +168,23 @@ class MessageBus:
                 await self._ready_batches.put([message])
                 continue
 
+            # bypass_debounce flag: agent-to-agent berichten nooit bufferen
+            if message.bypass_debounce:
+                await self._ready_batches.put([message])
+                continue
+
             key = self._batch_key(message)
 
-            # Als deze key al verwerkt wordt, buffer voor later
+            # Als deze key al verwerkt wordt: injecteer als follow-up interrupt
+            # zodat de lopende agent-loop het bericht direct meepakt.
+            # Niet toevoegen aan busy buffer: de interrupt IS het bericht.
+            # Bij falen valt _inject_followup_interrupt terug op de inbound queue.
             if key in self._processing_keys:
-                self._busy_buffers.setdefault(key, []).append(message)
-                logger.debug("Bericht gebufferd (busy): key={}", key)
+                if self._interrupt_handler and message.task.description.strip():
+                    asyncio.create_task(self._inject_followup_interrupt(message))
+                else:
+                    self._busy_buffers.setdefault(key, []).append(message)
+                    logger.debug("Bericht gebufferd (busy, geen interrupt handler): key={}", key)
                 continue
 
             # Voeg toe aan pending batch
@@ -359,6 +372,72 @@ class MessageBus:
                 # Wacht kort op cancel completion
                 await asyncio.wait(pending, timeout=1.0)
         self._active_tasks.clear()
+
+    # --- Typing indicator / follow-up debounce ---
+
+    async def extend_debounce_for_source(self, source: str) -> int:
+        """Verleng alle lopende debounce-timers voor een source (bijv. bij typing indicator).
+
+        Roep dit aan vanuit een Discord/WhatsApp on_typing event handler.
+        Returns het aantal verlengde timers (0 als er geen pending batch was).
+        """
+        extended = 0
+        for key in list(self._pending_batches.keys()):
+            if key[0] != source:
+                continue
+
+            elapsed = time.monotonic() - self._batch_first_arrival.get(key, time.monotonic())
+            if elapsed >= self._max_wait:
+                continue  # Max wait bereikt, niet meer verlengen
+
+            old_timer = self._debounce_timers.pop(key, None)
+            if old_timer and not old_timer.done():
+                old_timer.cancel()
+
+            delay = self._get_debounce_delay(source)
+            remaining_max = self._max_wait - elapsed
+            effective_delay = min(delay, remaining_max)
+            timer = asyncio.create_task(self._debounce_flush(key, effective_delay))
+            self._debounce_timers[key] = timer
+            logger.debug("Debounce verlengd voor source='{}' key={} ({:.1f}s)", source, key, effective_delay)
+            extended += 1
+
+        return extended
+
+    async def _inject_followup_interrupt(self, message: InboundMessage) -> None:
+        """Injecteer een follow-up bericht als interrupt tijdens lopende verwerking.
+
+        persist=False: geen DB-opslag en geen outbound notificatie — de aanvulling
+        is ephemeer en alleen bedoeld voor de lopende agent-loop iteratie.
+        Bij falen wordt het bericht teruggeplaatst in de inbound queue als fallback.
+        """
+        interrupt = Interrupt(
+            content=f"[aanvulling van gebruiker]: {message.task.description}",
+            source=message.source or "unknown",
+            urgency="low",
+            persist=False,
+        )
+        try:
+            await self._interrupt_handler(interrupt)
+        except Exception as e:
+            logger.warning(
+                "Follow-up interrupt injectie mislukt (source={}), bericht teruggeplaatst: {}",
+                message.source, e,
+            )
+            await self._inbound.put(message)
+
+    # --- Interrupt mechanisme (voor agent-to-agent notificaties) ---
+
+    def register_interrupt_handler(self, handler: Callable) -> None:
+        """Registreer de callback die Interrupt objecten verwerkt (normaal Cortex.inject_interrupt_obj)."""
+        self._interrupt_handler = handler
+
+    async def publish_interrupt(self, interrupt: Interrupt) -> None:
+        """Publiceer een Interrupt naar de geregistreerde handler."""
+        if self._interrupt_handler:
+            await self._interrupt_handler(interrupt)
+        else:
+            logger.warning("Geen interrupt handler geregistreerd op de bus, interrupt genegeerd van {}", interrupt.source)
 
     # --- Reply waiter mechanisme (voor AskUser) ---
 

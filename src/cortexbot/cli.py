@@ -98,6 +98,7 @@ class ConnectionManager:
         for name, agent_data in data.get("agents", {}).items():
             self._agents[name] = AgentProfile(
                 name=name,
+                description=agent_data.get("description", ""),
                 trust_level=TrustLevel(agent_data.get("trust_level", "owner")),
                 permission_level=PermissionLevel(agent_data.get("permission_level", "execute")),
                 allowed_tools=agent_data.get("allowed_tools"),
@@ -211,6 +212,7 @@ class ConnectionManager:
         for name, agent_data in data.get("agents", {}).items():
             self._agents[name] = AgentProfile(
                 name=name,
+                description=agent_data.get("description", ""),
                 trust_level=TrustLevel(agent_data.get("trust_level", "owner")),
                 permission_level=PermissionLevel(agent_data.get("permission_level", "execute")),
                 allowed_tools=agent_data.get("allowed_tools"),
@@ -260,7 +262,6 @@ class ConnectionManager:
 
         Dit is nodig voor WhatsApp om berichten te ontvangen.
         """
-        import json
         import httpx
 
         whatsapp_adapter = self.get_adapter("whatsapp")
@@ -602,7 +603,9 @@ async def _setup_core(
 
     # ManageTasks tool (visuele takenlijst)
     from cortexbot.tools.tasks import ManageTasks
-    tools.register(ManageTasks(cortex.task_tracker))
+    tasks_tool = ManageTasks(cortex.task_tracker)
+    tools.register(tasks_tool)
+    cortex.set_task_tracker(tasks_tool._tracker)
 
     # ManageProcesses tool + process registry injectie
     from cortexbot.tools.processes import ManageProcesses
@@ -709,7 +712,7 @@ async def _setup_core(
 
     # Circadian gate hook: blokkeer outbound messaging buiten werktijd
     if circadian:
-        _GATED_TOOLS = {"send_message", "relay_to_owner", "save_memo"}
+        _GATED_TOOLS = {"send_message"}
 
         async def _circadian_gate(
             data: Any = None, tool_name: str = "", arguments: dict | None = None,
@@ -742,6 +745,26 @@ async def _setup_core(
             name="circadian_gate", priority=10,
         )
 
+    # SendToAgent tool -- inter-agent communicatie (lokaal of via NATS)
+    import sys as _sys
+    from cortexbot.tools.agent_message import SendToAgent
+
+    def _get_nats_bus() -> Any | None:
+        """Haal de NATS bus op uit de geladen extensie (als beschikbaar)."""
+        nats_mod = _sys.modules.get("_nats_state")
+        return getattr(nats_mod, "bus", None) if nats_mod else None
+
+    send_to_agent = SendToAgent(
+        bus=bus,
+        nats_bus_getter=_get_nats_bus,
+        register_result_future=cortex.register_result_future,
+        unregister_result_future=cortex.unregister_result_future,
+    )
+    tools.register(send_to_agent)
+
+    # Registreer cortex als interrupt handler op de bus
+    bus.register_interrupt_handler(cortex.inject_interrupt_obj)
+
     # Extension registry
     extension_registry = None
     if settings.extensions_enabled:
@@ -773,7 +796,8 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
     from cortexbot.brain.io import TaskParser
 
     db, llm, bus, tools, sandbox, cortex, mcp_manager, extension_registry, *_mesh_and_proc = await _setup_core()
-    process_registry = _mesh_and_proc[-1]  # Laatste element is altijd process_registry
+    # Return volgorde: mesh_server, mesh_client, mesh_registry, mesh_config, process_registry, circadian
+    *_mesh, process_registry, circadian = _mesh_and_proc
 
     if rebirth:
         console.print("[yellow]Rebirth: alle state wordt gewist...[/yellow]")
@@ -804,6 +828,18 @@ async def _run_chat(message: str | None = None, rebirth: bool = False, new_sessi
     manage_tool = tools.get("manage_agents")
     if isinstance(manage_tool, ManageAgents):
         manage_tool._on_config_changed = manager.reload_agents
+
+    # Update send_to_agent tool met bekende agent profielen
+    from cortexbot.tools.agent_message import SendToAgent
+    send_to_agent_tool = tools.get("send_to_agent")
+    if isinstance(send_to_agent_tool, SendToAgent):
+        send_to_agent_tool.update_agents(dict(manager._agents))
+
+    # Stel team-awareness in op Cortex (voor system prompt)
+    cortex._agents_info = [
+        {"name": name, "description": profile.description}
+        for name, profile in manager._agents.items()
+    ]
 
     # Koppel contact cache invalidatie aan ManageContacts tool
     from cortexbot.tools.contacts import ManageContacts
@@ -1051,7 +1087,6 @@ async def _serve_stdin_loop(
     Alle output (debug, responses, notificaties) scrollt erboven.
     """
     from prompt_toolkit import PromptSession
-    from prompt_toolkit.formatted_text import HTML
     from prompt_toolkit.history import InMemoryHistory
     from prompt_toolkit.key_binding import KeyBindings
     from prompt_toolkit.patch_stdout import patch_stdout
@@ -1357,8 +1392,6 @@ def _render_boot_dashboard(
     from datetime import datetime as _dt
     from rich.columns import Columns
     from rich.panel import Panel
-    from rich.table import Table
-    from rich.text import Text
 
     ts = _dt.now().strftime("%H:%M:%S")
 
@@ -1385,7 +1418,7 @@ def _render_boot_dashboard(
     identity_lines = [
         f"  Soul         [{_bar(soul_len)}] {soul_len} chars",
         f"  Personality  [{_bar(pers_len)}] {pers_len} chars",
-        f"  Status       [bold green]ONLINE[/bold green] [dim](Serve Modus)[/dim]",
+        "  Status       [bold green]ONLINE[/bold green] [dim](Serve Modus)[/dim]",
     ]
     identity_panel = Panel(
         "\n".join(identity_lines),
@@ -1533,7 +1566,7 @@ async def _run_serve(debug_timing: bool = False) -> None:
                     parts = line.split()
                     if len(parts) >= 2:
                         console.print(f"  PID [bold]{parts[1]}[/bold]  {parts[0]}")
-                console.print(f"\n[dim]Gebruik: kill <PID> om het proces te stoppen[/dim]\n")
+                console.print("\n[dim]Gebruik: kill <PID> om het proces te stoppen[/dim]\n")
             else:
                 console.print("[dim]Geen blokkerende processen gevonden via lsof[/dim]\n")
         except Exception:
@@ -1580,6 +1613,18 @@ async def _run_serve(debug_timing: bool = False) -> None:
     manage_tool = tools.get("manage_agents")
     if isinstance(manage_tool, ManageAgents):
         manage_tool._on_config_changed = manager.reload_agents
+
+    # Update send_to_agent tool met bekende agent profielen
+    from cortexbot.tools.agent_message import SendToAgent
+    send_to_agent_tool = tools.get("send_to_agent")
+    if isinstance(send_to_agent_tool, SendToAgent):
+        send_to_agent_tool.update_agents(dict(manager._agents))
+
+    # Stel team-awareness in op Cortex (voor system prompt)
+    cortex._agents_info = [
+        {"name": name, "description": profile.description}
+        for name, profile in manager._agents.items()
+    ]
 
     # Koppel contact cache invalidatie aan ManageContacts tool
     from cortexbot.tools.contacts import ManageContacts
@@ -2438,7 +2483,7 @@ def _handle_db_error(e: Exception) -> None:
                 parts = line.split()
                 if len(parts) >= 2:
                     console.print(f"  PID [bold]{parts[1]}[/bold]  {parts[0]}")
-            console.print(f"\n[dim]Gebruik: kill <PID> om het proces te stoppen[/dim]\n")
+            console.print("\n[dim]Gebruik: kill <PID> om het proces te stoppen[/dim]\n")
     except Exception:
         console.print(f"[dim]Check handmatig: lsof {settings.db_path}[/dim]\n")
 
@@ -2595,7 +2640,7 @@ def agents() -> None:
             if allowed:
                 console.print(f"    tools: alleen {', '.join(allowed)}")
             else:
-                console.print(f"    tools: [dim]geen (leeg whitelist)[/dim]")
+                console.print("    tools: [dim]geen (leeg whitelist)[/dim]")
         if blocked:
             console.print(f"    blocked: {', '.join(blocked)}")
 
@@ -2603,7 +2648,7 @@ def agents() -> None:
         if spawn:
             console.print(f"    spawn: {', '.join(spawn)}")
         else:
-            console.print(f"    spawn: [dim]niet toegestaan[/dim]")
+            console.print("    spawn: [dim]niet toegestaan[/dim]")
 
         # Limieten
         console.print(f"    limieten: {max_iter} iteraties, {max_tokens:,} tokens/taak")
@@ -2685,7 +2730,7 @@ def purposes() -> None:
         if last_pulse:
             console.print(f"  [dim]Laatste pulse: {last_pulse} (#{pulse_count})[/dim]")
         else:
-            console.print(f"  [dim]Nog geen pulse uitgevoerd[/dim]")
+            console.print("  [dim]Nog geen pulse uitgevoerd[/dim]")
         console.print()
 
         for p in purposes:
@@ -2707,7 +2752,7 @@ def purposes() -> None:
                 f"laatste: {p['last_run']}"
             )
             if p["would_trigger"]:
-                console.print(f"    [green]zou nu triggeren[/green]")
+                console.print("    [green]zou nu triggeren[/green]")
             elif p["block_reason"]:
                 console.print(f"    [dim]blokkade: {p['block_reason']}[/dim]")
             console.print()

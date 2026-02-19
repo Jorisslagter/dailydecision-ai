@@ -1,0 +1,27 @@
+id: weekly-partner-review
+name: Wekelijkse Partner Review
+prompt_template: 'Voer de wekelijkse partner review uit:
+
+  1. Reflecteer op de afgelopen week: heb ik pro-actief gehandeld?
+
+  2. Check mijn acties: hoeveel ideeën heb ik gebracht? Hoeveel keer pro-actief gesignaleerd?
+
+  3. Identificeer 1 ding om volgende week beter te doen
+
+  4. Vraag feedback: stuur een bericht aan Joris met "Hoe was ik deze week? Wat kan
+  ik verbeteren?"
+
+  5. Update het partner manifest met lessen geleerd
+
+
+  Zet de context field:
+
+  weekly_review_completed: true'
+description: 'Wekelijks reflecteren: was ik deze week een goede partner? Wat kan ik
+  verbeteren?'
+conditions:
+- type: day_of_week
+  value: fri
+priority: 3
+max_daily_runs: 1
+cooldown_minutes: 10080

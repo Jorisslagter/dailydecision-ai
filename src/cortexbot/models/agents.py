@@ -36,6 +36,7 @@ class AgentProfile:
     """
 
     name: str  # "main", "public", "assistant"
+    description: str = ""  # Korte beschrijving van de rol/specialisatie
     trust_level: TrustLevel = TrustLevel.OWNER
     permission_level: PermissionLevel = PermissionLevel.EXECUTE
     allowed_tools: list[str] | None = None  # None = alles, lijst = whitelist

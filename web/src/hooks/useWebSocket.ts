@@ -99,5 +99,11 @@ export function useWebSocket() {
     }
   }, [])
 
-  return { connected, subscribe }
+  const send = useCallback((data: Record<string, unknown>) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(data))
+    }
+  }, [])
+
+  return { connected, subscribe, send }
 }

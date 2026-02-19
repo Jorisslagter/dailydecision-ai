@@ -1,16 +1,6 @@
 id: start-day
 name: Ochtend Briefing
 prefetch:
-  accounts:
-    command: gog auth list --json
-  calendar:
-    command: gog cal events list --from today --to tomorrow --json
-    after: accounts
-    for_each: accounts
-  inbox:
-    command: gog gmail messages search 'is:unread newer_than:12h' --max 10 --json
-    after: accounts
-    for_each: accounts
   memos:
     tool: manage_memos
     args:
@@ -23,12 +13,11 @@ prefetch:
 prompt_template: >
   De werkdag begint. Geef een ochtend-briefing op basis van deze data:
 
-  Agenda vandaag: {calendar}
-  Inbox highlights: {inbox}
   Openstaande memo's: {memos}
   Herinneringen: {memory}
 
-  Geef een kort, actionable overzicht. Begin met de agenda.
+  Haal zelf de agenda en inbox op via gog_exec (family.slagter@gmail.com en info@triveholding.nl).
+  Geef een kort, actionable overzicht.
 description: Automatische ochtend-briefing met agenda, inbox en taken
 conditions:
 - type: circadian_phase

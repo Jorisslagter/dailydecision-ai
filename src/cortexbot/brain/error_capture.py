@@ -5,11 +5,69 @@ from __future__ import annotations
 import json
 import re
 import traceback
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from loguru import logger
 
 from cortexbot.store.database import Database
+
+# Maximaal aantal warnings in de in-memory buffer
+_MAX_WARNING_BUFFER = 200
+
+# Alleen warnings van deze module-prefixes meenemen (voorkomt ruis van externe libs)
+_CAPTURE_PREFIXES = ("cortexbot.",)
+
+
+@dataclass
+class _BufferedWarning:
+    subsystem: str
+    message: str
+    timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
+
+
+class WarningBuffer:
+    """In-memory circulaire buffer voor recente logger.warning() aanroepen.
+
+    Wordt als loguru sink geregistreerd zodat alle subsystemen automatisch
+    worden gemonitord door de healer -- zonder dat subsystemen iets hoeven
+    te weten van ErrorCapture.
+    """
+
+    def __init__(self, maxlen: int = _MAX_WARNING_BUFFER) -> None:
+        # deque is thread-safe voor append/pop op CPython
+        self._buffer: deque[_BufferedWarning] = deque(maxlen=maxlen)
+
+    def __call__(self, message: Any) -> None:
+        """Loguru sink interface -- aangeroepen voor elke WARNING+ log."""
+        record = message.record
+        module: str = record["name"] or ""
+        # Filter op cortexbot modules om externe-lib ruis te vermijden
+        if not any(module.startswith(p) for p in _CAPTURE_PREFIXES):
+            return
+        subsystem = module.split(".")[-1]
+        self._buffer.append(_BufferedWarning(
+            subsystem=subsystem,
+            message=record["message"][:500],
+        ))
+
+    def get_recent(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Recente warnings als dicts compatible met error_log schema."""
+        recent = list(self._buffer)[-limit:]
+        return [
+            {
+                "id": -(i + 1),  # Negatieve ID om te onderscheiden van DB entries
+                "subsystem": w.subsystem,
+                "error_type": "Warning",
+                "message": w.message,
+                "occurrence_count": 1,
+                "resolved": 0,
+                "timestamp": w.timestamp,
+            }
+            for i, w in enumerate(reversed(recent))
+        ]
 
 # Patronen die gemaskeerd worden in context en stack traces
 _SENSITIVE_PATTERNS = re.compile(
@@ -28,6 +86,11 @@ class ErrorCapture:
 
     def __init__(self, db: Database) -> None:
         self._db = db
+        self._warning_buffer: WarningBuffer | None = None
+
+    def attach_warning_buffer(self, buf: WarningBuffer) -> None:
+        """Koppel een WarningBuffer zodat get_unresolved() ook warnings bevat."""
+        self._warning_buffer = buf
 
     async def capture(
         self,
@@ -92,13 +155,23 @@ class ErrorCapture:
             logger.warning("Error capture zelf gefaald: {}", e)
 
     async def get_unresolved(self, limit: int = 5) -> list[dict[str, Any]]:
-        """Haal de frequentste onopgeloste errors op."""
-        return await self._db.query(
+        """Haal de frequentste onopgeloste errors + recente subsysteem-warnings op."""
+        db_errors = await self._db.query(
             "error_log",
             where="resolved = 0",
             order_by="occurrence_count DESC, timestamp DESC",
             limit=limit,
         )
+        if self._warning_buffer:
+            # Voeg recente warnings toe die nog niet in DB zitten
+            db_messages = {e["message"] for e in db_errors}
+            buffered = [
+                w for w in self._warning_buffer.get_recent(limit=limit)
+                if w["message"] not in db_messages
+            ]
+            combined = db_errors + buffered
+            return combined[:limit]
+        return db_errors
 
     async def mark_resolved(self, error_id: int, insight_id: str = "") -> None:
         """Markeer een error als opgelost na cerebellum reflectie."""

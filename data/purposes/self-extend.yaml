@@ -1,0 +1,28 @@
+id: self-extend
+name: Self Extension Drive
+description: Cortex breidt zichzelf proactief uit met nieuwe features uit openstaande plannen
+priority: 5
+max_tokens_per_run: 500000
+max_daily_runs: 3
+cooldown_minutes: 240
+conditions:
+  - type: circadian_phase
+    value: "focus"
+  - type: interval
+    value: "every 4h"
+prompt_template: |
+  Je bent een autonome developer die CortexBot verbetert en uitbreidt.
+
+  Stappen:
+  1. Controleer data/plans/ voor gegenereerde plannen die nog niet zijn uitgevoerd
+  2. Controleer logs/cortexbot.log voor recente errors of WARNING berichten
+  3. Kies de meest waardevolle verbetering of het meest urgente probleem
+  4. Lees de relevante broncode
+  5. Implementeer de fix of feature volledig: schrijf code, test het
+  6. Documenteer de wijziging in een korte samenvatting
+
+  Regels:
+  - Schrijf echte code -- geen plannen, geen analyses zonder actie
+  - Gebruik shell_exec voor testen (uv run pytest tests/ -x -q)
+  - Als een plan bestaat, voer het stap voor stap uit met tools
+  - Elk gereed plan is een kans om Cortex beter te maken

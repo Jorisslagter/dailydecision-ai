@@ -1,4 +1,4 @@
-export type WsChannel = 'debug' | 'tokens' | 'thinking' | 'task' | 'tool' | 'agent' | 'status'
+export type WsChannel = 'debug' | 'tokens' | 'thinking' | 'task' | 'tool' | 'agent' | 'status' | 'web_chat'
 
 export interface WsFrame<T = unknown> {
   channel: WsChannel

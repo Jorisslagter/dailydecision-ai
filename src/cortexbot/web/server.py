@@ -14,6 +14,7 @@ from cortexbot.web.ws import WebSocketHub
 
 if TYPE_CHECKING:
     from cortexbot.brain.cortex import Cortex
+    from cortexbot.brain.hypothalamus import Hypothalamus
     from cortexbot.bus.queue import MessageBus
     from cortexbot.store.database import Database
 
@@ -36,6 +37,8 @@ class DashboardServer:
         host: str = "127.0.0.1",
         port: int = 8420,
         api_token: str = "",
+        hypothalamus: Hypothalamus | None = None,
+        restart_event: asyncio.Event | None = None,
     ) -> None:
         self._cortex = cortex
         self._db = db
@@ -43,6 +46,8 @@ class DashboardServer:
         self._host = host
         self._port = port
         self._api_token = api_token
+        self._hypothalamus = hypothalamus
+        self._restart_event = restart_event
 
         self._ws_hub = WebSocketHub()
         self._app = web.Application(middlewares=[self._error_middleware])
@@ -51,6 +56,11 @@ class DashboardServer:
 
         # Bewaar originele callbacks voor cleanup
         self._original_callbacks: dict[str, Any] = {}
+
+    @property
+    def ws_hub(self) -> WebSocketHub:
+        """Publieke toegang tot de WebSocket hub."""
+        return self._ws_hub
 
     @web.middleware
     async def _error_middleware(
@@ -82,6 +92,8 @@ class DashboardServer:
         self._app["cortex"] = self._cortex
         self._app["bus"] = self._bus
         self._app["ws_hub"] = self._ws_hub
+        self._app["hypothalamus"] = self._hypothalamus
+        self._app["restart_event"] = self._restart_event
 
         # API routes
         setup_routes(self._app)

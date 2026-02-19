@@ -65,7 +65,7 @@ ROLE_CONFIG: dict[str, dict[str, Any]] = {
         ],
     },
     "researcher": {"timeout": 45, "max_tokens": 15_000, "max_iterations": 5, "max_cost": 0.10},
-    "healer": {"timeout": 60, "max_tokens": 100_000, "max_iterations": 10, "max_cost": 10.00},
+    "healer": {"timeout": 300, "max_tokens": 1_000_000, "max_iterations": 10, "max_cost": 10.00},
     "default": {"timeout": 60, "max_tokens": 25_000, "max_iterations": 10, "max_cost": 0.25},
 }
 

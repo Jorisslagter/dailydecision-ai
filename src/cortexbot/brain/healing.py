@@ -273,6 +273,7 @@ def assess_healing(
     budget_remaining: int,
     tracker: HealingTracker,
     perf_issues: list[str] | None = None,
+    recent_system_errors: list[dict] | None = None,
 ) -> HealingDecision:
     """Bepaal of healing nodig en verantwoord is.
 
@@ -321,12 +322,10 @@ def assess_healing(
     elif result.success and error_warnings:
         severity = HealingSeverity.MODERATE
         reason = f"taak geslaagd maar {len(error_warnings)} ERROR-level log(s)"
-    elif result.success and repeated_patterns > 0:
+    elif result.success and warn_warnings:
+        rep = f", {repeated_patterns} herhaald patroon" if repeated_patterns else ""
         severity = HealingSeverity.MODERATE
-        reason = f"taak geslaagd maar {repeated_patterns} herhaald warning patroon(en)"
-    elif len(warn_warnings) <= 2 and not result.errors:
-        severity = HealingSeverity.MINOR
-        reason = f"{len(warn_warnings)} warning(s) -- alleen loggen"
+        reason = f"taak geslaagd maar {len(warn_warnings)} warning(s){rep}"
     else:
         severity = HealingSeverity.MINOR
         reason = "geen significante problemen"
@@ -342,6 +341,11 @@ def assess_healing(
             severity = HealingSeverity.MODERATE
             perf_escalated = True
         reason = f"{reason} + {len(perf_issues)} performance issue(s)"
+
+    # Onopgeloste system errors (ErrorCapture) bumpen naar minimaal MODERATE
+    if recent_system_errors and severity == HealingSeverity.MINOR:
+        severity = HealingSeverity.MODERATE
+        reason = f"{reason} + {len(recent_system_errors)} onopgeloste system error(s)"
 
     # Alleen healen bij MODERATE of CRITICAL
     should_heal = severity in (HealingSeverity.MODERATE, HealingSeverity.CRITICAL)
@@ -367,7 +371,7 @@ def assess_healing(
         )
 
     # Bouw context voor de healer (gesanitized)
-    context = _build_healing_context(result, warnings, perf_issues)
+    context = _build_healing_context(result, warnings, perf_issues, recent_system_errors)
 
     tracker.record_attempt(fingerprint)
 
@@ -394,12 +398,17 @@ def _build_healing_context(
     result: CycleResult,
     warnings: list[WarningEvent],
     perf_issues: list[str] | None = None,
+    recent_system_errors: list[dict] | None = None,
 ) -> str:
     """Bouw een gesanitized context string voor de healer."""
     lines = []
     lines.append(f"Taak ID: {result.task_id}")
     lines.append(f"Success: {result.success}")
     lines.append(f"Iteraties: {result.iterations}")
+
+    if result.step_failure_context:
+        lines.append("\n## Op welke stap ging het mis")
+        lines.append(result.step_failure_context)
 
     if result.errors:
         lines.append("\nErrors:")
@@ -415,5 +424,14 @@ def _build_healing_context(
         lines.append("\nPerformance issues:")
         for issue in perf_issues[:5]:
             lines.append(f"  - {issue}")
+
+    if recent_system_errors:
+        lines.append("\nOnopgeloste system errors (error_log):")
+        for e in recent_system_errors[:3]:
+            lines.append(
+                f"  - [{e.get('subsystem', '?')}] {e.get('error_type', '?')}: "
+                f"{_sanitize(e.get('message', '')[:150])} "
+                f"(x{e.get('occurrence_count', 1)})"
+            )
 
     return "\n".join(lines)

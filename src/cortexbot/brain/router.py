@@ -119,6 +119,15 @@ class Router:
         tier_bias: extra score offset (bijv. van hormonaal systeem).
         APEX kan niet bereikt worden door alleen tier_bias.
         """
+        # Expliciete tier hint vanuit de taak context (bijv. dashboard inject)
+        tier_hint = task.context.get("tier_hint", "").lower()
+        if tier_hint == "light":
+            return ModelTier.LIGHT
+        elif tier_hint == "medium":
+            return ModelTier.MEDIUM
+        elif tier_hint == "heavy":
+            return ModelTier.HEAVY
+
         # Gebruik originele gebruikersinvoer voor classificatie (skill templates zijn te lang/complex)
         desc = task.original_description or task.description
         desc_lower = desc.lower()
@@ -297,7 +306,7 @@ class Router:
         self._budget.suspended = True
         logger.info("Budget volledig uitgeschakeld voor deze taak")
 
-    async def record_usage(self, tier: ModelTier, tokens: int, cost_usd: float = 0.0) -> None:
+    async def record_usage(self, tier: ModelTier, tokens: int, cost_usd: float = 0.0, model: str = "") -> None:
         """Registreer token + cost verbruik. Reset budget automatisch bij dagwisseling."""
         today = date.today().isoformat()
         if today != self._budget_date:
@@ -311,6 +320,7 @@ class Router:
             "tier": tier.value,
             "tokens_used": tokens,
             "cost_usd": cost_usd,
+            "model": model,
         })
         logger.debug(
             "Tokens: {} ({}) ${:.4f} | dag: ${:.4f}/${:.2f} | taak: ${:.4f}/{:.2f}",

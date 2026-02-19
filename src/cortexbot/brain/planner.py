@@ -447,3 +447,170 @@ class Planner:
             risks=parsed.get("risks", []),
             estimated_iterations=parsed.get("estimated_iterations", len(steps) * 2),
         )
+
+
+# ---------------------------------------------------------------------------
+# StepTracker -- stap-niveau tracking voor de agent loop
+# ---------------------------------------------------------------------------
+
+_MAX_ERROR_LENGTH = 200
+_MAX_ERRORS_PER_STEP = 10
+
+
+@dataclass
+class ActiveStep:
+    description: str
+    idx: int             # 0-based
+    total: int
+    errors: list[str] = field(default_factory=list)
+    tool_calls: int = 0
+    retries: int = 0
+    status: str = "active"   # active | completed | failed | skipped
+
+
+class StepTracker:
+    """Bijhoudt welke stap actief is, fouten per stap, en biedt context aan healer en LLM."""
+
+    def __init__(self, plan: Plan | None = None) -> None:
+        self._mode = "plan" if plan else "tasks"
+        self._history: list[ActiveStep] = []
+        self._current: ActiveStep | None = None
+
+        if plan:
+            total = len(plan.steps)
+            self._total = total
+            if total > 0:
+                self._current = ActiveStep(
+                    description=plan.steps[0].description,
+                    idx=0,
+                    total=total,
+                )
+        else:
+            self._total = 0   # groeit dynamisch via task callbacks
+
+    # ── Plan-modus: aangeroepen vanuit _run_agent_loop ──
+
+    def record_tool_call(self) -> None:
+        if self._current:
+            self._current.tool_calls += 1
+
+    def record_error(self, error: str) -> None:
+        if self._current:
+            if len(self._current.errors) < _MAX_ERRORS_PER_STEP:
+                self._current.errors.append(error[:_MAX_ERROR_LENGTH])
+            self._current.status = "failed"
+
+    def record_retry(self) -> None:
+        if self._current:
+            self._current.retries += 1
+
+    def advance(self, skipped: bool = False) -> None:
+        if self._current:
+            if self._current.status == "active":
+                self._current.status = "skipped" if skipped else "completed"
+            self._history.append(self._current)
+            next_idx = self._current.idx + 1
+            if next_idx < self._total:
+                self._current = ActiveStep(
+                    description="",   # wordt gezet via set_current_description
+                    idx=next_idx,
+                    total=self._total,
+                )
+            else:
+                self._current = None
+
+    def set_current_description(self, description: str) -> None:
+        """Zet de beschrijving van de huidige stap (uit plan.steps[idx])."""
+        if self._current:
+            self._current.description = description[:200]
+
+    @property
+    def current_idx(self) -> int:
+        return self._current.idx if self._current else -1
+
+    @property
+    def is_complete(self) -> bool:
+        return self._current is None and len(self._history) > 0
+
+    # ── Task-modus: callback van TaskTracker ──
+
+    def on_task_status_change(self, subject: str, status: str) -> None:
+        if status == "in_progress":
+            if self._current and self._current.status == "active":
+                self._current.status = "completed"
+                self._history.append(self._current)
+            self._total += 1
+            self._current = ActiveStep(
+                description=subject[:200],
+                idx=len(self._history),
+                total=self._total,
+            )
+        elif status == "completed" and self._current:
+            if self._current.description == subject[:200]:
+                self._current.status = "completed"
+                self._history.append(self._current)
+                self._current = None
+
+    # ── Output voor healer, LLM en logs ──
+
+    @property
+    def has_errors(self) -> bool:
+        return any(s.errors for s in self._history) or (
+            bool(self._current and self._current.errors)
+        )
+
+    def failure_context(self) -> str:
+        """Geformatteerde stap-context voor de healer."""
+        lines = []
+        all_steps = self._history + ([self._current] if self._current else [])
+        symbols = {"completed": "✓", "failed": "✗", "skipped": "~", "active": "►"}
+        for s in all_steps:
+            symbol = symbols.get(s.status, "?")
+            line = f"  {symbol} Stap {s.idx + 1}/{s.total}: '{s.description}' [{s.status}]"
+            for e in s.errors:
+                line += f"\n      Fout: {e}"
+            if s.retries:
+                line += f"\n      Geprobeerd: {s.retries + 1}x"
+            lines.append(line)
+        return "\n".join(lines) if lines else ""
+
+    def resume_from(self, idx: int, plan: "Plan") -> None:
+        """Herstel StepTracker naar de juiste staat voor een healing retry.
+
+        Markeert stappen 0..idx-1 als completed, zet de huidige stap op idx.
+        """
+        if idx < 0 or idx >= len(plan.steps):
+            logger.warning(
+                "StepTracker.resume_from: ongeldige idx={}, plan heeft {} stappen -- volledige herstart",
+                idx, len(plan.steps),
+            )
+            return
+        self._history.clear()
+        for i in range(idx):
+            self._history.append(ActiveStep(
+                description=plan.steps[i].description,
+                idx=i,
+                total=self._total,
+                status="completed",
+            ))
+        self._current = ActiveStep(
+            description=plan.steps[idx].description,
+            idx=idx,
+            total=self._total,
+            # status="active" is de standaard -- stap wordt opnieuw geprobeerd
+        )
+
+    def resume_prompt(self) -> str:
+        """Injecteer na healing zodat Cortex weet waar hij verdergaat."""
+        current = self._current
+        if not current:
+            return ""
+        done = [s for s in self._history if s.status == "completed"]
+        parts = [f"Je was bezig met stap {current.idx + 1}/{current.total}: '{current.description}'."]
+        if done:
+            done_desc = ", ".join(f"'{s.description}'" for s in done)
+            parts.append(f"Al afgerond: {done_desc}.")
+        if current.errors:
+            parts.append(f"Dit mislukte de vorige keer: {current.errors[-1]}")
+        parts.append("Ga direct verder vanaf deze stap.")
+        return " ".join(parts)

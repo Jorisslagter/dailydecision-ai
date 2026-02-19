@@ -19,6 +19,11 @@ from cortexbot.store.database import Database
 if TYPE_CHECKING:
     from cortexbot.brain.llm import LLMClient
 
+# Configuratie voor search_history
+_HISTORY_SEARCH_DAYS = 90        # Zoekvenster in dagen
+_HISTORY_SEARCH_ROWS = 500       # Max rijen ophalen vóór similarity check (performance)
+_HISTORY_SIMILARITY_THRESHOLD = 0.55  # Minimum cosine similarity (hoog genoeg om gerelateerde-maar-andere taken te filteren)
+
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
     """Bereken cosine similarity tussen twee vectoren."""
@@ -171,13 +176,21 @@ class Hippocampus:
 
     # --- Recall ---
 
-    async def recall(self, query: str, limit: int = 5) -> list[Memory]:
+    async def recall(
+        self,
+        query: str,
+        limit: int = 5,
+        embedding: list[float] | None = None,
+    ) -> list[Memory]:
         """Zoek relevante herinneringen via semantic search met keyword fallback.
 
         Strategie:
         1. Probeer embedding-based semantic search (cosine similarity)
         2. Fallback naar keyword search als embeddings niet beschikbaar zijn
         3. Combineer en dedupliceer resultaten
+
+        Args:
+            embedding: Voorberekende embedding om te hergebruiken (optioneel).
         """
         await self._cleanup_expired()
 
@@ -187,7 +200,7 @@ class Hippocampus:
         memories: list[Memory] = []
 
         # Poging 1: Semantic search via embeddings
-        semantic_results = await self._semantic_recall(query, limit)
+        semantic_results = await self._semantic_recall(query, limit, precomputed_embedding=embedding)
         if semantic_results:
             memories.extend(semantic_results)
 
@@ -221,12 +234,17 @@ class Hippocampus:
 
         return memories
 
-    async def _semantic_recall(self, query: str, limit: int) -> list[Memory]:
+    async def _semantic_recall(
+        self,
+        query: str,
+        limit: int,
+        precomputed_embedding: list[float] | None = None,
+    ) -> list[Memory]:
         """Zoek memories via embedding cosine similarity."""
         if not self._llm:
             return []
 
-        query_embedding = await self._llm.embed(query)
+        query_embedding = precomputed_embedding or await self._llm.embed(query)
         if not query_embedding:
             return []
 
@@ -266,7 +284,7 @@ class Hippocampus:
 
     async def _keyword_recall(self, query: str, limit: int) -> list[Memory]:
         """Oorspronkelijke keyword-based search."""
-        keywords = query.lower().split()
+        keywords = query.lower().split()[:50]  # SQLite expression tree limit
         if not keywords:
             return []
 
@@ -483,6 +501,107 @@ class Hippocampus:
         if deleted:
             logger.debug("{} verlopen memories opgeruimd", deleted)
         return deleted
+
+    # --- Conversatiehistorie vectorisatie ---
+
+    async def embed_query(self, query: str) -> list[float] | None:
+        """Wrapper rond LLM embed -- encapsuleert embed-aanroepen voor callers."""
+        if not self._llm or not query.strip():
+            return None
+        try:
+            return await self._llm.embed(query)
+        except Exception as e:
+            logger.warning("embed_query mislukt: {}", e)
+            return None
+
+    async def index_message(self, row_id: int, content: str) -> None:
+        """Vectoriseer een conversation_history bericht en sla embedding op.
+
+        Bedoeld als achtergrondtaak via asyncio.create_task -- nooit raising.
+        """
+        if not self._llm:
+            return
+        try:
+            embedding = await self._llm.embed(content)
+            if not embedding:
+                return
+            blob = _embedding_to_blob(embedding)
+            await self._db.execute(
+                "UPDATE conversation_history SET embedding = ? WHERE id = ?",
+                (blob, row_id),
+            )
+            logger.debug("Embedding opgeslagen voor conversation_history row {}", row_id)
+        except Exception as e:
+            logger.warning("index_message mislukt voor row {}: {}", row_id, e)
+
+    async def search_history(
+        self,
+        query: str,
+        limit: int = 5,
+        exclude_session_id: str | None = None,
+        embedding: list[float] | None = None,
+    ) -> list[dict]:
+        """Doorzoek conversation_history semantisch via cosine similarity.
+
+        Args:
+            query: Zoekterm.
+            limit: Max aantal resultaten.
+            exclude_session_id: Huidige sessie overslaan (zelfde gesprek).
+            embedding: Voorberekende embedding om te hergebruiken.
+
+        Returns:
+            Lijst van dicts met role, content, session_id, created_at, similarity.
+        """
+        if not self._llm:
+            return []
+
+        try:
+            query_emb = embedding or await self._llm.embed(query)
+            if not query_emb:
+                return []
+
+            # Begrens tot de laatste _HISTORY_SEARCH_ROWS rijen voor performance
+            rows = await self._db.execute_raw(
+                "SELECT id, role, content, session_id, created_at, embedding "
+                "FROM conversation_history "
+                "WHERE embedding IS NOT NULL "
+                "  AND role IN ('user', 'assistant') "
+                "  AND created_at > datetime('now', ?) "
+                "ORDER BY id DESC "
+                "LIMIT ?",
+                (f"-{_HISTORY_SEARCH_DAYS} days", _HISTORY_SEARCH_ROWS),
+            )
+            if not rows:
+                return []
+
+            scored: list[tuple[float, dict]] = []
+            for row in rows:
+                if exclude_session_id and row["session_id"] == exclude_session_id:
+                    continue
+                try:
+                    row_emb = _blob_to_embedding(row["embedding"])
+                    if len(query_emb) != len(row_emb):
+                        continue  # model-mismatch
+                    score = _cosine_similarity(query_emb, row_emb)
+                    if score >= _HISTORY_SIMILARITY_THRESHOLD:
+                        scored.append((score, row))
+                except (struct.error, ValueError):
+                    continue
+
+            scored.sort(key=lambda x: x[0], reverse=True)
+            return [
+                {
+                    "role": r["role"],
+                    "content": r["content"],
+                    "session_id": r["session_id"],
+                    "created_at": r["created_at"],
+                    "similarity": score,
+                }
+                for score, r in scored[:limit]
+            ]
+        except Exception as e:
+            logger.warning("search_history mislukt: {}", e)
+            return []
 
     # --- Embedding helpers ---
 

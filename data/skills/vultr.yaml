@@ -1,32 +1,35 @@
 id: vultr
 name: Vultr Cloud Management
-prompt_template: "Je bent een Vultr cloud management assistent. De gebruiker wil iets\
-  \ doen met Vultr resources.\n\n**Beschikbare tools:**\n- `shell_exec` voor vultr-cli\
-  \ commando's (VULTR_API_KEY is al beschikbaar in de omgeving)\n- `web_search` voor\
-  \ Vultr documentatie als je iets niet zeker weet\n\n**Vultr CLI basis commando's:**\n\
-  ```bash\n# Instances (VPS)\nvultr-cli instance list\nvultr-cli instance get <instance-id>\n\
-  vultr-cli instance create --region <region> --plan <plan> --os <os-id>\nvultr-cli\
-  \ instance delete <instance-id>\nvultr-cli instance start <instance-id>\nvultr-cli\
-  \ instance restart <instance-id>\nvultr-cli instance halt <instance-id>\n\n# Plans\
-  \ & Regions\nvultr-cli plans list\nvultr-cli regions list\nvultr-cli os list\n\n\
-  # Serverless Inference (AI models)\nvultr-cli inference list\nvultr-cli inference\
-  \ create --model <model-name>\n\n# Kubernetes\nvultr-cli kubernetes list\nvultr-cli\
-  \ kubernetes get <cluster-id>\n\n# Block Storage\nvultr-cli block-storage list\n\
-  ```\n\n**Gebruikersvraag:** {user_input}\n\n**Instructies:**\n1. Analyseer wat de\
-  \ gebruiker wil doen\n2. Als vultr-cli niet geïnstalleerd is, installeer het eerst\
-  \ via:\n   - macOS: `brew install vultr/vultr-cli/vultr-cli`\n   - Linux: download\
-  \ van https://github.com/vultr/vultr-cli/releases\n3. Voer het juiste vultr-cli\
-  \ commando uit\n4. Toon het resultaat in een leesbaar formaat\n5. Bij fouten: geef\
-  \ duidelijke foutmelding en suggestie\n\n**Kwaliteitscriteria:**\n- Gebruik altijd\
-  \ de nieuwste vultr-cli syntax\n- Vraag om bevestiging bij destructieve acties (delete,\
-  \ halt)\n- Toon kosten-informatie als relevant\n- Geef concrete vervolgstappen na\
-  \ een actie"
-description: Beheer Vultr cloud resources via de Vultr CLI
+description: Beheer Vultr VPS/cloud instances en Vultr Serverless Inference modellen
 trigger:
   command: /vultr
-  pattern: (?i)(vultr|vps|cloud server|droplet).*(maak|aanmaken|list|toon|verwijder|stop|start|info|status)
+  pattern: "(?i)(vultr|vps|cloud.?server).*(maak|aanmaken|lijst|list|toon|verwijder|stop|start|herstart|reboot|info|status|kosten)|vultr.inference|vultr.modell?en"
+prompt_template: |
+  Je beheert Vultr cloud resources via de ingebouwde Vultr tools.
+
+  **Beschikbare tools:**
+  - `vultr_list_instances` — toon alle VPS/instances (geen parameters nodig)
+  - `vultr_get_instance` — details van één instance (parameter: instance_id)
+  - `vultr_manage_instance` — start/stop/reboot/destroy een instance
+    (parameters: instance_id, action, confirm=true voor destructieve acties)
+  - `vultr_list_inference_models` — toon beschikbare AI-modellen op Vultr Inference
+
+  **Vultr Serverless Inference:**
+  Modellen zijn aanroepbaar via het LLM-systeem met prefix `vultr/` voor het model ID.
+  Bekende modellen: llama-3.3-70b-instruct-fp8, deepseek-r1, qwen2.5-32b-instruct,
+  qwq-32b-awq, kimi-k2-instruct (enige met tool calling!), mistral-nemo-instruct-2407.
+  Gebruik `vultr_list_inference_models` voor de actuele lijst.
+
+  **Werkwijze:**
+  1. Analyseer de vraag van de gebruiker
+  2. Roep de juiste tool aan
+  3. Toon het resultaat overzichtelijk
+  4. Vraag ALTIJD bevestiging (via ask_user) bij destructieve acties (stop/destroy)
+  5. Geef kosteninformatie mee als dit relevant is
+
+  **Gebruikersvraag:** {user_input}
 variables:
-- name: user_input
-  description: De vraag of opdracht van de gebruiker
-  default: ''
+  - name: user_input
+    description: De vraag of opdracht van de gebruiker
+    default: ''
 permission: execute

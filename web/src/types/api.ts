@@ -96,6 +96,35 @@ export interface QueryResult {
   elapsed_ms: number
 }
 
+export interface Connection {
+  id: string
+  adapter_type: string
+  agent: string
+  enabled: boolean
+  scope: string
+  interrupt_policy: string
+  permissions: { read: boolean; write: boolean; trigger: boolean; signal: boolean }
+  settings: Record<string, unknown>
+}
+
+export interface MeshPeer {
+  id: string
+  tailscale_hostname: string
+  api_port: number
+  status: 'online' | 'offline' | 'unknown'
+  last_seen?: string
+  version?: string
+  capabilities?: { hardware: string[]; services: string[]; tags: string[] }
+}
+
+export interface MeshNodeConfig {
+  id: string
+  name: string
+  role: string
+  api_port: number
+  capabilities: { hardware: string[]; services: string[]; tags: string[] }
+}
+
 export interface StatusData {
   cycle_count_today: number
   cycle_success_today: number
@@ -110,5 +139,7 @@ export interface StatusData {
   recent_cycles: Cycle[]
   active_sessions: Session[]
   tier_tokens: Record<string, number>
+  model_tokens: Record<string, number>
+  model_cost: Record<string, number>
   [key: string]: unknown
 }

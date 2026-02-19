@@ -152,7 +152,7 @@ class KnowledgeExtractor:
                 ],
                 model=self._model,
                 temperature=0.2,
-                max_tokens=512,
+                max_tokens=1024,
                 caller="knowledge_extractor",
             )
 
@@ -163,6 +163,11 @@ class KnowledgeExtractor:
             # Strip markdown code fences
             if raw.startswith("```"):
                 raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+
+            # Reasoning modellen sturen preamble tekst voor de JSON — extraheer JSON-block
+            json_start = raw.find("{")
+            if json_start > 0:
+                raw = raw[json_start:]
 
             try:
                 data = json.loads(raw)

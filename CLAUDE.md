@@ -21,11 +21,11 @@ Python 3.12 async AI-agent met brein-geïnspireerde architectuur. UV als package
 
 **Brain modules** (`src/cortexbot/brain/`): cortex (orchestrator), amygdala (risico), hippocampus (3-laags geheugen), cerebellum (reflectie), hormonal (emotie), hypothalamus (doelen), healing (foutcorrectie), llm (OpenRouter client), router (HEAVY/MEDIUM/LIGHT), session_manager, strategies, skills, planner, subcortex (sub-agents), io, progress, hooks, consultation, attachments, mentions, memo_watcher.
 
-**Tools** (`src/cortexbot/tools/`): erven van `Tool` (base.py), implementeer `execute()` + `parameters_schema()`. Categorieën: filesystem (read/write/edit/list), search (grep/glob), web (search/fetch), interaction (ask/notify/respond_to_user), shell_exec, messaging (send/relay/memo), management (agents/contacts/session/memory/memos/tasks/processes/purposes/skills), spawn (sub-agents), server (restart/shutdown). MCP tools als `mcp_{server}_{tool}`.
+**Tools** (`src/cortexbot/tools/`): erven van `Tool` (base.py), implementeer `execute()` + `parameters_schema()`. Categorieën: filesystem (read/write/edit/list), search (grep/glob), web (search/fetch), interaction (ask/notify/respond_to_user), shell_exec, messaging (send/relay/memo), management (agents/contacts/session/memory/memos/tasks/processes/purposes/skills), spawn (sub-agents), server (restart/shutdown), infra (vultr_list_instances/vultr_get_instance/vultr_manage_instance/vultr_list_inference_models). `search_history` zoekt semantisch in alle eerdere sessies via vector similarity. MCP tools als `mcp_{server}_{tool}`.
 
 **Skills**: YAML templates in `data/skills/`, gematcht op command-prefix of regex. SkillRegistry rendert met `{user_input}`.
 
-**Connections**: CLI, Discord, WhatsApp adapters in `src/cortexbot/connections/`. Config: `data/connections.json`.
+**Connections**: CLI, Discord, WhatsApp, Web adapters in `src/cortexbot/connections/`. De `WebAdapter` routeert chatberichten via de bestaande WebSocketHub naar de volledige Cortex pipeline. Config: `data/connections.json`.
 
 **Security**: PermissionLevel (READ->WRITE->EXECUTE->ADMIN), TrustLevel (OWNER/TRUSTED/EXTERNAL), Amygdala checks, Docker sandbox, instruction defense.
 
@@ -39,6 +39,10 @@ Python 3.12 async AI-agent met brein-geïnspireerde architectuur. UV als package
 
 **Auto-update flow**: `/gitea push` in de bot → push naar Gitea → `broadcast({"type": "code_update"})` via NATS → alle mesh-server nodes doen `git pull` + `uv sync` + `os.execv` restart. Directe `git push` vanuit terminal triggert geen broadcast.
 
+**Web dashboard** (`web/src/`): React + Tailwind SPA op poort 8420. Nieuwe onderdelen: `ConnectorsPage` (connector beheer: toggle enabled, settings bewerken, nieuwe connector aanmaken), `ChatPanel` (in-dashboard chat direct via WebSocket naar de Cortex pipeline, ondersteunt streaming tokens).
+
+**MCP server voor Claude Code** (`.claude/cortexbot_mcp.py`): FastMCP server die de dashboard REST API wrapt. Tools: `cortexbot_status`, `cortexbot_purposes`, `cortexbot_reset_purpose`, `cortexbot_trigger_purpose`, `cortexbot_inject` (met optionele `tier` hint), `cortexbot_logs`, `cortexbot_errors`, `cortexbot_sessions`, `cortexbot_restart`. Start automatisch via `.mcp.json`. Omgevingsvariabelen: `CORTEXBOT_API_URL` en `CORTEXBOT_API_TOKEN`.
+
 ## Configuratie
 
 - `.env` — API keys (CORTEX_ prefix), nooit committen
@@ -48,6 +52,7 @@ Python 3.12 async AI-agent met brein-geïnspireerde architectuur. UV als package
 - `data/skills/` — Prompt templates (YAML)
 - `data/mcp.json` — MCP servers
 - `data/mesh.json` — Mesh peer nodes (id, tailscale_hostname, api_port)
+- `.mcp.json` — MCP servers voor Claude Code (cortexbot MCP server)
 
 ## Conventies
 

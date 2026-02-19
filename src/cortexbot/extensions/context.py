@@ -99,6 +99,40 @@ class ExtensionContext:
             return default
         return getattr(self._settings, key, default)
 
+    async def publish_inbound_task(
+        self,
+        task_description: str,
+        agent: str = "",
+        from_agent: str = "",
+        context: dict | None = None,
+    ) -> None:
+        """Injecteer een taak als InboundMessage in de lokale bus.
+
+        Bedoeld voor extensies die NATS-berichten of externe events willen
+        omzetten naar een normale agenttaak.
+        """
+        if not self._bus:
+            logger.warning("Geen bus beschikbaar voor extension '{}'", self.extension_id)
+            return
+        from cortexbot.bus.events import InboundMessage
+        from cortexbot.models.types import Task
+
+        msg = InboundMessage(
+            task=Task(
+                description=task_description,
+                context={"from_agent": from_agent, **(context or {})},
+            ),
+            source=f"agent:{from_agent}" if from_agent else f"ext_{self.extension_id}",
+            agent_profile=None,  # Wordt opgezocht via agent naam in de SessionManager
+            bypass_debounce=True,
+        )
+        # Als een target agent opgegeven is, zet de source zodat de juiste sessie aangemaakt wordt
+        if agent:
+            msg.source = f"agent:{from_agent}" if from_agent else f"ext_{self.extension_id}"
+            # Geef de task context mee zodat Cortex de juiste agent kan opzoeken
+            msg.task.context["target_agent"] = agent
+        await self._bus.publish_inbound(msg)
+
     async def publish_message(self, content: str, source: str = "") -> None:
         """Publiceer een bericht via de MessageBus."""
         if not self._bus:

@@ -1,6 +1,7 @@
 {
   "agents": {
     "main": {
+      "description": "Hoofd-orchestrator en eigenaar. Coördineert het team, neemt beslissingen, beheert het systeem.",
       "trust_level": "owner",
       "permission_level": "admin",
       "allowed_tools": null,
@@ -19,6 +20,7 @@
       "max_tokens_per_task": 0
     },
     "assistant": {
+      "description": "Communicatie-specialist. Schrijft berichten, drafts en samenvattingen. Heeft geen shell-toegang.",
       "trust_level": "trusted",
       "permission_level": "write",
       "allowed_tools": null,
@@ -29,6 +31,7 @@
       "max_tokens_per_task": 0
     },
     "developer": {
+      "description": "Software-ontwikkelaar. Schrijft, debugt en verbetert code. Heeft shell-toegang en kan worker inzetten.",
       "trust_level": "trusted",
       "permission_level": "execute",
       "allowed_tools": null,
@@ -39,9 +42,10 @@
       "max_tokens_per_task": 0
     },
     "guest": {
+      "description": "Externe onbekende bezoeker. Alleen berichten opnemen en doorsturen naar main.",
       "trust_level": "external",
       "permission_level": "read",
-      "allowed_tools": ["save_memo", "relay_to_owner"],
+      "allowed_tools": ["save_memo", "relay_to_owner", "respond_to_user"],
       "blocked_tools": [],
       "can_spawn_agents": [],
       "can_contact": [],
@@ -49,6 +53,7 @@
       "max_tokens_per_task": 0
     },
     "worker": {
+      "description": "Uitvoerder voor langlopende of achtergrondtaken. Shell-toegang, hoge iteratielimiet. Rapporteert terug aan main.",
       "trust_level": "trusted",
       "permission_level": "execute",
       "allowed_tools": ["read_file", "write_file", "list_dir", "shell_exec"],
@@ -59,9 +64,10 @@
       "max_tokens_per_task": 0
     },
     "public": {
+      "description": "Publieke externe gebruiker. Alleen lezen en memo's doorsturen.",
       "trust_level": "external",
       "permission_level": "read",
-      "allowed_tools": ["save_memo", "relay_to_owner"],
+      "allowed_tools": ["save_memo", "relay_to_owner", "respond_to_user"],
       "blocked_tools": ["shell_exec", "write_file"],
       "can_spawn_agents": [],
       "can_contact": [],
@@ -69,6 +75,7 @@
       "max_tokens_per_task": 0
     },
     "mesh": {
+      "description": "Mesh-node agent voor gedistribueerde taakoverdracht via NATS. Gedraagt zich als worker op een andere node.",
       "trust_level": "trusted",
       "permission_level": "execute",
       "allowed_tools": null,
@@ -130,6 +137,7 @@
         "bridge_port": 7100,
         "bridge_dir": "bridges/whatsapp-baileys",
         "auth_dir": "data/whatsapp-auth/main",
+        "mark_read": false,
         "allowed_jids": [],
         "blocked_jids": [],
         "allowed_group_jids": [],
@@ -184,6 +192,21 @@
         "blocked_group_jids": [],
         "ignore_jids": ["status@broadcast"]
       }
+    },
+    {
+      "id": "web",
+      "adapter_type": "web",
+      "agent": "main",
+      "enabled": true,
+      "scope": "all",
+      "interrupt_policy": "never",
+      "permissions": {
+        "read": true,
+        "write": true,
+        "trigger": true,
+        "signal": false
+      },
+      "settings": {}
     },
     {
       "id": "gmail-events",

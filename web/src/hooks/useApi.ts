@@ -47,3 +47,21 @@ export async function apiPost<T = unknown>(url: string, body: unknown): Promise<
   if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`)
   return json
 }
+
+export async function apiPatch<T = unknown>(url: string, body: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  const json = await res.json()
+  if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`)
+  return json
+}
+
+export async function apiDelete<T = unknown>(url: string): Promise<T> {
+  const res = await fetch(url, { method: 'DELETE' })
+  const json = await res.json()
+  if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`)
+  return json
+}

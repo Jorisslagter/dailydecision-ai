@@ -63,6 +63,20 @@ class NatsExtension(Extension):
             heartbeat_data_fn=_heartbeat_data,
         )
 
+        # Registreer handler voor inkomende agent-to-agent berichten via NATS.
+        # De handler injecteert het bericht als InboundMessage in de lokale bus.
+        async def _handle_agent_message(agent: str = "", message: str = "", **kwargs: object) -> str:
+            from_node = str(kwargs.get("from_node", ""))
+            await self.context.publish_inbound_task(
+                task_description=message,
+                agent=agent,
+                from_agent=from_node,
+                context={"from_nats": True},
+            )
+            return f"Bericht afgeleverd bij agent '{agent}'"
+
+        bus.register_task_handler("agent_message", _handle_agent_message)
+
         try:
             await bus.connect()
             nats_state.bus = bus

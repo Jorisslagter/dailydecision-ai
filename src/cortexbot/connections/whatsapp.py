@@ -84,6 +84,7 @@ class WhatsAppAdapter(ConnectionAdapter):
         self._allowed_group_jids: set[str] = set(self._settings.get("allowed_group_jids", []))
         self._blocked_group_jids: set[str] = set(self._settings.get("blocked_group_jids", []))
         self._ignore_jids: set[str] = set(self._settings.get("ignore_jids", []))
+        self._mark_read_enabled: bool = self._settings.get("mark_read", False)
 
         # State
         self._bridge_process: asyncio.subprocess.Process | None = None
@@ -605,6 +606,11 @@ class WhatsAppAdapter(ConnectionAdapter):
         if not jid:
             return
 
+        # @lid is een WhatsApp multi-device LID -- Baileys v6 kan hier direct naartoe sturen,
+        # dus GEEN conversie naar @s.whatsapp.net (dat geeft een ongeldig JID).
+        if jid.endswith("@lid"):
+            logger.debug("[{}] LID JID ontvangen: {}", self.adapter_id, jid)
+
         # Media-only berichten zonder tekst: gebruik caption of beschrijving
         if not text and not has_media:
             return
@@ -717,8 +723,9 @@ class WhatsAppAdapter(ConnectionAdapter):
                 )
                 return
 
-        # Mark as read (altijd), typing indicator alleen als we kunnen antwoorden
-        await self._mark_read(jid, msg_id)
+        # Mark as read (alleen als ingeschakeld via 'mark_read' setting)
+        if self._mark_read_enabled:
+            await self._mark_read(jid, msg_id)
         if self.config.permissions.write:
             await self._send_presence(jid, "composing")
             self._typing_jids.add(jid)
@@ -799,6 +806,14 @@ class WhatsAppAdapter(ConnectionAdapter):
             return
 
         jid = message.reply_to
+
+        # Normaliseer raw telefoonnummer naar WhatsApp JID
+        # Voorbeeld: +31649146233 -> 31649146233@s.whatsapp.net
+        if jid and "@" not in jid:
+            jid = jid.lstrip("+") + "@s.whatsapp.net"
+        elif jid and jid.startswith("+") and "@" in jid:
+            # JID heeft al @ maar nog een leading + (bijv. +31649146233@s.whatsapp.net -> ongeldig)
+            jid = jid.lstrip("+")
 
         # Stop typing indicator
         if jid in self._typing_jids:

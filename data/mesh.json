@@ -10,6 +10,11 @@
       "id": "android-iris",
       "tailscale_hostname": "iris",
       "api_port": 7200
+    },
+    {
+      "id": "sandbox-node",
+      "tailscale_hostname": "localhost",
+      "api_port": 7202
     }
   ],
   "capabilities": {

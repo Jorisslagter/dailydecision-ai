@@ -1,0 +1,73 @@
+id: digital-cleanup
+name: Digital Cleanup
+description: Incrementele opruiming van digitale rommel - een kleine taak per run
+prefetch:
+  git_status:
+    command: git -C /Users/jorisslagter/Developer/Tools/CortexBot status --short
+  root_files:
+    command: ls -1 /Users/jorisslagter/Developer/Tools/CortexBot/
+  downloads:
+    command: ls -1t ~/Downloads/ | head -30
+  desktop_files:
+    command: ls -1 ~/Desktop/
+  cleanup_log:
+    tool: manage_memory
+    args:
+      action: "recall"
+      query: "digital-cleanup voltooid"
+prompt_template: |
+  Je bent de digitale opruimer. Voer PRECIES EEN kleine cleanup-taak uit.
+
+  == CONTEXT ==
+  Git status CortexBot: {git_status}
+  Root bestanden: {root_files}
+  Downloads (recent 30): {downloads}
+  Desktop bestanden: {desktop_files}
+  Eerdere cleanups: {cleanup_log}
+
+  == TAKENLIJST (op prioriteit, sla voltooide over) ==
+
+  CODEBASE:
+  1. Verwijder losse root-bestanden: voice.txt, voice_input.txt
+  2. Verwijder dubbele test scripts: send_discord_message.py, send-discord-message.py
+  3. Verwijder lege/ongebruikte dirs: bridges/, workspace/
+  4. Fix skills typo: hernoem summerize.yaml naar summarize.yaml, update id erin
+  5. Voeg toe aan .gitignore: .DS_Store, .ruff_cache/, .pytest_cache/
+  6. Verwijder lege cortex.db als die bestaat in data/
+
+  EMAIL:
+  7. Verwijder oude Gmail drafts (ouder dan 30 dagen) via gog_exec
+  8. Archiveer gelezen promo/social emails ouder dan 7 dagen
+  9. Rapporteer hoeveel ongelezen emails er per account zijn
+
+  BESTANDEN:
+  10. Verplaats screenshots van Desktop naar ~/Pictures/Screenshots/
+  11. Identificeer Downloads bestanden ouder dan 30 dagen, rapporteer aan eigenaar
+  12. Verwijder .DS_Store bestanden uit ~/Developer/ recursief
+
+  SYSTEEM:
+  13. Ruim pip/uv cache op: uv cache clean
+  14. Rapporteer disk usage van grote directories (~/Developer, ~/Downloads)
+
+  == REGELS ==
+  - Doe MAXIMAAL 1 taak per run
+  - Check via eerdere cleanups welke al gedaan zijn
+  - Bij codebase-wijzigingen: git add + commit "chore: cleanup - <wat>"
+  - Bij DESTRUCTIEVE acties (verwijderen bestanden buiten repo): ALTIJD eerst rapporteren, pas bij volgende run uitvoeren
+  - Sla op in geheugen: "digital-cleanup voltooid: <taak> - <datum>"
+  - Als ALLE taken klaar zijn, meld dit en doe niets
+conditions:
+  - type: circadian_phase
+    value: "focus"
+  - type: time_window
+    value: "10:00-16:00"
+  - type: interval
+    value: "every 12h"
+priority: 4
+max_daily_runs: 2
+max_tokens_per_run: 40000
+cooldown_minutes: 360
+notify:
+  - target: discord-main
+    on: success
+status: active

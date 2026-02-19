@@ -190,18 +190,34 @@ export function DashboardPage({ ws }: { ws: WsProps }) {
         </div>
       </div>
 
-      {/* Tier breakdown */}
-      {Object.keys(data.tier_tokens).length > 0 && (
+      {/* Model/tier breakdown */}
+      {Object.keys(data.model_tokens ?? {}).length > 0 && (
         <div className="bg-surface-1 rounded-lg p-4 border border-surface-3">
           <h3 className="text-sm font-semibold text-gray-300 mb-3">Token Verdeling</h3>
-          <div className="flex gap-4">
-            {Object.entries(data.tier_tokens).map(([tier, tokens]) => (
-              <div key={tier} className="text-center">
-                <div className="text-sm font-bold text-gray-200">{tokens.toLocaleString()}</div>
-                <div className="text-xs text-gray-500">{tier}</div>
-              </div>
-            ))}
-          </div>
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="text-gray-500 border-b border-surface-3">
+                <th className="text-left pb-2 font-medium">Model</th>
+                <th className="text-right pb-2 font-medium">Tokens</th>
+                <th className="text-right pb-2 font-medium">Kosten</th>
+              </tr>
+            </thead>
+            <tbody>
+              {Object.entries(data.model_tokens ?? {})
+                .sort(([, a], [, b]) => b - a)
+                .map(([mdl, tokens]) => {
+                  const cost = (data.model_cost ?? {})[mdl] ?? 0
+                  const shortName = mdl.includes('/') ? mdl.split('/').slice(-1)[0] : mdl
+                  return (
+                    <tr key={mdl} className="border-b border-surface-3/50 last:border-0">
+                      <td className="py-1.5 text-gray-300" title={mdl}>{shortName}</td>
+                      <td className="py-1.5 text-right text-gray-200">{tokens.toLocaleString()}</td>
+                      <td className="py-1.5 text-right text-gray-400">${cost.toFixed(4)}</td>
+                    </tr>
+                  )
+                })}
+            </tbody>
+          </table>
         </div>
       )}
     </div>

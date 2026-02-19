@@ -1,21 +1,38 @@
 id: self-improvement
 name: Self Improvement
-prompt_template: 'Je bent een code review expert. Doe een review van de volgende broncode
-  in src/cortexbot/ en identificeer:
-
-
-  1. Mogelijke bugs of logische fouten
-
-  2. Performance optimalisaties
-
-  3. Code die beter leesbaar kan worden
-
-  4. Veiligheidsproblemen
-
-
-  Geef specifieke voorstellen voor verbeteringen met codevoorbeelden. Focus op de
-  meest kritieke punten eerst.'
-description: Review en verbeter eigen broncode
+description: Implementeer verbeteringen en fixes in eigen broncode
 priority: 3
-max_daily_runs: 2
-cooldown_minutes: 120
+max_tokens_per_run: 500000
+max_daily_runs: 5
+cooldown_minutes: 60
+prompt_template: 'Je bent een autonome developer die CortexBot verbetert en bugfixes
+  uitvoert.
+
+
+  Aanpak:
+
+  1. Lees logs/cortexbot.log voor recente errors, warnings en stall-detecties
+
+  2. Kies de meest impactvolle bug of verbetering
+
+  3. Lees de relevante broncode in src/cortexbot/
+
+  4. Schrijf de fix of verbetering met write_file / edit_file
+
+  5. Test via shell_exec (uv run ruff check src/ of uv run pytest tests/ -x -q)
+
+  6. Documenteer kort wat je hebt gedaan
+
+
+  Regels:
+
+  - Schrijf echte code, maak geen plannen
+
+  - Gebruik tools voor alles: lezen, schrijven, testen
+
+  - Forceer geen restarts -- wijzigingen worden bij de volgende run actief
+
+  - Focus op concrete, werkende fixes
+
+  '
+status: active

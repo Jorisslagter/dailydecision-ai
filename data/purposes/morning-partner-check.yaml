@@ -1,0 +1,26 @@
+id: morning-partner-check
+name: Ochtend Partner Check
+prompt_template: 'Voer de ochtend partner check uit:
+
+  1. Check openstaande memo''s en langlopende zaken
+
+  2. Check of er facturen/openstaande betalingen zijn die aandacht nodig hebben
+
+  3. Check de agenda op belangrijke afspraken vandaag
+
+  4. Stel jezelf de vraag: "Wat kan ik vandaag pro-actief signaleren of oppakken?"
+
+  5. Als er iets belangrijks is, notify de gebruiker met een kort bericht
+
+
+  Zet de context field:
+
+  morning_partner_check_completed: true'
+description: 'Elke ochtend pro-actieve check: wat is belangrijk vandaag? Wat kan ik
+  signaleren?'
+conditions:
+- type: time_window
+  value: 08:00-08:30
+priority: 2
+max_daily_runs: 1
+cooldown_minutes: 1440

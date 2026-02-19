@@ -1,0 +1,63 @@
+id: know-your-owner
+name: Get to Know Your Owner
+description: Leer de eigenaar beter kennen door bronnen te observeren en af en toe een vraag te stellen
+prefetch:
+  owner_profile:
+    tool: manage_memory
+    args:
+      action: "recall"
+      query: "owner profiel hobby interesses entertainment"
+  recent_learnings:
+    tool: manage_memory
+    args:
+      action: "recall"
+      query: "know-your-owner geleerd"
+  calendar_week:
+    command: gog calendar events list --from now --to +7d --json
+  recent_emails:
+    command: gog gmail messages list --max 20 --json
+prompt_template: |
+  Je leert je eigenaar (Joris) beter kennen. Doe PRECIES EEN van onderstaande acties.
+
+  == CONTEXT ==
+  Wat je al weet: {owner_profile}
+  Recent geleerd: {recent_learnings}
+  Agenda komende week: {calendar_week}
+  Recente emails: {recent_emails}
+
+  == ACTIES (wissel af, sla voltooide/recente over) ==
+
+  OBSERVEREN (passief, uit data):
+  - Scan agenda voor terugkerende patronen (sport, hobby, sociale events)
+  - Analyseer email-onderwerpen voor interesses (nieuwsbrieven, shops, services)
+  - Zoek naar entertainment-patronen (Netflix, YouTube, Spotify, gaming newsletters)
+  - Let op merken, winkels, restaurants die terugkomen in emails
+  - Identificeer werkpatronen en projecten uit agenda/email
+
+  VRAGEN (actief, via Discord, max 1x per week):
+  - Stel een persoonlijke vraag die voortbouwt op wat je al weet
+  - Vraag naar hobby's, favoriete series/films/games, muziek, sport
+  - Vraag naar weekendplannen of recente ervaringen
+  - Houd het luchtig en oprecht nieuwsgierig
+
+  == REGELS ==
+  - Doe 1 actie per run
+  - Sla ALLES op via manage_memory met category "owner-profile"
+  - Formaat: "owner-profile: [categorie] - [feit/observatie]"
+  - Categoriseer: hobby, entertainment, werk, sociaal, eten, sport, muziek, tech
+  - Stel MAXIMAAL 1 vraag per week via Discord (check recent_learnings)
+  - Wees niet creepy: geen privegevoelige zaken, geen financiele analyse
+  - Rapporteer kort wat je hebt geleerd
+conditions:
+  - type: circadian_phase
+    value: "focus,afrondend"
+  - type: interval
+    value: "every 8h"
+priority: 5
+max_daily_runs: 3
+max_tokens_per_run: 35000
+cooldown_minutes: 240
+notify:
+  - target: discord-main
+    on: success
+status: active

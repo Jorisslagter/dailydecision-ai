@@ -350,6 +350,21 @@ class Hypothalamus:
         await self._restore_state()
         logger.info("Hypothalamus herladen: {} purposes", len(self._purposes))
 
+    async def force_trigger(self, purpose_id: str) -> bool:
+        """Forceer uitvoering van een purpose, ongeacht conditions of cooldown.
+
+        Vuurt de trigger als background task af zodat de caller niet hoeft
+        te wachten op de volledige uitvoering van de purpose.
+
+        Returns True als de purpose gevonden is.
+        """
+        purpose = self._purposes.get(purpose_id)
+        if not purpose:
+            return False
+        logger.info("Dashboard force-trigger purpose: {}", purpose_id)
+        asyncio.create_task(self._trigger_purpose(purpose, datetime.now()))
+        return True
+
     def start_pulse_loop(self) -> None:
         """Start de achtergrond pulse loop."""
         if self._pulse_task and not self._pulse_task.done():
@@ -389,12 +404,6 @@ class Hypothalamus:
         if self._tokens_date != today:
             self._tokens_used_today = 0
             self._tokens_date = today
-
-        # Budget check
-        budget_remaining = self._settings.daily_purpose_budget - self._tokens_used_today
-        if budget_remaining <= 0:
-            logger.debug("Purpose budget uitgeput voor vandaag")
-            return
 
         # Sorteer op prioriteit (lager = hogere prioriteit)
         sorted_purposes = sorted(

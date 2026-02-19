@@ -59,10 +59,17 @@ def _stream_respond_arg(
         state["streamed"] = safe_end
 
 
+_VULTR_PREFIX = "vultr/"
+
+# Vultr-modellen met tool calling support (de rest ondersteunt alleen TextGeneration)
+_VULTR_TOOL_CAPABLE = {"kimi-k2-instruct"}
+
+
 class LLMClient:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._client: httpx.AsyncClient | None = None
+        self._vultr_client: httpx.AsyncClient | None = None
         self._claude_code: "ClaudeCodeClient | None" = None
 
         # Initialiseer Claude Agent SDK client als enabled
@@ -84,6 +91,18 @@ class LLMClient:
                 timeout=120.0,
             )
         return self._client
+
+    async def _get_vultr_client(self) -> httpx.AsyncClient:
+        if self._vultr_client is None:
+            self._vultr_client = httpx.AsyncClient(
+                base_url=self._settings.vultr_inference_base_url,
+                headers={
+                    "Authorization": f"Bearer {self._settings.vultr_inference_api_key.get_secret_value()}",
+                    "Content-Type": "application/json",
+                },
+                timeout=120.0,
+            )
+        return self._vultr_client
 
     async def chat(
         self,
@@ -122,7 +141,17 @@ class LLMClient:
                 logger.warning("Claude SDK fallback naar OpenRouter: {}", e)
                 # Fall through naar OpenRouter
 
-        client = await self._get_client()
+        # Vultr Inference: modellen met prefix "vultr/"
+        is_vultr = model.startswith(_VULTR_PREFIX)
+        if is_vultr:
+            model = model[len(_VULTR_PREFIX):]  # Strip prefix voor API call
+            client = await self._get_vultr_client()
+            # Strip tools voor Vultr-modellen zonder tool calling support
+            if tools and model not in _VULTR_TOOL_CAPABLE:
+                logger.debug("Vultr model {} ondersteunt geen tools, tools gestript", model)
+                tools = None
+        else:
+            client = await self._get_client()
 
         payload: dict[str, Any] = {
             "model": model,

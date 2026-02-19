@@ -406,6 +406,21 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
             last_failed TEXT DEFAULT (datetime('now'))
         )""",
     ]),
+    (22, [
+        "ALTER TABLE conversation_history ADD COLUMN embedding BLOB DEFAULT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_ch_embedding ON conversation_history(id DESC, role, session_id) WHERE embedding IS NOT NULL",
+    ]),
+    (23, [
+        # CRM relaties: contacten kunnen relaties hebben met andere contacten
+        # Bijv. "Leverancier van Joris" of "Partner van Joris"
+        "ALTER TABLE contacts ADD COLUMN related_to_contact_id TEXT DEFAULT NULL",
+        "ALTER TABLE contacts ADD COLUMN relation_type TEXT DEFAULT NULL",
+        "ALTER TABLE contacts ADD COLUMN relation_context TEXT DEFAULT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_contacts_related ON contacts(related_to_contact_id)",
+    ]),
+    (24, [
+        "ALTER TABLE budget_log ADD COLUMN model TEXT DEFAULT ''",
+    ]),
 ]
 
 

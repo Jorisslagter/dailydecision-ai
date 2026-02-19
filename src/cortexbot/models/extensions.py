@@ -29,6 +29,7 @@ class ExtensionProvides:
 
     hooks: list[HookProvide] = field(default_factory=list)
     tools: list[ToolProvide] = field(default_factory=list)
+    skills: list[str] = field(default_factory=list)  # YAML bestandsnamen in ext dir
 
 
 @dataclass
@@ -81,6 +82,7 @@ class ExtensionManifest:
                 )
                 for t in provides_data.get("tools", [])
             ],
+            skills=provides_data.get("skills", []),
         )
 
         requires_data = data.get("requires", {})

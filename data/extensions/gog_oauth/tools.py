@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import os
 import re
 import shlex
@@ -41,13 +42,66 @@ _AUTH_ERROR_PATTERNS = [
     re.compile(r"credentials.*invalid", re.IGNORECASE),
 ]
 
+# Patronen die duiden op een ontbrekende tijdzone definitie
+_MISSING_TIMEZONE_PATTERNS = [
+    re.compile(r"missing time zone", re.IGNORECASE),
+    re.compile(r"time zone.*required", re.IGNORECASE),
+    re.compile(r"timeZone.*required", re.IGNORECASE),
+]
+
+# Datetime zonder tijdzone: YYYY-MM-DDTHH:MM:SS (geen +, - of Z erachter)
+_DATETIME_NO_TZ_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?![\+\-Z\d])")
+
 # Gevaarlijke gog-global flags die de LLM niet mag injecteren
 _BLOCKED_FLAGS = frozenset({
     "--force", "--no-input", "--client", "--enable-commands",
 })
 
+# Veelgemaakte command fouten per service: (patroon, vervanging)
+_COMMAND_FIXES: dict[str, list[tuple[re.Pattern, str]]] = {
+    "calendar": [
+        # "calendars list" is geen geldig subcommand; "list" wel
+        (re.compile(r"^calendars\s+list\b"), "list"),
+        # "events create" -> "create"
+        (re.compile(r"^events\s+create\b"), "create"),
+    ],
+}
+
 # Actieve auth processen: email -> Popen object
 _auth_processes: dict[str, subprocess.Popen] = {}
+
+
+def _local_tz_offset() -> str:
+    """Retourneer lokale timezone offset als string, bijv. '+01:00'."""
+    offset = datetime.datetime.now(datetime.timezone.utc).astimezone().utcoffset()
+    assert offset is not None
+    total_seconds = int(offset.total_seconds())
+    sign = "+" if total_seconds >= 0 else "-"
+    total_seconds = abs(total_seconds)
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes = remainder // 60
+    return f"{sign}{hours:02d}:{minutes:02d}"
+
+
+def _inject_timezone(command: str) -> str:
+    """Voeg lokale timezone toe aan datetime strings zonder timezone."""
+    tz = _local_tz_offset()
+    return _DATETIME_NO_TZ_RE.sub(lambda m: m.group(1) + tz, command)
+
+
+def _is_timezone_error(output: str) -> bool:
+    return any(p.search(output) for p in _MISSING_TIMEZONE_PATTERNS)
+
+
+def _normalize_command(service: str, command: str) -> str:
+    """Corrigeer veelgemaakte commando-fouten voor een specifieke service."""
+    fixes = _COMMAND_FIXES.get(service, [])
+    for pattern, replacement in fixes:
+        fixed = pattern.sub(replacement, command, count=1)
+        if fixed != command:
+            logger.info("GOG command auto-fix: '{}' -> '{}' (service={})", command, fixed, service)
+            return fixed
+    return command
 
 
 def _is_auth_error(output: str) -> bool:
@@ -114,17 +168,14 @@ class GogExec(Tool):
     name = "gog_exec"
     description = (
         "Voer een Google Workspace commando uit via de gog CLI. "
-        "Ondersteunt gmail, calendar, drive, contacts, tasks, sheets, docs, slides, people. "
-        "Calendar: events lezen via 'events list', aanmaken via 'create <calendarId> --summary ... --from ... --to ...', "
-        "bijwerken via 'update <calendarId> <eventId>', verwijderen via 'delete <calendarId> <eventId>'. "
-        "LET OP: 'create' is een top-level calendar commando, NIET 'events create'. "
-        "Gmail threads: gebruik 'thread get <threadId> --full' om een volledige thread te lezen. "
-        "LEES ALTIJD DE THREAD voor volledige context, niet alleen individuele berichten. "
-        "Bijlagen: 'thread attachments <threadId> --download' downloadt alle bijlagen, "
-        "'attachment <messageId> <attachmentId>' downloadt een enkele bijlage. "
-        "Downloads worden automatisch opgeslagen in data/attachments/. "
-        "Voor auth add: stap 1 zonder redirect_url geeft de auth URL, "
-        "stap 2 met redirect_url voltooit de authenticatie."
+        "Ondersteunt gmail, calendar (ook 'cal' als alias), drive, contacts, tasks, sheets, docs, slides, people. "
+        "Calendar events lezen: 'events list --account x', 'events list --days 7 --account x'. "
+        "Calendar event aanmaken: 'create primary --summary Titel --from 2026-02-20T14:00:00+01:00 --to 2026-02-20T15:00:00+01:00 --account x'. "
+        "LET OP: gebruik 'create', NIET 'events create'. Tijden ALTIJD met tijdzone (+01:00 of +00:00). "
+        "Missende tijdzone wordt automatisch hersteld. "
+        "Gmail threads lezen: 'thread get <threadId> --full --account x'. "
+        "Bijlagen: 'thread attachments <threadId> --download --account x'. "
+        "Voor auth add: stap 1 zonder redirect_url geeft de auth URL, stap 2 met redirect_url voltooit de authenticatie."
     )
     required_permission = PermissionLevel.EXECUTE
 
@@ -167,31 +218,28 @@ class GogExec(Tool):
         if service == "auth" and len(command_parts) >= 1 and command_parts[0] == "add":
             return await self._handle_auth_add(command_parts, redirect_url)
 
-        # Bouw args: service + subcommands/flags (geen '--' separator,
-        # want gog gebruikt geneste subcommands die dat niet ondersteunen)
-        args = [service, *command_parts]
+        # Normaliseer veelgemaakte command fouten (bijv. "calendars list" -> "list")
+        command = _normalize_command(service, command)
+        try:
+            command_parts = shlex.split(command) if command else []
+        except ValueError as e:
+            return f"Error: ongeldige command syntax na normalisatie: {e}"
+        command_parts = [_decode_escape_sequences(p) for p in command_parts]
 
-        # Attachment downloads: stel output directory in en gebruik langere timeout
-        is_attachment_download = (
-            service == "gmail"
-            and _ATTACHMENT_COMMANDS.search(command)
-        )
-        timeout = 30
-        if is_attachment_download:
-            timeout = 120
-            _ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
-            # Voeg --out/--out-dir toe als die niet al gezet is
-            if "--out-dir" not in command and "--out" not in command:
-                # thread commando's gebruiken --out-dir, attachment gebruikt --out
-                if "thread" in command:
-                    args.extend(["--out-dir", str(_ATTACHMENTS_DIR)])
-                else:
-                    args.extend(["--out", str(_ATTACHMENTS_DIR)])
+        is_attachment_download = service == "gmail" and bool(_ATTACHMENT_COMMANDS.search(command))
+        result = self._build_and_run(service, command, command_parts, json_output, is_attachment_download)
 
-        if json_output:
-            args.append("--json")
-
-        result = _runner.run(args, timeout=timeout)
+        # Check op timezone-fout: auto-retry met timezone toegevoegd
+        combined_output = f"{result.stdout}\n{result.stderr}"
+        if result.returncode != 0 and _is_timezone_error(combined_output):
+            fixed_command = _inject_timezone(command)
+            if fixed_command != command:
+                logger.info("GOG timezone auto-fix: opnieuw proberen met tijdzone")
+                try:
+                    fixed_parts = [_decode_escape_sequences(p) for p in shlex.split(fixed_command)]
+                except ValueError:
+                    fixed_parts = command_parts
+                result = self._build_and_run(service, fixed_command, fixed_parts, json_output, is_attachment_download)
 
         # Check op auth errors
         combined_output = f"{result.stdout}\n{result.stderr}"
@@ -212,14 +260,13 @@ class GogExec(Tool):
             return f"Error (exit {result.returncode}): {error_msg}"
 
         # Geef gestructureerde output terug
-        output = ""
         if result.json_data is not None:
             output = _format_json(result.json_data)
         else:
             output = result.stdout.strip() or "(geen output)"
 
         # Bij attachment downloads: meld de opgeslagen bestanden
-        if is_attachment_download and result.returncode == 0:
+        if is_attachment_download:
             saved = _list_recent_attachments()
             if saved:
                 output += "\n\nBijlagen opgeslagen in data/attachments/:\n" + "\n".join(
@@ -227,6 +274,32 @@ class GogExec(Tool):
                 )
 
         return output
+
+    def _build_and_run(
+        self,
+        service: str,
+        command: str,
+        command_parts: list[str],
+        json_output: bool,
+        is_attachment_download: bool,
+    ):
+        """Bouw args en roep de gog runner aan."""
+        args = [service, *command_parts]
+
+        timeout = 30
+        if is_attachment_download:
+            timeout = 120
+            _ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+            if "--out-dir" not in command and "--out" not in command:
+                if "thread" in command:
+                    args.extend(["--out-dir", str(_ATTACHMENTS_DIR)])
+                else:
+                    args.extend(["--out", str(_ATTACHMENTS_DIR)])
+
+        if json_output:
+            args.append("--json")
+
+        return _runner.run(args, timeout=timeout)
 
     async def _handle_auth_add(self, command_parts: list[str], redirect_url: str) -> str:
         """Twee-fase auth add flow.
@@ -352,20 +425,22 @@ class GogExec(Tool):
             "properties": {
                 "service": {
                     "type": "string",
-                    "description": "Google service: gmail, calendar (NOT 'cal'), drive, contacts, tasks, sheets, docs, slides, people, auth",
-                    "enum": sorted(_runner._allowed_services) if _runner._allowed_services else [
-                        "auth", "gmail", "calendar", "drive", "contacts", "tasks",
-                        "sheets", "docs", "slides", "people",
-                    ],
+                    "description": "Google service: gmail, calendar (alias: cal), drive, contacts, tasks, sheets, docs, slides, people, auth",
+                    "enum": (
+                        sorted(_runner._allowed_services | {"cal"})
+                        if _runner._allowed_services
+                        else ["auth", "cal", "calendar", "contacts", "docs", "drive",
+                              "gmail", "people", "sheets", "slides", "tasks"]
+                    ),
                 },
                 "command": {
                     "type": "string",
                     "description": (
-                        "Het gog subcommando en argumenten, bijv. "
-                        "'labels list --account user@example.com', "
-                        "'send --to user@example.com --subject Hallo --body Tekst', "
-                        "'create primary --summary Titel --from 2026-02-20T14:00:00 --to 2026-02-20T15:00:00 --account x' (calendar event aanmaken). "
-                        "LET OP voor calendar: gebruik 'create', NIET 'events create'."
+                        "Het gog subcommando en argumenten. Voorbeelden: "
+                        "gmail: 'search \"in:inbox\" --account x', 'thread get <id> --full --account x'. "
+                        "calendar: 'events list --days 7 --account x', "
+                        "'create primary --summary Titel --from 2026-02-20T14:00:00+01:00 --to 2026-02-20T15:00:00+01:00 --account x'. "
+                        "Tijdzone (+01:00) wordt automatisch toegevoegd als die ontbreekt."
                     ),
                 },
                 "json_output": {

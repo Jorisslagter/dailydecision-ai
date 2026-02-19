@@ -80,9 +80,26 @@ class ManageContacts(Tool):
 
         lines = []
         for c in contacts:
+            # Haal gerelateerd contact naam op
+            related_info = ""
+            if c.get("related_to_contact_id"):
+                related = await self._db.fetch_one(
+                    "SELECT display_name FROM contacts WHERE id = ?",
+                    (c["related_to_contact_id"],),
+                )
+                if related:
+                    rel_type = c.get("relation_type", "")
+                    rel_ctx = c.get("relation_context", "")
+                    if rel_type:
+                        related_info = f" | {rel_type} van {related['display_name']}"
+                        if rel_ctx:
+                            related_info += f" ({rel_ctx})"
+                    else:
+                        related_info = f" | gerelateerd aan {related['display_name']}"
+            
             lines.append(
                 f"- {c['display_name']}: platform={c['platform']}, "
-                f"profile={c['agent_profile']}, platform_id={c['platform_id']}"
+                f"profile={c['agent_profile']}, platform_id={c['platform_id']}{related_info}"
             )
         return "\n".join(lines)
 
@@ -101,7 +118,7 @@ class ManageContacts(Tool):
             return "Parameter 'name' of 'platform_id' + 'platform' is vereist."
 
         if not contact:
-            return f"Contact niet gevonden."
+            return "Contact niet gevonden."
 
         return json.dumps(
             {k: v for k, v in dict(contact).items() if k != "id"},
@@ -117,6 +134,9 @@ class ManageContacts(Tool):
         agent_profile: str = "",
         notes: str = "",
         added_by: str = "",
+        relation_to: str = "",
+        relation_type: str = "",
+        relation_context: str = "",
         **_: Any,
     ) -> str:
         if not display_name or not platform_id or not platform:
@@ -131,6 +151,23 @@ class ManageContacts(Tool):
             return err
         if err := self._validate_agent_profile(agent_profile):
             return err
+
+        # Valideer relationele velden
+        related_contact_id = None
+        if relation_to:
+            # Zoek het contact waar dit contact aan gerelateerd moet worden
+            related = await self._db.fetch_one(
+                "SELECT id FROM contacts WHERE display_name = ? COLLATE NOCASE",
+                (relation_to,),
+            )
+            if not related:
+                return f"Gerelateerd contact '{relation_to}' niet gevonden. Maak eerst dat contact aan."
+            related_contact_id = related["id"]
+
+            # Valideer relation_type
+            valid_types = {"partner", "leverancier", "klant", "familie", "vriend", "collega", "bekende", "overig"}
+            if relation_type and relation_type.lower() not in valid_types:
+                return f"Ongeldig relation_type '{relation_type}'. Kies uit: {', '.join(sorted(valid_types))}"
 
         # Permissiecheck: elevated profiles vereisen ADMIN
         if agent_profile != _DEFAULT_PROFILE:
@@ -160,10 +197,21 @@ class ManageContacts(Tool):
             "agent_profile": agent_profile,
             "notes": notes,
             "added_by": added_by,
+            "related_to_contact_id": related_contact_id,
+            "relation_type": relation_type.lower() if relation_type else "",
+            "relation_context": relation_context,
         })
 
         self._notify_changed()
-        return f"Contact '{display_name}' aangemaakt met profile '{agent_profile}'."
+        
+        # Geef relationele info terug in het antwoord
+        relation_info = ""
+        if relation_to and relation_type:
+            relation_info = f" | Relatie: {relation_type} van {relation_to}"
+        elif relation_to:
+            relation_info = f" | Gerelateerd aan: {relation_to}"
+        
+        return f"Contact '{display_name}' aangemaakt met profile '{agent_profile}'.{relation_info}"
 
     async def _update(
         self,
@@ -335,6 +383,19 @@ class ManageContacts(Tool):
                 "added_by": {
                     "type": "string",
                     "description": "Wie heeft dit contact toegevoegd.",
+                },
+                "relation_to": {
+                    "type": "string",
+                    "description": "Naam van het contact waarmee dit contact gerelateerd is (bijv. 'Joris').",
+                },
+                "relation_type": {
+                    "type": "string",
+                    "enum": ["partner", "leverancier", "klant", "familie", "vriend", "collega", "bekende", "overig"],
+                    "description": "Type relatie: partner, leverancier, klant, familie, vriend, collega, bekende, overig.",
+                },
+                "relation_context": {
+                    "type": "string",
+                    "description": "Context van de relatie, bijv. 'voor Stucadoorswerk' of 'van partner'.",
                 },
             },
             "required": ["action"],

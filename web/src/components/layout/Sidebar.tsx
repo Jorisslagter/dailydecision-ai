@@ -6,6 +6,8 @@ const links = [
   { to: '/sessions', label: 'Sessions', icon: '#' },
   { to: '/cbs', label: 'CBS Flows', icon: '%' },
   { to: '/database', label: 'Database', icon: '@' },
+  { to: '/connectors', label: 'Connectors', icon: '&' },
+  { to: '/nodes', label: 'Nodes', icon: '*' },
 ]
 
 export function Sidebar({ connected }: { connected: boolean }) {

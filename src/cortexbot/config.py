@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from pydantic import SecretStr
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,6 +17,25 @@ class Settings(BaseSettings):
     # OpenRouter
     openrouter_api_key: SecretStr = SecretStr("")
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
+
+    # Vultr Serverless Inference (OpenAI-compatible, model prefix: "vultr/")
+    vultr_inference_api_key: SecretStr = Field(
+        SecretStr(""),
+        validation_alias=AliasChoices(
+            "CORTEX_VULTR_INFERENCE_API_KEY",
+            "VULTR_SERVERLESS_INFERENCE_API_KEY",
+        ),
+    )
+    vultr_inference_base_url: str = "https://api.vultrinference.com/v1"
+
+    # Vultr Cloud API (VPS/infra beheer)
+    vultr_api_key: SecretStr = Field(
+        SecretStr(""),
+        validation_alias=AliasChoices(
+            "CORTEX_VULTR_API_KEY",
+            "VULTR_API_KEY",
+        ),
+    )
 
     # Model tiers (5-tier systeem)
     model_apex: str = "anthropic/claude-opus-4-6"
