@@ -1722,11 +1722,16 @@ async def _run_serve(debug_timing: bool = False) -> None:
             correlation_id = uuid.uuid4().hex[:12]
             cortex.register_result_future(correlation_id, result_future)
 
+            # Agent met eigen profiel krijgt eigen sessie zodat history niet oploopt
+            effective_session_id = (
+                f"{_user_id}_{agent_id}" if agent_id and purpose_agent is not main_agent
+                else _user_id
+            )
             msg = HypInbound(
                 task=task,
                 source=owner_conn_id,
                 reply_to=_AUTONOMOUS_REPLY_TO,
-                session_id=_user_id,  # Discord user ID, nodig voor sessie-hash matching
+                session_id=effective_session_id,
                 correlation_id=correlation_id,
                 agent_profile=purpose_agent,
             )

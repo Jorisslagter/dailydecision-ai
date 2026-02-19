@@ -59,10 +59,35 @@ def _stream_respond_arg(
         state["streamed"] = safe_end
 
 
+def _extract_api_error(status_code: int, body: str | bytes) -> str:
+    """Extraheer leesbare foutmelding uit API response body.
+
+    Verbergt interne URLs en parsefragmenten, geeft een compacte samenvatting.
+    """
+    try:
+        if isinstance(body, bytes):
+            body = body.decode("utf-8", errors="replace")
+        data = json.loads(body)
+        msg = data.get("error", {}).get("message", "")
+        if msg:
+            # Bewaar interne statuscode voor context (bijv. 400 van KubeAI achter Vultr proxy)
+            inner = re.search(r'HTTP/[\d.]+ (\d{3}[^"]*?) returned for', msg)
+            inner_status = inner.group(1).strip() if inner else None
+            # Strip proxy-details inclusief interne URL
+            msg = re.sub(r'HTTP/[\d.]+ \d+[^"]*returned for "[^"]*"\.?\s*', "", msg).strip()
+            msg = msg.rstrip(":").strip()
+            if inner_status:
+                msg = f"{msg} (backend: {inner_status})"
+            return f"HTTP {status_code}: {msg[:180]}"
+    except Exception:
+        pass
+    return f"HTTP {status_code}"
+
+
 _VULTR_PREFIX = "vultr/"
 
 # Vultr-modellen met tool calling support (de rest ondersteunt alleen TextGeneration)
-_VULTR_TOOL_CAPABLE = {"kimi-k2-instruct"}
+_VULTR_TOOL_CAPABLE = {"kimi-k2-instruct", "gpt-oss-120b"}
 
 
 class LLMClient:
@@ -191,7 +216,7 @@ class LLMClient:
                     continue
 
                 if response.status_code >= 400:
-                    logger.error("LLM API error {}: {}", response.status_code, response.text[:500])
+                    logger.error("LLM API fout: {}", _extract_api_error(response.status_code, response.text))
                 response.raise_for_status()
 
                 data = response.json()
@@ -266,7 +291,7 @@ class LLMClient:
                 raise httpx.TransportError(f"Retryable status {response.status_code}")
             if response.status_code >= 400:
                 body = await response.aread()
-                logger.error("LLM API error {}: {}", response.status_code, body[:500])
+                logger.error("LLM API fout: {}", _extract_api_error(response.status_code, body))
                 response.raise_for_status()
 
             async for line in self._aiter_lines_with_timeout(response):
