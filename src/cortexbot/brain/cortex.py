@@ -2420,6 +2420,11 @@ class Cortex:
             self._strip_images_from_messages(messages)
             self._debug("Router", "Geen vision model -- images gestript naar tekst")
 
+        # Agent model override: bypast router voor dedicated agents (bijv. conscious_mind → Vultr)
+        if agent_profile and getattr(agent_profile, "model_override", None):
+            routed.model = agent_profile.model_override
+            self._debug("Router", f"Agent model override: {routed.model}")
+
         self._debug("Router", f"Model: {routed.model} (tier: {routed.tier.value})", elapsed_ms=self._step_timer.lap())
         logger.info("Model gerouted: agent={}, model={}, tier={}", agent_name, routed.model, routed.tier.value)
 

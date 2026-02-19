@@ -108,6 +108,7 @@ class ConnectionManager:
                 max_iterations=agent_data.get("max_iterations", 25),
                 max_tokens_per_task=agent_data.get("max_tokens_per_task", 0),
                 max_cost_per_task=float(agent_data.get("max_cost_per_task", 0.0)),
+                model_override=agent_data.get("model_override"),
             )
 
         # Parse connection configs
@@ -222,6 +223,7 @@ class ConnectionManager:
                 max_iterations=agent_data.get("max_iterations", 25),
                 max_tokens_per_task=agent_data.get("max_tokens_per_task", 0),
                 max_cost_per_task=float(agent_data.get("max_cost_per_task", 0.0)),
+                model_override=agent_data.get("model_override"),
             )
 
         # Verwijder agents die niet meer in config staan
@@ -1681,6 +1683,7 @@ async def _run_serve(debug_timing: bool = False) -> None:
             notify_targets: list[NotifyTarget],
             prefetch_steps: dict | None = None,
             prefetch_timeout: int = 60,
+            agent_id: str | None = None,
         ) -> None:
             """Callback: stuur purpose als InboundMessage door een vaste autonome sessie."""
             _user_id = await _get_autonomous_session_user_id()
@@ -1688,6 +1691,16 @@ async def _run_serve(debug_timing: bool = False) -> None:
                 logger.warning("Purpose '{}' overgeslagen: geen owner connectie/user_id", purpose_id)
                 await hypothalamus.record_result(purpose_id, False, 0, "Geen owner connectie")
                 return
+
+            # Resolves purpose-specifiek agent profile (of val terug op main)
+            purpose_agent = main_agent
+            if agent_id:
+                resolved = manager.get_agent(agent_id)
+                if resolved:
+                    purpose_agent = resolved
+                    logger.info("Purpose '{}' gebruikt agent '{}'", purpose_id, agent_id)
+                else:
+                    logger.warning("Purpose '{}': agent_id '{}' niet gevonden, gebruik main", purpose_id, agent_id)
 
             # Prefetch: data ophalen voor LLM-call
             if prefetch_steps:
@@ -1715,7 +1728,7 @@ async def _run_serve(debug_timing: bool = False) -> None:
                 reply_to=_AUTONOMOUS_REPLY_TO,
                 session_id=_user_id,  # Discord user ID, nodig voor sessie-hash matching
                 correlation_id=correlation_id,
-                agent_profile=main_agent,
+                agent_profile=purpose_agent,
             )
             await bus.publish_inbound(msg)
 

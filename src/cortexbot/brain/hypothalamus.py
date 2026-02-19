@@ -64,6 +64,7 @@ class Purpose(BaseModel):
     status: PurposeStatus = PurposeStatus.ACTIVE
     prefetch: dict[str, Any] = {}
     prefetch_timeout: int = 60
+    agent_id: str | None = None  # Optioneel: welke agent profile deze purpose uitvoert
 
     @field_validator("prompt_template")
     @classmethod
@@ -238,7 +239,7 @@ class Hypothalamus:
         self,
         db: Database,
         settings: Any,
-        on_trigger: Callable[[str, str, int, list[NotifyTarget], dict[str, Any], int], Awaitable[None]] | None = None,
+        on_trigger: Callable[[str, str, int, list[NotifyTarget], dict[str, Any], int, str | None], Awaitable[None]] | None = None,
         on_pulse: Callable[[int, list[dict[str, str]]], None] | None = None,
         known_connections: list[str] | None = None,
         error_capture: Any | None = None,
@@ -488,6 +489,7 @@ class Hypothalamus:
                     purpose.notify,
                     purpose.prefetch,
                     purpose.prefetch_timeout,
+                    purpose.agent_id,
                 )
             except Exception as e:
                 logger.error("Trigger callback fout voor {}: {}", purpose.id, e)

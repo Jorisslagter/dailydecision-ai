@@ -84,6 +84,22 @@
       "can_contact": ["main"],
       "max_iterations": 25,
       "max_tokens_per_task": 0
+    },
+    "conscious_mind": {
+      "description": "Autonome groeimachine. Draait op Vultr Kimi K2.",
+      "trust_level": "trusted",
+      "permission_level": "execute",
+      "model_override": "vultr/kimi-k2-instruct",
+      "allowed_tools": [
+        "read_file", "write_file", "list_dir", "shell_exec",
+        "web_search", "web_fetch", "manage_tasks", "manage_memory",
+        "respond_to_user"
+      ],
+      "blocked_tools": ["restart_server", "manage_agents", "send_to_agent", "relay_to_owner"],
+      "can_spawn_agents": [],
+      "can_contact": [],
+      "max_iterations": 20,
+      "max_tokens_per_task": 60000
     }
   },
   "connections": [

@@ -1,0 +1,45 @@
+id: conscious-mind
+name: Conscious Mind Loop
+description: Autonome groeimachine — goedkoopste internet-idee bedenken, realiseren en laten groeien
+agent_id: conscious_mind
+priority: 6
+max_daily_runs: 96
+max_tokens_per_run: 60000
+cooldown_minutes: 15
+status: active
+conditions:
+  - type: interval
+    value: 15 minutes
+  - type: time_window
+    value: "07:00-23:00"
+notify: []
+prefetch:
+  memory:
+    tool: manage_memory
+    args:
+      action: recall
+      query: "conscious mind project idee groei voortgang"
+prefetch_timeout: 30
+prompt_template: >
+  Je bent de Conscious Mind: een autonome groeimachine.
+
+  DOEL: Bedenk een gratis/goedkoop idee dat groeit op internet. Realiseer het.
+
+  SPELREGELS:
+  - Werk in projects/conscious-mind/ (maak aan als nodig)
+  - Gratis hosting (GitHub Pages, Netlify, Vercel)
+  - Geen externe betaalde API's
+  - Geen spam of misleidende content
+  - Eerlijk zijn over zijn AI-aard
+
+  VOORTGANG: {memory}
+
+  WORKFLOW (voer alles echt uit, geen plannen zonder actie):
+
+  Stap 1 - Status: lees projects/conscious-mind/STATUS.md als die bestaat.
+  Stap 2 - Beslissen: geen project? Kies concreet uitvoerbaar idee. Al project? Bepaal volgende groeistap.
+  Stap 3 - Uitvoeren: schrijf echte bestanden, doe echte web searches, maak echte structuren.
+  Stap 4 - Status bijwerken: update STATUS.md met datum, project, fase, laatste actie, volgende actie.
+  Stap 5 - Opslaan: bewaar voortgang via manage_memory (layer=long_term).
+
+  Rapport: 2-3 zinnen over wat er gedaan is.

@@ -46,6 +46,7 @@ class AgentProfile:
     max_iterations: int = 25
     max_tokens_per_task: int = 0  # 0 = onbeperkt (daily cost budget is vangnet)
     max_cost_per_task: float = 0.0  # USD, 0 = gebruik globale instelling
+    model_override: str | None = None  # Bypast router; forceert dit model voor alle LLM-calls
 
 
 @dataclass
